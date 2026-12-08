@@ -1,0 +1,1192 @@
+// Opt-in retail development autopilot. Executes the owned game's recompiled AI;
+// contains no decompiled implementation, routes, or game assets.
+#include "game_overrides.h"
+#include "rr_touch.h"
+#include "rr_save.h"
+#include "rr_lang.h"
+#include "rr_hud.h"
+#include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
+#include "runtime/ee_scheduler.h"
+#include <cmath>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <sstream>
+#include <locale>
+
+namespace rumble_pickup_diagnostics
+{
+    // Fixed history, no images/files or retained game records. External readers
+    // require the same even stamp before and after reading a slot.
+    struct Sample
+    {
+        std::atomic<uint64_t> stamp{0}, nanoseconds{0};
+        std::atomic<uint32_t> clock{0}, records{0}, groups{0}, viewport{0};
+    };
+    std::array<Sample, 64> samples{};
+    std::atomic<uint64_t> published{0}, invalid{0};
+}
+
+namespace rumble_object_diagnostics
+{
+    struct Entry
+    {
+        std::atomic<uint64_t> stamp{0}, calls{0}, completed{0}, interrupted{0};
+        std::atomic<uint64_t> completedNanoseconds{0}, maximumNanoseconds{0};
+        std::atomic<uint32_t> model{0}, object{0};
+        std::atomic<uint64_t> submittedTags{0}, submittedBytes{0};
+        std::atomic<uint64_t> vuCompleted{0}, vuInterrupted{0}, vuNanoseconds{0}, vuMaximumNanoseconds{0};
+    };
+    // Single EE writer, bounded table; no allocations, samples, images or files.
+    std::array<Entry, 512> entries{};
+    std::atomic<uint64_t> overflow{0};
+    std::atomic<uint64_t> emittedTags{0}, matchedTags{0}, unownedTags{0}, mismatchedTags{0}, tagEvictions{0};
+    std::atomic<uint64_t> unownedVuCompleted{0}, unownedVuInterrupted{0}, unownedVuNanoseconds{0};
+}
+
+namespace rumble_producer_diagnostics
+{
+    struct Entry
+    {
+        std::atomic<uint64_t> stamp{0}, tags{0}, bytes{0}, completed{0}, interrupted{0}, nanoseconds{0}, maximum{0};
+        std::atomic<uint32_t> pc{0}, exampleSource{0};
+        std::atomic<uint32_t> node{0}, model{0};
+    };
+    std::array<Entry, 512> entries{};
+    std::atomic<uint64_t> overflow{0}, emitted{0}, matched{0};
+}
+
+ps2_game_overrides::DevelopmentProducerTiming ps2_game_overrides::developmentProducerTiming(uint32_t pc, uint32_t node)
+{
+    DevelopmentProducerTiming total{};
+    for (const auto &entry : rumble_producer_diagnostics::entries)
+        for (unsigned attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto stamp = entry.stamp.load(std::memory_order_acquire);
+            if (stamp & 1) continue;
+            if (entry.pc.load(std::memory_order_relaxed) != pc) break;
+            if (node && entry.node.load(std::memory_order_relaxed) != node) break;
+            const DevelopmentProducerTiming result{entry.tags.load(), entry.bytes.load(), entry.completed.load(),
+                entry.interrupted.load(), entry.nanoseconds.load(), entry.maximum.load(), entry.exampleSource.load()};
+            if (stamp == entry.stamp.load(std::memory_order_acquire))
+            {
+                total.submittedTags += result.submittedTags; total.submittedBytes += result.submittedBytes;
+                total.completed += result.completed; total.interrupted += result.interrupted;
+                total.nanoseconds += result.nanoseconds;
+                if (result.maximumNanoseconds > total.maximumNanoseconds) total.maximumNanoseconds = result.maximumNanoseconds;
+                total.exampleSource = result.exampleSource;
+                break;
+            }
+        }
+    return total;
+}
+
+ps2_game_overrides::DevelopmentObjectTiming ps2_game_overrides::developmentObjectTiming(uint32_t model, uint32_t object)
+{
+    DevelopmentObjectTiming total{};
+    for (const auto &entry : rumble_object_diagnostics::entries)
+        for (unsigned attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto stamp = entry.stamp.load(std::memory_order_acquire);
+            if (stamp & 1) continue;
+            if (entry.model.load(std::memory_order_relaxed) != model) break;
+            if (object && entry.object.load(std::memory_order_relaxed) != object) break;
+            const DevelopmentObjectTiming result{entry.calls.load(), entry.completed.load(), entry.interrupted.load(),
+                entry.completedNanoseconds.load(), entry.maximumNanoseconds.load(),
+                entry.submittedTags.load(), entry.submittedBytes.load(), entry.vuCompleted.load(),
+                entry.vuInterrupted.load(), entry.vuNanoseconds.load(), entry.vuMaximumNanoseconds.load()};
+            if (stamp == entry.stamp.load(std::memory_order_acquire))
+            {
+                total.calls += result.calls; total.completed += result.completed;
+                total.interrupted += result.interrupted;
+                total.submittedTags += result.submittedTags; total.submittedBytes += result.submittedBytes;
+                total.vuCompleted += result.vuCompleted; total.vuInterrupted += result.vuInterrupted;
+                total.vuNanoseconds += result.vuNanoseconds;
+                if (result.vuMaximumNanoseconds > total.vuMaximumNanoseconds)
+                    total.vuMaximumNanoseconds = result.vuMaximumNanoseconds;
+                total.completedNanoseconds += result.completedNanoseconds;
+                if (result.maximumNanoseconds > total.maximumNanoseconds)
+                    total.maximumNanoseconds = result.maximumNanoseconds;
+                break;
+            }
+        }
+    return total;
+}
+
+namespace
+{
+    constexpr uint32_t kInitPlayer = 0x17a680, kInput = 0x173f60;
+    constexpr uint32_t kBasic = 0x175790, kAllocate = 0x120e60;
+    constexpr uint32_t kAiHead = 0x1f2868, kDifficultyScale = 0x22873c;
+    PS2Runtime *pickupRuntime = nullptr;
+    PS2Runtime::RecompiledFunction pickupRender = nullptr;
+    PS2Runtime *objectTimingRuntime = nullptr;
+    PS2Runtime::RecompiledFunction objectRender = nullptr;
+    PS2Runtime::RecompiledFunction addObjectData = nullptr, clearObjectList = nullptr;
+    PS2Runtime::RecompiledFunction copyObjectData = nullptr;
+    struct ProducerScope { R5900Context *context = nullptr; uint32_t pc = 0; };
+    thread_local ProducerScope currentProducer{};
+    constexpr uint64_t kProducerCookie = UINT64_C(0x8000000000000000);
+    uint32_t diagnosticCallSite(const uint8_t *ram, uint32_t returnPc, uint32_t target)
+    {
+        if (!ram || returnPc < 0x100008 || returnPc > PS2_RAM_SIZE || (returnPc & 3)) return 0;
+        uint32_t instruction;
+        std::memcpy(&instruction, ram + returnPc - 8, 4);
+        const bool jal = (instruction >> 26) == 3 && ((instruction & 0x3ffffffu) << 2) == target;
+        const bool jalr = (instruction & 0xfc1fffffu) == 0x0000f809u; // JALR ra,rs
+        return jal || jalr ? returnPc - 8 : 0;
+    }
+    rumble_producer_diagnostics::Entry *producerEntry(uint32_t pc, uint32_t node, uint32_t model)
+    {
+        using namespace rumble_producer_diagnostics;
+        for (size_t probe = 0; probe < entries.size(); ++probe)
+        {
+            auto &entry = entries[(((pc >> 2) ^ (node >> 4) ^ (model >> 4)) + probe) % entries.size()];
+            const auto key = entry.pc.load(std::memory_order_relaxed);
+            if (!key || (key == pc && entry.node.load(std::memory_order_relaxed) == node &&
+                         entry.model.load(std::memory_order_relaxed) == model)) return &entry;
+        }
+        ++overflow;
+        return nullptr;
+    }
+    void observeCopiedObjectData(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (runtime != objectTimingRuntime || !copyObjectData)
+            throw std::runtime_error("Rumble copied data observer owner changed");
+        struct Restore
+        {
+            ProducerScope previous = currentProducer;
+            ~Restore() { currentProducer = previous; }
+        } restore;
+        currentProducer = {ctx, ctx->pc == 0x12c340 ? diagnosticCallSite(ram, getRegU32(ctx, 31), 0x12c340) : 0};
+        copyObjectData(ram, ctx, runtime);
+    }
+    struct ObjectScope
+    {
+        R5900Context *context = nullptr;
+        uint32_t object = 0, model = 0;
+    };
+    thread_local ObjectScope currentObject{};
+    struct ScopedObject
+    {
+        ObjectScope previous;
+        explicit ScopedObject(ObjectScope next) : previous(currentObject) { currentObject = next; }
+        ~ScopedObject() { currentObject = previous; }
+    };
+    struct ObjectTag
+    {
+        uint32_t address = 0, buffer = 0, object = 0, model = 0;
+        uint64_t tag = 0, tagData = 0;
+        uint32_t producerPc = 0, dataSource = 0;
+        uint32_t producerNode = 0, producerModel = 0;
+    };
+    // One EE writer. Bounded direct map: collisions discard attribution and
+    // are counted, never attributed to whichever object last used the slot.
+    std::array<ObjectTag, 4096> objectTags{};
+
+    uint64_t observeSubmittedObjectTag(void *owner, uint32_t channel, uint32_t address,
+                                   uint64_t tag, uint64_t tagData, uint32_t bytes) noexcept
+    {
+        if (owner != objectTimingRuntime || channel != 0x10009000u || ((tag >> 28) & 7u) != 3u) return 0;
+        using namespace rumble_object_diagnostics;
+        const auto &source = objectTags[(address >> 5) % objectTags.size()];
+        if (source.address != address || (!source.object && !source.producerPc)) { ++unownedTags; return 0; }
+        if (source.tag != tag || source.tagData != tagData || bytes != (tag & 0xffffu) * 16u)
+        { ++mismatchedTags; return 0; }
+        if (!source.object)
+        {
+            if (auto *entry = producerEntry(source.producerPc, source.producerNode, source.producerModel))
+            {
+                entry->stamp.fetch_add(1, std::memory_order_acq_rel);
+                entry->pc.store(source.producerPc, std::memory_order_relaxed);
+                entry->node.store(source.producerNode, std::memory_order_relaxed);
+                entry->model.store(source.producerModel, std::memory_order_relaxed);
+                entry->exampleSource.store(source.dataSource, std::memory_order_relaxed);
+                ++entry->tags; entry->bytes.fetch_add(bytes, std::memory_order_relaxed);
+                entry->stamp.fetch_add(1, std::memory_order_release);
+                ++rumble_producer_diagnostics::matched;
+                // Table keys never move/reuse until observer generation changes.
+                // Queued commands retain the exact mesh even if registers or
+                // guest node contents subsequently change.
+                return kProducerCookie | uint64_t(entry - rumble_producer_diagnostics::entries.data());
+            }
+            return 0;
+        }
+        for (size_t probe = 0; probe < entries.size(); ++probe)
+        {
+            auto &entry = entries[(((source.model >> 4) ^ (source.object >> 4)) + probe) % entries.size()];
+            if (entry.model.load(std::memory_order_relaxed) &&
+                (entry.model.load(std::memory_order_relaxed) != source.model ||
+                 entry.object.load(std::memory_order_relaxed) != source.object)) continue;
+            entry.stamp.fetch_add(1, std::memory_order_acq_rel);
+            entry.model.store(source.model, std::memory_order_relaxed);
+            entry.object.store(source.object, std::memory_order_relaxed);
+            ++entry.submittedTags;
+            entry.submittedBytes.fetch_add(bytes, std::memory_order_relaxed);
+            entry.stamp.fetch_add(1, std::memory_order_release);
+            ++matchedTags;
+            return (uint64_t(source.object) << 32) | source.model;
+        }
+        ++overflow;
+        return 0;
+    }
+
+    void observeObjectExecution(void *owner, uint64_t cookie, uint32_t, uint64_t ns, bool completed) noexcept
+    {
+        if (owner != objectTimingRuntime) return;
+        using namespace rumble_object_diagnostics;
+        if (!cookie)
+        {
+            if (completed) { ++unownedVuCompleted; unownedVuNanoseconds.fetch_add(ns, std::memory_order_relaxed); }
+            else ++unownedVuInterrupted;
+            return;
+        }
+        if (cookie & kProducerCookie)
+        {
+            const uint64_t index = cookie & ~kProducerCookie;
+            if (index < rumble_producer_diagnostics::entries.size())
+            {
+                auto *entry = &rumble_producer_diagnostics::entries[size_t(index)];
+                if (!entry->pc.load(std::memory_order_relaxed)) return;
+                entry->stamp.fetch_add(1, std::memory_order_acq_rel);
+                if (completed)
+                {
+                    ++entry->completed; entry->nanoseconds.fetch_add(ns, std::memory_order_relaxed);
+                    if (ns > entry->maximum.load(std::memory_order_relaxed)) entry->maximum.store(ns, std::memory_order_relaxed);
+                }
+                else ++entry->interrupted;
+                entry->stamp.fetch_add(1, std::memory_order_release);
+            }
+            return;
+        }
+        const uint32_t object = static_cast<uint32_t>(cookie >> 32), model = static_cast<uint32_t>(cookie);
+        for (size_t probe = 0; probe < entries.size(); ++probe)
+        {
+            auto &entry = entries[(((model >> 4) ^ (object >> 4)) + probe) % entries.size()];
+            if (entry.model.load(std::memory_order_relaxed) &&
+                (entry.model.load(std::memory_order_relaxed) != model ||
+                 entry.object.load(std::memory_order_relaxed) != object)) continue;
+            entry.stamp.fetch_add(1, std::memory_order_acq_rel);
+            entry.model.store(model, std::memory_order_relaxed); entry.object.store(object, std::memory_order_relaxed);
+            if (completed)
+            {
+                ++entry.vuCompleted;
+                entry.vuNanoseconds.fetch_add(ns, std::memory_order_relaxed);
+                if (ns > entry.vuMaximumNanoseconds.load(std::memory_order_relaxed))
+                    entry.vuMaximumNanoseconds.store(ns, std::memory_order_relaxed);
+            }
+            else ++entry.vuInterrupted;
+            entry.stamp.fetch_add(1, std::memory_order_release);
+            return;
+        }
+        ++overflow;
+    }
+
+    void observeObjectData(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (runtime != objectTimingRuntime || !addObjectData)
+            throw std::runtime_error("Rumble object data observer owner changed");
+        uint32_t list = 0, buffer = 0, address = 0;
+        const auto read = [&](uint32_t at, uint32_t &out)
+        {
+            if (!ram || at > PS2_RAM_SIZE - 4) return false;
+            std::memcpy(&out, ram + at, 4); return true;
+        };
+        const uint32_t gp = getRegU32(ctx, 28), data = getRegU32(ctx, 4), qwc = getRegU32(ctx, 5);
+        const bool found = ctx->pc == 0x12c290 && gp >= 0x7c3c &&
+            read(gp - 0x7c3c, list) && list <= PS2_RAM_SIZE - 12 &&
+            read(list + 8, buffer) && buffer <= PS2_RAM_SIZE - 0x2b148 &&
+            read(buffer + 0x2b144, address) && address >= buffer &&
+            address <= buffer + 0x2b130 && !(address & 15);
+        ObjectTag *slot = found ? &objectTags[(address >> 5) % objectTags.size()] : nullptr;
+        if (slot)
+        {
+            if (slot->address && slot->address != address) ++rumble_object_diagnostics::tagEvictions;
+            *slot = {}; // Also invalidate unowned writes and failed original calls.
+        }
+        const auto returnPc = getRegU32(ctx, 31);
+        const uint32_t producerPc = currentProducer.context == ctx && currentProducer.pc
+            ? currentProducer.pc : diagnosticCallSite(ram, returnPc, 0x12c290);
+        uint32_t producerNode = 0, producerModel = 0;
+        // Verified retail dataflow: scenery 161AB4 uses s3, track 16F944 s5.
+        // Both submit [node+28], with qwc=[ [node+10]+4 ] >> 2.
+        // A node identifies a mesh record, not a car/scene object instance.
+        const unsigned nodeRegister = producerPc == 0x161ab4 ? 19 : producerPc == 0x16f944 ? 21 : 0;
+        if (nodeRegister)
+        {
+            const uint32_t node = getRegU32(ctx, nodeRegister);
+            uint32_t model = 0, source = 0, words = 0;
+            if (node >= 0x100000 && node <= PS2_RAM_SIZE - 0x2c && !(node & 3) &&
+                read(node + 0x10, model) && model >= 0x100000 && model <= PS2_RAM_SIZE - 0x60 &&
+                read(node + 0x28, source) && source == data && read(model + 4, words) &&
+                !(words & 3) && (words >> 2) == qwc)
+            { producerNode = node; producerModel = model; }
+        }
+        addObjectData(ram, ctx, runtime);
+        if (!slot || ctx->pc != returnPc ||
+            qwc > 0xffff || data >= PS2_RAM_SIZE || (data & 15) || qwc * 16u > PS2_RAM_SIZE - data) return;
+        uint64_t tag = 0, tagData = 0;
+        std::memcpy(&tag, ram + address, 8); std::memcpy(&tagData, ram + address + 8, 8);
+        if (tag != ((uint64_t(data) << 32) | 0x30000000u | qwc) || tagData) return;
+        const bool objectKnown = currentObject.context == ctx && currentObject.object;
+        if (!objectKnown && !producerPc) return;
+        *slot = {address, buffer, objectKnown ? currentObject.object : 0, objectKnown ? currentObject.model : 0,
+                 tag, tagData, producerPc, data, producerNode, producerModel};
+        if (objectKnown) ++rumble_object_diagnostics::emittedTags;
+        else ++rumble_producer_diagnostics::emitted;
+    }
+
+    void observeObjectListClear(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (runtime != objectTimingRuntime || !clearObjectList)
+            throw std::runtime_error("Rumble object list observer owner changed");
+        if (ctx->pc == 0x12c470)
+            for (auto &tag : objectTags)
+                if (tag.buffer == getRegU32(ctx, 4)) tag = {};
+        clearObjectList(ram, ctx, runtime);
+    }
+
+    void observeObjectConstruction(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (runtime != objectTimingRuntime || !objectRender)
+            throw std::runtime_error("Rumble object timing owner changed");
+        const uint32_t object = getRegU32(ctx, 4);
+        uint32_t model = 0;
+        if (ram && ctx->pc == 0x168580 && ram[0x1f21e4] == 4 &&
+            object >= 0x100000 && object <= PS2_RAM_SIZE - 0x74)
+            std::memcpy(&model, ram + object + 0x70, 4);
+        if (!model || model >= PS2_RAM_SIZE)
+        {
+            ScopedObject scope({});
+            objectRender(ram, ctx, runtime);
+            return;
+        }
+        const auto returnPc = getRegU32(ctx, 31);
+        ScopedObject scope({ctx, object, model});
+        const auto begin = std::chrono::steady_clock::now();
+        auto publish = [&](bool complete)
+        {
+            const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - begin).count());
+            using namespace rumble_object_diagnostics;
+            for (size_t probe = 0; probe < entries.size(); ++probe)
+            {
+                auto &entry = entries[(((model >> 4) ^ (object >> 4)) + probe) % entries.size()];
+                if (entry.model.load(std::memory_order_relaxed) &&
+                    (entry.model.load(std::memory_order_relaxed) != model ||
+                     entry.object.load(std::memory_order_relaxed) != object)) continue;
+                entry.stamp.fetch_add(1, std::memory_order_acq_rel);
+                entry.model.store(model, std::memory_order_relaxed);
+                entry.object.store(object, std::memory_order_relaxed);
+                ++entry.calls;
+                if (complete)
+                {
+                    ++entry.completed;
+                    entry.completedNanoseconds.fetch_add(elapsed, std::memory_order_relaxed);
+                    const auto maximum = entry.maximumNanoseconds.load(std::memory_order_relaxed);
+                    if (elapsed > maximum) entry.maximumNanoseconds.store(elapsed, std::memory_order_relaxed);
+                }
+                else ++entry.interrupted;
+                entry.stamp.fetch_add(1, std::memory_order_release);
+                return;
+            }
+            ++overflow;
+        };
+        try { objectRender(ram, ctx, runtime); }
+        catch (...) { publish(false); throw; }
+        // Checkpoints can unwind the original before completion. Do not report
+        // that partial host call as a complete object's construction time.
+        publish(ctx->pc == returnPc);
+    }
+
+    void applyObjectTiming(PS2Runtime &runtime)
+    {
+        const char *enabled = std::getenv("PS2_RUMBLE_OBJECT_PROFILE");
+        if (!enabled || std::strcmp(enabled, "1") != 0 || !runtime.hasFunction(0x168580)) return;
+        if (runtime.lookupFunction(0x168580) == observeObjectConstruction) return;
+        objectTimingRuntime = &runtime;
+        objectRender = runtime.lookupFunction(0x168580);
+        for (auto &entry : rumble_object_diagnostics::entries)
+        {
+            entry.stamp.store(0); entry.model.store(0); entry.object.store(0); entry.calls.store(0);
+            entry.completed.store(0); entry.interrupted.store(0);
+            entry.completedNanoseconds.store(0); entry.maximumNanoseconds.store(0);
+            entry.submittedTags.store(0); entry.submittedBytes.store(0);
+            entry.vuCompleted.store(0); entry.vuInterrupted.store(0);
+            entry.vuNanoseconds.store(0); entry.vuMaximumNanoseconds.store(0);
+        }
+        rumble_object_diagnostics::overflow.store(0);
+        rumble_object_diagnostics::emittedTags.store(0); rumble_object_diagnostics::matchedTags.store(0);
+        rumble_object_diagnostics::unownedTags.store(0); rumble_object_diagnostics::mismatchedTags.store(0);
+        rumble_object_diagnostics::tagEvictions.store(0);
+        rumble_object_diagnostics::unownedVuCompleted.store(0);
+        rumble_object_diagnostics::unownedVuInterrupted.store(0);
+        rumble_object_diagnostics::unownedVuNanoseconds.store(0);
+        objectTags.fill({});
+        for (auto &entry : rumble_producer_diagnostics::entries)
+        {
+            entry.stamp.store(0); entry.pc.store(0); entry.exampleSource.store(0);
+            entry.node.store(0); entry.model.store(0);
+            entry.tags.store(0); entry.bytes.store(0); entry.completed.store(0);
+            entry.interrupted.store(0); entry.nanoseconds.store(0); entry.maximum.store(0);
+        }
+        rumble_producer_diagnostics::overflow.store(0);
+        rumble_producer_diagnostics::emitted.store(0); rumble_producer_diagnostics::matched.store(0);
+        if (runtime.hasFunction(0x12c290) && runtime.hasFunction(0x12c470))
+        {
+            addObjectData = runtime.lookupFunction(0x12c290);
+            clearObjectList = runtime.lookupFunction(0x12c470);
+            runtime.replaceFunction(0x12c290, observeObjectData);
+            runtime.replaceFunction(0x12c470, observeObjectListClear);
+            runtime.memory().setDmaTagObserver(observeSubmittedObjectTag, &runtime, observeObjectExecution);
+            if (runtime.hasFunction(0x12c340))
+            {
+                copyObjectData = runtime.lookupFunction(0x12c340);
+                runtime.replaceFunction(0x12c340, observeCopiedObjectData);
+            }
+        }
+        runtime.replaceFunction(0x168580, observeObjectConstruction);
+        RUNTIME_LOG("[Rumble object profile] 512 object/model totals; CPU display-list construction only, not deferred rendering");
+    }
+
+    void observePickups(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (runtime != pickupRuntime || !pickupRender)
+            throw std::runtime_error("Rumble pickup observer owner changed");
+        // Resuming the original function must not create another observation.
+        if (ram && ctx->pc == 0x1b6c70 && ram[0x1f21e4] == 4)
+        {
+            uint32_t queue = 0, count = 0;
+            std::memcpy(&queue, ram + 0x1f4a90, 4);
+            if (queue >= 0x100000 && queue <= PS2_RAM_SIZE - 0x1e04)
+            {
+                std::memcpy(&count, ram + queue + 0x1e00, 4);
+                const auto groups = count <= 160
+                    ? ps2_game_overrides::countDevelopmentPickupGroups(ram + queue, count * 48)
+                    : UINT32_MAX;
+                if (groups != UINT32_MAX)
+                {
+                    using namespace rumble_pickup_diagnostics;
+                    const auto sequence = published.load(std::memory_order_relaxed) + 1;
+                    auto &sample = samples[(sequence - 1) % samples.size()];
+                    sample.stamp.store(sequence * 2 - 1, std::memory_order_release);
+                    uint32_t clock = 0; std::memcpy(&clock, ram + 0x1f22b8, 4);
+                    sample.clock.store(clock, std::memory_order_relaxed);
+                    sample.records.store(count, std::memory_order_relaxed);
+                    sample.groups.store(groups, std::memory_order_relaxed);
+                    sample.viewport.store(getRegU32(ctx, 4), std::memory_order_relaxed);
+                    sample.nanoseconds.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+                    sample.stamp.store(sequence * 2, std::memory_order_release);
+                    published.store(sequence, std::memory_order_release);
+                }
+                else ++rumble_pickup_diagnostics::invalid;
+            }
+            else if (queue) ++rumble_pickup_diagnostics::invalid;
+        }
+        // Preserve original execution, arguments, memory and scheduler yields.
+        pickupRender(ram, ctx, runtime);
+    }
+
+    void applyPickupObserver(PS2Runtime &runtime)
+    {
+        const char *enabled = std::getenv("PS2_RUMBLE_PICKUP_PROFILE");
+        if (!enabled || std::strcmp(enabled, "1") != 0) return;
+        if (runtime.lookupFunction(0x1b6c70) == observePickups) return;
+        if (const auto original = runtime.lookupFunction(0x1b6c70))
+        {
+            pickupRuntime = &runtime; pickupRender = original;
+            rumble_pickup_diagnostics::published.store(0);
+            rumble_pickup_diagnostics::invalid.store(0);
+            for (auto &sample : rumble_pickup_diagnostics::samples) sample.stamp.store(0);
+            runtime.replaceFunction(0x1b6c70, observePickups);
+            RUNTIME_LOG("[Rumble pickup profile] enabled: 64 in-memory records; original rendering preserved");
+        }
+    }
+    struct Work;
+    struct State
+    {
+        PS2Runtime *runtime = nullptr;
+        PS2Runtime::RecompiledFunction init = nullptr, input = nullptr, basic = nullptr, allocate = nullptr;
+        Work *work = nullptr;
+        uint32_t car = 0, player = 0, ai = 0;
+        bool initializingPlayer = false, initializingAi = false, originalInput = false, ready = false;
+        bool extendedAllocation = false, reusedAiAllocation = false;
+        uint64_t decisions = 0;
+    };
+    // The development runner owns one runtime per process. A new application
+    // replaces this bounded state; handlers reject a different runtime owner.
+    std::shared_ptr<State> active;
+
+    struct UpgradeState
+    {
+        PS2Runtime *runtime;
+        PS2Runtime::RecompiledFunction prepare;
+        bool calling = false;
+    };
+    std::shared_ptr<UpgradeState> upgrades;
+
+    uint32_t checked(uint32_t at, size_t size)
+    {
+        if (!at || at >= PS2_RAM_SIZE || size > PS2_RAM_SIZE - at)
+            throw std::runtime_error("Rumble dev AI: invalid guest range");
+        return at;
+    }
+    uint32_t word(uint8_t *ram, uint32_t at)
+    {
+        uint32_t value; std::memcpy(&value, ram + checked(at, 4), 4); return value;
+    }
+    void put(uint8_t *ram, uint32_t at, uint32_t value)
+    {
+        std::memcpy(ram + checked(at, 4), &value, 4);
+    }
+
+    struct SpotState
+    {
+        PS2Runtime *runtime = nullptr;
+        PS2Runtime::RecompiledFunction input = nullptr, placement = nullptr;
+        ps2_game_overrides::DevelopmentRaceSpot spot;
+        ps2_game_overrides::DevelopmentRaceSpotGate gate;
+        uint32_t body = 0;
+        bool resetting = false, placed = false;
+    };
+    std::shared_ptr<SpotState> benchmarkSpot;
+
+    void spotPlacement(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = benchmarkSpot;
+        if (!s || s->runtime != runtime) throw std::runtime_error("Rumble benchmark owner changed");
+        // Only replace the position-query call inside this requested player's
+        // original Vehicle_Reset. Every other reset/query retains game behavior.
+        if (!s->resetting || ctx->pc != 0x153360 || getRegU32(ctx, 31) != 0x13621c ||
+            getRegU32(ctx, 4) != s->body + 0xd0 || getRegU32(ctx, 5) != s->body + 0xd0 ||
+            getRegU32(ctx, 6) != s->body + 0xa0)
+        { s->placement(ram, ctx, runtime); return; }
+        auto matrix = s->spot.matrix;
+        matrix[13] -= .625f; // Original reset immediately adds its recovery lift.
+        std::memcpy(ram + checked(s->body + 0xa0, sizeof(matrix)), matrix.data(), sizeof(matrix));
+        s->placed = true;
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void spotInput(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = benchmarkSpot;
+        if (!s || s->runtime != runtime) throw std::runtime_error("Rumble benchmark owner changed");
+        const auto car = getRegU32(ctx, 4);
+        if (ctx->pc != kInput || s->resetting || car != word(ram, 0x1f22a0) || ram[0x1f21e4] != 4)
+        { s->input(ram, ctx, runtime); return; }
+        checked(car, 0x160);
+        const auto config = word(ram, 0x1f21c0);
+        checked(config, 0x30);
+        const auto track = uint32_t(ram[0x2288b0]) * 2 + ram[0x2288b1];
+        const bool eligible = track == s->spot.track && word(ram, 0x1f21d0) == 1 &&
+            !word(ram, config + 0x28) && !word(ram, config + 0x2c) && !word(ram, car + 0x10c);
+        if (!s->gate.update(word(ram, 0x1f22b8), eligible))
+        { s->input(ram, ctx, runtime); return; }
+        const auto vehicle = checked(word(ram, car + 0xec), 0xb04);
+        s->body = checked(word(ram, vehicle + 12), 0x180);
+        s->resetting = true; s->placed = false;
+        // Resume the interrupted input with its original argument registers.
+        // Scheduler-owned guest stack avoids external writes racing physics.
+        ctx->pc = kInput;
+        runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
+        GuestInvocation call{};
+        call.kind = GuestInvocationKind::HleCall; call.tag = kInput;
+        call.context = *ctx; call.context.pc = 0x1361f0;
+        SET_GPR_U32(&call.context, 4, vehicle);
+        SET_GPR_U32(&call.context, 29, 0); SET_GPR_U32(&call.context, 31, 0);
+        call.onComplete = [s, ram](const R5900Context &, R5900Context &resume) {
+            s->resetting = false;
+            if (!s->placed) throw std::runtime_error("Rumble benchmark reset missed placement hook");
+            resume.pc = kInput;
+            RUNTIME_LOG("[Rumble benchmark] teleported track=" << s->spot.track << " clock=" << word(ram, 0x1f22b8)
+                << " position=" << s->spot.matrix[12] << "," << s->spot.matrix[13] << "," << s->spot.matrix[14]);
+        };
+        runtime->eeScheduler().invokeCurrent(std::move(call));
+    }
+
+    void applyBenchmarkSpot(PS2Runtime &runtime)
+    {
+        const char *setting = std::getenv("PS2_RUMBLE_DEV_TELEPORT");
+        if (!setting || !*setting) return;
+        if (benchmarkSpot && benchmarkSpot->runtime == &runtime) return;
+        auto s = std::make_shared<SpotState>();
+        if (!ps2_game_overrides::parseDevelopmentRaceSpot(setting, s->spot))
+            throw std::runtime_error("Rumble benchmark: invalid track/pose setting");
+        for (auto at : {kInput, 0x1361f0u, 0x153360u})
+            if (!runtime.hasFunction(at)) throw std::runtime_error("Rumble benchmark: required function missing");
+        s->runtime = &runtime; s->input = runtime.lookupFunction(kInput); s->placement = runtime.lookupFunction(0x153360);
+        benchmarkSpot = s;
+        runtime.replaceFunction(kInput, spotInput); runtime.replaceFunction(0x153360, spotPlacement);
+        RUNTIME_LOG("[Rumble benchmark] enabled for track=" << s->spot.track << "; GO + 3 game seconds; one reset per race");
+    }
+
+    struct DirectRace
+    {
+        PS2Runtime *runtime = nullptr;
+        PS2Runtime::RecompiledFunction cycle = nullptr;
+        PS2Runtime::RecompiledFunction notice = nullptr;
+        uint32_t driver = 0, track = 0, level = 0;
+        bool started = false;
+    };
+    std::shared_ptr<DirectRace> directRace;
+    void directRaceNotice(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = directRace;
+        if (!s || s->runtime != runtime) throw std::runtime_error("Rumble direct race owner changed");
+        // Startup callback167C20 returns0 for Continue, but keeps polling while
+        // the card operation owns the waiting-message pointer. Its caller then
+        // performs the original cleanup167860; never bypass an in-flight read.
+        const auto message = word(ram, 0x1f2080), waiting = word(ram, 0x1f2058);
+        if (!s->started && ctx->pc == 0x167c20 && message && message != waiting)
+        {
+            SET_GPR_U32(ctx, 2, 0); ctx->pc = getRegU32(ctx, 31);
+            RUNTIME_LOG("[Rumble direct race] startup notice Continue; original cleanup retained");
+            return;
+        }
+        s->notice(ram, ctx, runtime);
+    }
+    void directRaceIntro(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        // Presentation-only FE_PresentIntro; all module/asset initialization
+        // around the call still executes. Installed only for explicit dev race.
+        ctx->pc = getRegU32(ctx, 31);
+    }
+    void directRaceCycle(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = directRace;
+        if (!s || s->runtime != runtime) throw std::runtime_error("Rumble direct race owner changed");
+        if (s->started || ctx->pc != 0x183c10) { s->cycle(ram, ctx, runtime); return; }
+        const auto fe = checked(word(ram, 0x1f28fc), 0x1040);
+        const auto config = checked(word(ram, 0x1f21c0), 0x38);
+        uint16_t menu, next;
+        std::memcpy(&menu, ram + fe, 2); std::memcpy(&next, ram + fe + 4, 2);
+        // FE_PrepData queues menu100; the first cycle has not applied that
+        // transition yet. Its phase4 marker confirms all preparation finished.
+        if (word(ram, 0x1f21e4) != 4 || (menu != 100 && next != 100))
+            throw std::runtime_error("Rumble direct race requires initialized frontend");
+        // Verified single-player Single Race fields consumed by FE_PrepareRace.
+        // No unlock records, file data or memory-card saves are changed.
+        ram[0x22871a] = 1; ram[0x22871b] = 0; ram[0x228722] = 0;
+        ram[0x228886] = ram[0x228887] = ram[0x228888] = 0;
+        ram[0x228875] = 0; ram[0x228876] = 1; // Forgiving, power-ups active.
+        ram[0x228891] = 8; ram[0x228892] = 3; ram[0x228893] = 0;
+        ram[0x2288b0] = uint8_t(s->track / 2); ram[0x2288b1] = uint8_t(s->track % 2);
+        ram[fe + 0xa1b] = ram[fe + 0xa1c] = 0; ram[fe + 0xa1d] = 7;
+        put(ram, config + 0x28, 0); put(ram, config + 0x2c, 0);
+        // The ordinary car selector supplies controller/driver/class/order.
+        // PrepareRace owns opponent choice, sorting, model IDs and asset paths.
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            auto *entry = ram + 0x1f2171 + i * 8;
+            entry[0] = i ? 255 : 0; entry[1] = i ? 0 : uint8_t(s->driver);
+            entry[2] = uint8_t(s->level); entry[3] = i ? 100 : 0;
+            std::memcpy(ram + fe + 0x462 + i * 8, entry, 4);
+        }
+        s->started = true;
+        ctx->pc = 0x183c10;
+        runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
+        GuestInvocation call{};
+        call.kind = GuestInvocationKind::HleCall; call.tag = 0x183c10;
+        call.context = *ctx; call.context.pc = 0x1877d0;
+        SET_GPR_U32(&call.context, 4, 0);
+        SET_GPR_U32(&call.context, 29, 0); SET_GPR_U32(&call.context, 31, 0);
+        call.onComplete = [s, ram, fe](const R5900Context &, R5900Context &resume) {
+            // Enter the original loading handoff (FE event1974). FE_Cycle
+            // clears result slots, stops music and requests the real loader.
+            const uint16_t event = 1974, previous = 100, pending = 0xffff, zero = 0;
+            std::memcpy(ram + fe, &event, 2); std::memcpy(ram + fe + 2, &previous, 2);
+            std::memcpy(ram + fe + 4, &pending, 2); ram[fe + 6] = 1; ram[fe + 7] = 0;
+            std::memcpy(ram + 0x1f29f4, &zero, 2);
+            resume.pc = 0x183c10;
+            RUNTIME_LOG("[Rumble direct race] prepared driver=" << s->driver << " track=" << s->track
+                << " class=" << s->level << "; original loading handoff; no menu input");
+        };
+        runtime->eeScheduler().invokeCurrent(std::move(call));
+    }
+    void applyDirectRace(PS2Runtime &runtime)
+    {
+        const char *value = std::getenv("PS2_RUMBLE_DEV_RACE");
+        if (!value || !*value) return;
+        if (directRace && directRace->runtime == &runtime) return;
+        auto s = std::make_shared<DirectRace>();
+        std::istringstream input(value); input.imbue(std::locale::classic());
+        if (!(input >> s->driver >> s->track >> s->level) || s->driver >= 36 || s->track >= 15 || s->level >= 3)
+            throw std::runtime_error("Rumble direct race: invalid car/track/class");
+        input >> std::ws;
+        if (!input.eof()) throw std::runtime_error("Rumble direct race: trailing setting data");
+        for (auto at : {0x183c10u, 0x1877d0u, 0x183750u, 0x167c20u})
+            if (!runtime.hasFunction(at)) throw std::runtime_error("Rumble direct race: required function missing");
+        s->runtime = &runtime; s->cycle = runtime.lookupFunction(0x183c10); directRace = s;
+        s->notice = runtime.lookupFunction(0x167c20);
+        runtime.replaceFunction(0x183c10, directRaceCycle); runtime.replaceFunction(0x183750, directRaceIntro);
+        runtime.replaceFunction(0x167c20, directRaceNotice);
+        RUNTIME_LOG("[Rumble direct race] armed driver=" << s->driver << " track=" << s->track);
+    }
+
+    // PS2_RUMBLE_DEV_SKILLS="together" | "mixed": from 5 s after GO every car casts
+    // a power-up every 3 s (the same one, or a different one per car). 17F790 is the
+    // retail per-driver power-up update (driver, ticks, use mask); +134 is the held
+    // power-up and +124 its time left. Zero time makes computer drivers use it at once.
+    struct Skills { PS2Runtime *runtime; PS2Runtime::RecompiledFunction update; bool mixed, hold = false; std::array<uint32_t, 8> step{}; uint32_t logged = 0; };
+    std::shared_ptr<Skills> skills;
+    void skillUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static constexpr uint8_t kinds[] = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11}; // 4 = the random box
+        auto s = skills;
+        const uint32_t clock = word(ram, 0x1f22b8), car = getRegU32(ctx, 4);
+        if (s->hold) // "hold": the player always has one to use, the five that can be thrown both ways first
+        {
+            static constexpr uint8_t order[] = {0, 2, 3, 5, 7, 1, 6, 8, 9, 10, 11, 4};
+            if (ctx->pc == 0x17f790 && clock >= 4800 && car == word(ram, 0x1f22a0) && ram[checked(car, 0x180) + 0x134] == 0xff)
+            {
+                const uint8_t kind = order[s->logged++ % std::size(order)];
+                ram[car + 0x134] = kind; put(ram, car + 0x124, 36000); put(ram, car + 0x12c, 0);
+                RUNTIME_LOG("[Rumble skills] held kind=" << unsigned(kind) << std::endl);
+            }
+        }
+        else if (clock < 9600) s->step.fill(0), s->logged = 0;
+        else if (ctx->pc == 0x17f790 && car >= 0x100000 && car < 0x2000000 - 0x180)
+        {
+            const uint32_t step = (clock - 9600) / 3600 + 1;
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                if (word(ram, 0x1f2280 + i * 4) != car || s->step[i] == step) continue;
+                s->step[i] = step;
+                const auto kind = kinds[(step - 1 + (s->mixed ? i : 0)) % std::size(kinds)];
+                ram[car + 0x134] = kind; put(ram, car + 0x124, 0); put(ram, car + 0x12c, 0);
+                SET_GPR_U32(ctx, 6, getRegU32(ctx, 6) | 1);
+                if (s->logged != step) { s->logged = step; RUNTIME_LOG("[Rumble skills] clock=" << clock << " kind=" << unsigned(kind)); }
+            }
+        }
+        s->update(ram, ctx, runtime);
+    }
+    void applySkills(PS2Runtime &runtime)
+    {
+        const char *v = std::getenv("PS2_RUMBLE_DEV_SKILLS");
+        if (!v || !*v || (skills && skills->runtime == &runtime)) return;
+        if (!runtime.hasFunction(0x17f790)) throw std::runtime_error("Rumble skills: function missing");
+        skills = std::make_shared<Skills>(Skills{&runtime, runtime.lookupFunction(0x17f790), std::strcmp(v, "mixed") == 0, std::strcmp(v, "hold") == 0});
+        runtime.replaceFunction(0x17f790, skillUpdate);
+        RUNTIME_LOG("[Rumble skills] enabled: " << v);
+    }
+
+#include "rumble_lang.inl"
+#include "rumble_touch.inl"
+
+    // Called after retail has sorted the grid, before it loads car resources.
+    // +1 identifies a human controller; slot zero is not necessarily the player.
+    void upgradeGrid(uint8_t *ram)
+    {
+        const auto config = word(ram, 0x1f21c0);
+        checked(config, 0x30);
+        if (ram[0x22871a] != 1 || ram[0x22871b] != 0 || ram[0x228722] ||
+            ram[0x228887] || word(ram, config + 0x28) || word(ram, config + 0x2c))
+            throw std::runtime_error("Rumble dev upgrades require one-player Single Race");
+        const auto count = ram[0x1f2170];
+        if (count < 1 || count > 8) throw std::runtime_error("Rumble dev upgrades: invalid grid size");
+        std::array<uint8_t, 8> levels{}, models{};
+        unsigned humans = 0;
+        // Validate the entire grid before modifying any entry.
+        for (unsigned slot = 0; slot < count; ++slot)
+        {
+            const auto entry = 0x1f2170 + slot * 8;
+            const auto controller = ram[entry + 1], driver = ram[entry + 2];
+            if ((controller != 0 && controller != 255) || driver >= 36 || ram[entry + 3] > 2)
+                throw std::runtime_error("Rumble dev upgrades: unrecognized race entry");
+            const auto model = ram[0x1eac86 + driver * 28];
+            if (model >= 37) throw std::runtime_error("Rumble dev upgrades: invalid model index");
+            levels[slot] = controller == 0 ? 2 : 0; // Elite player, Rookie opponents.
+            humans += controller == 0;
+            models[slot] = static_cast<uint8_t>(model * 3 + levels[slot]);
+        }
+        if (humans != 1) throw std::runtime_error("Rumble dev upgrades: player identity is ambiguous");
+        for (unsigned slot = 0; slot < count; ++slot)
+        {
+            ram[0x1f2173 + slot * 8] = levels[slot];
+            ram[0x1f2176 + slot * 8] = models[slot];
+        }
+        RUNTIME_LOG("[Rumble dev upgrades] player=Elite opponents=Rookie; original retail loaders retained");
+    }
+
+    void prepareGrid(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = upgrades;
+        if (!s || s->runtime != runtime) throw std::runtime_error("Rumble dev upgrades: wrong runtime");
+        if (s->calling || getRegU32(ctx, 4) != 0) { s->prepare(ram, ctx, runtime); return; }
+        const auto ret = getRegU32(ctx, 31);
+        GuestInvocation call{};
+        call.kind = GuestInvocationKind::HleCall; call.tag = 0x1877d0;
+        call.context = *ctx; call.context.pc = 0x1877d0;
+        SET_GPR_U32(&call.context, 29, 0); SET_GPR_U32(&call.context, 31, 0);
+        call.onComplete = [s, ram, ret](const R5900Context &, R5900Context &resume)
+        {
+            s->calling = false;
+            upgradeGrid(ram);
+            resume.pc = ret;
+        };
+        s->calling = true;
+        ctx->pc = ret;
+        runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
+        runtime->eeScheduler().invokeCurrent(std::move(call));
+    }
+
+    void applyUpgrades(PS2Runtime &runtime)
+    {
+        const char *enabled = std::getenv("PS2_RUMBLE_DEV_UPGRADES");
+        if (!enabled || std::strcmp(enabled, "player-elite") != 0) return;
+        if (upgrades && upgrades->runtime == &runtime && runtime.lookupFunction(0x1877d0) == prepareGrid) return;
+        if (!runtime.hasFunction(0x1877d0)) throw std::runtime_error("Rumble dev upgrades: grid function missing");
+        upgrades = std::make_shared<UpgradeState>(UpgradeState{&runtime, runtime.lookupFunction(0x1877d0)});
+        runtime.replaceFunction(0x1877d0, prepareGrid);
+        RUNTIME_LOG("[Rumble dev upgrades] opt-in Elite player / Rookie opponents enabled");
+    }
+    std::shared_ptr<State> owner(PS2Runtime *runtime)
+    {
+        if (!active || active->runtime != runtime)
+            throw std::runtime_error("Rumble dev AI: unexpected runtime owner");
+        return active;
+    }
+
+    struct Work : std::enable_shared_from_this<Work>
+    {
+        std::shared_ptr<State> state;
+        uint8_t *ram;
+        uint32_t car, returnPc, ticks = 0;
+        uint32_t oldHead = 0, oldNext = 0, oldScale = 0, entry = 0;
+        uint8_t oldType = 0, oldDifficulty = 0;
+        uint8_t oldStart[16]{}, oldDirection[16]{};
+        uint32_t oldYaw = 0;
+        bool overlay = false, initOverlay = false;
+        explicit Work(std::shared_ptr<State> s, uint8_t *r, uint32_t c, uint32_t ret)
+            : state(std::move(s)), ram(r), car(c), returnPc(ret)
+        {
+            if (state->work) throw std::runtime_error("Rumble dev AI: nested operation");
+            state->work = this;
+        }
+        ~Work()
+        {
+            restore();
+            state->initializingPlayer = state->initializingAi = state->originalInput = false;
+            state->work = nullptr;
+        }
+        void restore() noexcept
+        {
+            if (!overlay) return;
+            std::memcpy(ram + car + 0x158, &state->player, 4);
+            std::memcpy(ram + kAiHead, &oldHead, 4);
+            std::memcpy(ram + car + 0x15c, &oldNext, 4);
+            std::memcpy(ram + kDifficultyScale, &oldScale, 4);
+            ram[car + 0xc6] = oldType;
+            ram[entry + 5] = oldDifficulty;
+            if (initOverlay)
+            {
+                std::memcpy(ram + 0x1f27e0, oldStart, 16);
+                std::memcpy(ram + car, oldDirection, 16);
+                std::memcpy(ram + car + 0x11c, &oldYaw, 4);
+            }
+            overlay = initOverlay = false;
+        }
+        void swap(bool initializing)
+        {
+            checked(car, 0x160); checked(state->player, 0xe0);
+            if (word(ram, car + 0x158) != state->player || ram[car + 0xc6] != 1)
+                throw std::runtime_error("Rumble dev AI: player identity changed");
+            const auto slot = ram[car + 0x137];
+            if (slot >= 8) throw std::runtime_error("Rumble dev AI: invalid player slot");
+            entry = 0x1f2170 + slot * 8;
+            oldHead = word(ram, kAiHead); oldNext = word(ram, car + 0x15c);
+            oldScale = word(ram, kDifficultyScale);
+            oldType = ram[car + 0xc6]; oldDifficulty = ram[entry + 5];
+            if (initializing)
+            {
+                std::memcpy(oldStart, ram + 0x1f27e0, 16);
+                std::memcpy(oldDirection, ram + car, 16);
+                oldYaw = word(ram, car + 0x11c);
+            }
+            overlay = true; initOverlay = initializing;
+            ram[car + 0xc6] = 7;
+            ram[entry + 5] = 2; // No Mercy, verified in retail1877D0.
+            put(ram, kDifficultyScale, 0x3f333333); // Original No Mercy factor0.7.
+            put(ram, car + 0x158, state->ai);
+            if (initializing)
+                std::memcpy(ram + 0x1f27e0, ram + car + 0x40, 16);
+            else
+            {
+                put(ram, kAiHead, car);
+                put(ram, car + 0x15c, 0); // MoveAll processes only this temporary member.
+            }
+        }
+        void invoke(R5900Context &parent, uint32_t address,
+                    std::initializer_list<uint32_t> arguments, unsigned next)
+        {
+            GuestInvocation call{};
+            call.kind = GuestInvocationKind::HleCall;
+            call.tag = kInput;
+            call.context = parent; call.context.pc = address;
+            unsigned reg = 4;
+            for (auto argument : arguments) { SET_GPR_U32(&call.context, reg, argument); ++reg; }
+            SET_GPR_U32(&call.context, 29, 0); SET_GPR_U32(&call.context, 31, 0);
+            call.onComplete = [work = shared_from_this(), next](const R5900Context &, R5900Context &resume)
+            { work->advance(next, resume); };
+            state->runtime->eeScheduler().invokeCurrent(std::move(call));
+        }
+        void advance(unsigned step, R5900Context &parent)
+        {
+            switch (step)
+            {
+            case 1: // The original player initializer owns the enlarged control allocation.
+                state->initializingPlayer = false;
+                if (!state->extendedAllocation)
+                    throw std::runtime_error("Rumble dev AI: player allocation interception was not observed");
+                state->car = car; state->player = word(ram, car + 0x158);
+                checked(state->player, 0xe0);
+                state->ai = state->player + 0x40;
+                state->ready = false; state->decisions = 0;
+                std::memset(ram + state->ai, 0, 0xa0);
+                parent.pc = returnPc;
+                RUNTIME_LOG("[Rumble dev AI] player control allocation extended; autopilot pending");
+                return;
+            case 2:
+                state->originalInput = false;
+                swap(!state->ready);
+                if (!state->ready)
+                {
+                    state->initializingAi = true;
+                    state->reusedAiAllocation = false;
+                    invoke(parent, 0x179e50, {car}, 3);
+                    return;
+                }
+                advance(4, parent);
+                return;
+            case 3:
+                state->initializingAi = false;
+                if (!state->reusedAiAllocation || word(ram, car + 0x158) != state->ai || ram[state->ai + 0x3e] != 2)
+                    throw std::runtime_error("Rumble dev AI: original AI initialization did not match No Mercy");
+                restore(); state->ready = true; swap(false);
+                RUNTIME_LOG("[Rumble dev AI] original NPC logic active for player; difficulty=No Mercy");
+                advance(4, parent);
+                return;
+            case 4: // Original NPC weapon choice, nearby-object search, goal selection, steering.
+            {
+                const uint32_t weapons = (static_cast<int8_t>(ram[car + 0x134]) >= 0 ? 1u : 0u) |
+                                         (static_cast<int8_t>(ram[car + 0x135]) >= 0 ? 2u : 0u);
+                invoke(parent, 0x17f790, {car, ticks, weapons}, 5);
+                return;
+            }
+            case 5: invoke(parent, 0x178140, {car, ticks}, 6); return;
+            case 6: invoke(parent, 0x178c90, {car, ticks}, 7); return;
+            case 7: invoke(parent, 0x1760b0, {ticks}, 8); return;
+            case 8:
+            {
+                const uint32_t physics = word(ram, car + 0xec);
+                checked(physics, 0xa20);
+                float steering, amount, maximum;
+                std::memcpy(&steering, ram + state->ai + 0x2c, 4);
+                std::memcpy(&amount, ram + state->ai + 0x34, 4);
+                std::memcpy(&maximum, ram + physics + 0x4c, 4);
+                const uint8_t mode = ram[state->ai + 0x38];
+                if (!std::isfinite(steering) || !std::isfinite(amount) || !std::isfinite(maximum) ||
+                    maximum <= 0 || mode > 2)
+                    throw std::runtime_error("Rumble dev AI: invalid original steering output");
+                // Same AI-to-physics transfer as retail17AE50; retain normal physics.
+                ram[physics + 0x34] = static_cast<uint8_t>(1 | (mode == 2 ? 2 : mode == 1 ? 4 : 8));
+                std::memcpy(ram + physics + (mode == 0 ? 0x40 : 0x3c), &amount, 4);
+                steering /= maximum;
+                std::memcpy(ram + physics + 0x38, &steering, 4);
+                restore(); ++state->decisions;
+                if (state->decisions == 1 || state->decisions % 600 == 0)
+                    RUNTIME_LOG("[Rumble dev AI] decisions=" << state->decisions << " clock=" << word(ram, 0x1f22b8));
+                parent.pc = returnPc;
+                return;
+            }
+            default: throw std::runtime_error("Rumble dev AI: invalid continuation");
+            }
+        }
+    };
+
+    void initialize(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = owner(runtime);
+        if (s->initializingPlayer) { s->init(ram, ctx, runtime); return; }
+        auto work = std::make_shared<Work>(s, ram, getRegU32(ctx, 4), getRegU32(ctx, 31));
+        s->initializingPlayer = true;
+        s->extendedAllocation = false;
+        const auto descriptor = getRegU32(ctx, 5);
+        ctx->pc = work->returnPc;
+        runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
+        work->invoke(*ctx, kInitPlayer, {work->car, descriptor}, 1);
+    }
+    void allocate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = owner(runtime);
+        const auto caller = getRegU32(ctx, 31);
+        if (s->initializingPlayer && caller == 0x17a6dc && getRegU32(ctx, 4) == 0x40)
+        {
+            SET_GPR_U32(ctx, 4, 0xe0); // Freed with the original player control block.
+            s->extendedAllocation = true;
+        }
+        if (s->initializingAi && caller == 0x179e88 && getRegU32(ctx, 4) == 0xa0)
+        {
+            s->reusedAiAllocation = true;
+            SET_GPR_U32(ctx, 2, s->ai); ctx->pc = caller; return;
+        }
+        s->allocate(ram, ctx, runtime);
+    }
+    void basic(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = owner(runtime);
+        if (s->initializingAi && getRegU32(ctx, 4) == s->car && getRegU32(ctx, 31) == 0x179e78)
+        {
+            ctx->pc = getRegU32(ctx, 31); return; // Player already owns initialized body/camera/laps.
+        }
+        s->basic(ram, ctx, runtime);
+    }
+    void input(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        auto s = owner(runtime);
+        const auto car = getRegU32(ctx, 4);
+        if (s->originalInput || car != s->car || ram[0x1f21e4] != 4 || word(ram, car + 0x10c))
+        { s->input(ram, ctx, runtime); return; }
+        const auto config = word(ram, 0x1f21c0);
+        if (word(ram, 0x1f21d0) != 1 || word(ram, config + 0x28) || word(ram, config + 0x2c))
+            throw std::runtime_error("Rumble dev AI currently requires one player in a normal race");
+        auto work = std::make_shared<Work>(s, ram, car, getRegU32(ctx, 31));
+        work->ticks = getRegU32(ctx, 6);
+        s->originalInput = true;
+        const auto controls = getRegU32(ctx, 5);
+        ctx->pc = work->returnPc;
+        runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
+        work->invoke(*ctx, kInput, {car, controls, work->ticks}, 2);
+    }
+    void apply(PS2Runtime &runtime)
+    {
+        applyUpgrades(runtime);
+        applyPickupObserver(runtime);
+        applyObjectTiming(runtime);
+        applyBenchmarkSpot(runtime);
+        applyDirectRace(runtime);
+        applySkills(runtime);
+        applyTouch(runtime);
+        const char *enabled = std::getenv("PS2_RUMBLE_DEV_AI");
+        if (!enabled || std::strcmp(enabled, "no-mercy") != 0) return;
+        if (active && active->runtime == &runtime && runtime.lookupFunction(kInput) == input) return;
+        for (auto at : {kInitPlayer, kInput, kBasic, kAllocate, 0x179e50u, 0x17f790u,
+                        0x178140u, 0x178c90u, 0x1760b0u})
+            if (!runtime.hasFunction(at)) throw std::runtime_error("Rumble dev AI: required guest function missing");
+        if (active && active->work) throw std::runtime_error("Rumble dev AI: another operation is active");
+        auto s = std::make_shared<State>(); s->runtime = &runtime;
+        s->init = runtime.lookupFunction(kInitPlayer); s->input = runtime.lookupFunction(kInput);
+        s->basic = runtime.lookupFunction(kBasic); s->allocate = runtime.lookupFunction(kAllocate);
+        active = std::move(s);
+        runtime.replaceFunction(kInitPlayer, initialize); runtime.replaceFunction(kInput, input);
+        runtime.replaceFunction(kBasic, basic); runtime.replaceFunction(kAllocate, allocate);
+        RUNTIME_LOG("[Rumble dev AI] opt-in No Mercy autopilot hooks installed");
+    }
+}
+namespace ps2_game_overrides
+{
+    bool parseDevelopmentRaceSpot(std::string_view text, DevelopmentRaceSpot &spot)
+    {
+        if (text.size() > 1024) return false;
+        std::istringstream input{std::string(text)};
+        input.imbue(std::locale::classic());
+        DevelopmentRaceSpot candidate{};
+        if (!(input >> candidate.track) || candidate.track >= 15) return false;
+        for (auto &v : candidate.matrix) if (!(input >> v) || !std::isfinite(v)) return false;
+        input >> std::ws;
+        if (!input.eof()) return false;
+        const auto &m = candidate.matrix;
+        if (m[3] || m[7] || m[11] || m[15] != 1) return false;
+        for (unsigned a = 0; a < 3; ++a)
+            for (unsigned b = a; b < 3; ++b)
+            {
+                float dot = 0;
+                for (unsigned i = 0; i < 3; ++i) dot += m[a*4+i] * m[b*4+i];
+                if (std::abs(dot - (a == b ? 1.f : 0.f)) > .02f) return false;
+            }
+        const float determinant = m[0]*(m[5]*m[10]-m[6]*m[9]) - m[1]*(m[4]*m[10]-m[6]*m[8]) + m[2]*(m[4]*m[9]-m[5]*m[8]);
+        if (determinant < .98f) return false;
+        for (unsigned i = 12; i < 15; ++i) if (std::abs(m[i]) > 100000) return false;
+        spot = candidate; return true;
+    }
+
+    bool DevelopmentRaceSpotGate::update(uint32_t clock, bool eligible)
+    {
+        if (clock < previousClock) { observedStart = false; fired = false; }
+        previousClock = clock;
+        if (!eligible) return false;
+        if (clock <= 3600) observedStart = true;
+        if (!observedStart || fired || clock < 7200) return false;
+        fired = true; return true;
+    }
+
+    uint32_t countDevelopmentPickupGroups(const uint8_t *records, uint32_t bytes)
+    {
+        if (bytes > 160 * 48 || bytes % 48 || (!records && bytes)) return UINT32_MAX;
+        const auto word = [](const uint8_t *p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+        const auto format = [](const uint8_t *p, uint8_t type) {
+            return p[36] == 0 && p[37] == type && p[38] == 1;
+        };
+        uint32_t groups = 0;
+        for (uint32_t i = 0; i + 3 * 48 <= bytes; i += 48)
+        {
+            const auto *a = records + i, *b = a + 48, *c = b + 48;
+            if (std::memcmp(a, b, 16) || std::memcmp(a, c, 16) ||
+                word(a + 16) || word(b + 16) || word(c + 16) ||
+                word(a + 20) != 0x60ffa8a8 || word(b + 20) != 0x60ffa8a8 ||
+                word(c + 20) != 0x80ffb8b8 || !format(a, 2) || !format(b, 2) || !format(c, 4)) continue;
+            ++groups; i += 2 * 48;
+        }
+        return groups;
+    }
+
+    bool applyDevelopmentGlitchFrame(std::vector<uint8_t> &rgba, uint32_t width,
+                                    uint32_t height, uint64_t tick, bool enabled)
+    {
+        if (!enabled || !width || !height || rgba.size() % 4u ||
+            rgba.size() / 4u / width != height || rgba.size() / 4u % width) return false;
+        // Deliberately imitate a scrambled palette/texture atlas in a host copy.
+        // Stable blocks change slowly; no random state, game writes or asset edits.
+        const uint32_t phase = static_cast<uint32_t>(tick / 120u);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                auto *p = rgba.data() + (size_t(y) * width + x) * 4u;
+                const uint8_t r = p[0], g = p[1], b = p[2];
+                if (!(r | g | b)) continue;
+                uint32_t tile = (x / 24u) * 0x45d9f3bu ^ (y / 16u) * 0x119de1f3u ^ phase;
+                tile ^= tile >> 16u;
+                if (tile % 29u == 0u)
+                {
+                    p[0] = static_cast<uint8_t>(r | 0xb0u);
+                    p[1] = static_cast<uint8_t>(g | 0xb0u);
+                    p[2] = static_cast<uint8_t>(b | 0xb0u);
+                }
+                else
+                {
+                    p[0] = static_cast<uint8_t>((g & 0xe0u) ^ ((tile & 3u) << 5u));
+                    p[1] = static_cast<uint8_t>((b & 0xe0u) ^ (((tile >> 2u) & 3u) << 5u));
+                    p[2] = static_cast<uint8_t>((r & 0xe0u) ^ (((tile >> 4u) & 3u) << 5u));
+                }
+                // Preserve source alpha and buffer dimensions exactly.
+            }
+        return true;
+    }
+
+    void registerRumbleDevOverride()
+    {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            registerDescriptor({"Rumble Racing USA retail dev AI", "SLUS_201.74", 0x100008, 0x5720d8d8, apply});
+        });
+    }
+}

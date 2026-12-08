@@ -1,0 +1,213 @@
+#include "runtime/ps2_pad.h"
+#include "ps2_host_backend.h"
+#include "rr_touch.h"
+#include <cstring>
+#include <charconv>
+#include <cstdlib>
+#include <stdexcept>
+
+namespace
+{
+    constexpr uint8_t kPadAnalogMarker = 0x73;
+    constexpr uint8_t kPadStickCenter = 0x80;
+
+    constexpr uint16_t PAD_LEFT = 0x0080u;
+    constexpr uint16_t PAD_DOWN = 0x0040u;
+    constexpr uint16_t PAD_RIGHT = 0x0020u;
+    constexpr uint16_t PAD_UP = 0x0010u;
+    constexpr uint16_t PAD_START = 0x0008u;
+    constexpr uint16_t PAD_R3 = 0x0004u;
+    constexpr uint16_t PAD_L3 = 0x0002u;
+    constexpr uint16_t PAD_SELECT = 0x0001u;
+    constexpr uint16_t PAD_SQUARE = 0x8000u;
+    constexpr uint16_t PAD_CROSS = 0x4000u;
+    constexpr uint16_t PAD_CIRCLE = 0x2000u;
+    constexpr uint16_t PAD_TRIANGLE = 0x1000u;
+    constexpr uint16_t PAD_R1 = 0x0800u;
+    constexpr uint16_t PAD_L1 = 0x0400u;
+    constexpr uint16_t PAD_R2 = 0x0200u;
+    constexpr uint16_t PAD_L2 = 0x0100u;
+}
+
+PSPadBackend::PSPadBackend()
+{
+    const char *bindings = std::getenv("PS2_PAD_KEYS");
+    if (bindings && !setKeyboardBindings(bindings))
+        throw std::runtime_error("Invalid PS2_PAD_KEYS keyboard mapping");
+}
+
+bool PSPadBackend::setKeyboardBindings(std::string_view text)
+{
+    static constexpr std::array<std::string_view, 24> names = {
+        "Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left",
+        "L2", "R2", "L1", "R1", "Triangle", "Circle", "Cross", "Square",
+        "LLeft", "LRight", "LUp", "LDown", "RLeft", "RRight", "RUp", "RDown"};
+    decltype(m_keyboard) keys{};
+    std::array<bool, 24> seen{};
+    const bool custom = !text.empty();
+    while (!text.empty())
+    {
+        const auto separator = text.find(';');
+        const auto entry = text.substr(0, separator);
+        const auto equals = entry.find('=');
+        if (equals == std::string_view::npos) return false;
+        size_t control = 0;
+        while (control < names.size() && names[control] != entry.substr(0, equals)) ++control;
+        if (control == names.size() || seen[control]) return false;
+        seen[control] = true;
+        auto values = entry.substr(equals + 1);
+        for (size_t index = 0;; ++index)
+        {
+            if (index >= 2 || values.empty()) return false;
+            const auto comma = values.find(',');
+            const auto value = values.substr(0, comma);
+            int key = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), key);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || key < 1 || key > 348)
+                return false;
+            keys[control][index] = key;
+            if (comma == std::string_view::npos) break;
+            values.remove_prefix(comma + 1);
+        }
+        if (separator == std::string_view::npos) break;
+        text.remove_prefix(separator + 1);
+    }
+    m_keyboard = keys;
+    m_customKeyboard = custom;
+    return true;
+}
+
+void PSPadBackend::applyKeyboardState(uint8_t *data, bool (*keyDown)(int)) const
+{
+    if (!m_customKeyboard || !data || !keyDown) return;
+    auto pressed = [&](size_t control) {
+        for (int key : m_keyboard[control]) if (key && keyDown(key)) return true;
+        return false;
+    };
+    uint16_t buttons = static_cast<uint16_t>(data[2] | (uint16_t(data[3]) << 8u));
+    for (size_t control = 0; control < 16; ++control)
+        if (pressed(control)) buttons &= ~(uint16_t(1) << control);
+    data[2] = static_cast<uint8_t>(buttons);
+    data[3] = static_cast<uint8_t>(buttons >> 8u);
+    for (size_t axis = 0; axis < 4; ++axis)
+    {
+        const bool negative = pressed(16 + axis * 2), positive = pressed(17 + axis * 2);
+        // Retain physical-stick input when no keyboard direction is held;
+        // opposing keyboard directions cancel to the neutral center.
+        if (negative || positive)
+            data[axis < 2 ? 6 + axis : 2 + axis] = negative == positive ? 128 : negative ? 0 : 255;
+    }
+}
+
+bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
+{
+    if (!data || size < 32 || port < 0 || port >= 2 || slot != 0)
+        return false;
+
+    std::memset(data, 0, 32);
+    data[0] = 0x01;
+    data[1] = kPadAnalogMarker;
+    data[2] = 0xFF;
+    data[3] = 0xFF;
+    data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+
+    uint16_t btns = 0xFFFFu;
+    // A physical host gamepad belongs to one PS2 port. Keyboard input belongs
+    // to port zero; broadcasting it makes games detect player two's controller.
+    const int kGamepad = port;
+    const bool useGamepad = IsGamepadAvailable(kGamepad);
+    auto clearBit = [&btns](uint16_t mask)
+    { btns &= ~mask; };
+
+    if (useGamepad)
+    {
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
+            clearBit(PAD_UP);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+            clearBit(PAD_DOWN);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+            clearBit(PAD_LEFT);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+            clearBit(PAD_RIGHT);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+            clearBit(PAD_CROSS);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+            clearBit(PAD_CIRCLE);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
+            clearBit(PAD_SQUARE);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+            clearBit(PAD_TRIANGLE);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
+            clearBit(PAD_L1);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+            clearBit(PAD_R1);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
+            clearBit(PAD_L2);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
+            clearBit(PAD_R2);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
+            clearBit(PAD_START);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
+            clearBit(PAD_SELECT);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
+            clearBit(PAD_L3);
+        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
+            clearBit(PAD_R3);
+
+        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
+        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
+        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
+        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+        data[6] = static_cast<uint8_t>(128 + lx * 127);
+        data[7] = static_cast<uint8_t>(128 + ly * 127);
+        data[4] = static_cast<uint8_t>(128 + rx * 127);
+        data[5] = static_cast<uint8_t>(128 + ry * 127);
+    }
+    else if (port == 0 && !m_customKeyboard)
+    {
+        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+            clearBit(PAD_UP);
+        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
+            clearBit(PAD_DOWN);
+        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
+            clearBit(PAD_LEFT);
+        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
+            clearBit(PAD_RIGHT);
+        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
+            clearBit(PAD_CROSS);
+        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
+            clearBit(PAD_CIRCLE);
+        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+            clearBit(PAD_SQUARE);
+        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+            clearBit(PAD_TRIANGLE);
+        if (IsKeyDown(KEY_Q))
+            clearBit(PAD_L1);
+        if (IsKeyDown(KEY_E))
+            clearBit(PAD_R1);
+        if (IsKeyDown(KEY_LEFT_SHIFT))
+            clearBit(PAD_L2);
+        if (IsKeyDown(KEY_RIGHT_SHIFT))
+            clearBit(PAD_R2);
+        if (IsKeyDown(KEY_ENTER))
+            clearBit(PAD_START);
+        if (IsKeyDown(KEY_TAB))
+            clearBit(PAD_SELECT);
+    }
+
+    data[2] = static_cast<uint8_t>(btns & 0xFF);
+    data[3] = static_cast<uint8_t>(btns >> 8);
+    if (port == 0 || port == 1)
+    {
+        if (port == 0) applyKeyboardState(data, IsKeyDown);
+        const uint64_t touch = (port ? rr_touch::second : rr_touch::state).load(std::memory_order_relaxed); // local
+        if (touch != rr_touch::kIdle)
+        {
+            data[2] &= uint8_t(~(touch >> 8)); data[3] &= uint8_t(~touch);
+            const int slots[4] = {6, 7, 4, 5};
+            for (int i = 0; i < 4; ++i)
+                if (const uint8_t v = uint8_t(touch >> (16 + i * 8)); v != 0x80) data[slots[i]] = v;
+        }
+    }
+    return true;
+}

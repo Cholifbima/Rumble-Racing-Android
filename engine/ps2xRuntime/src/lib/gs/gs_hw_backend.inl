@@ -1,0 +1,1603 @@
+// local: hardware-rasterised GS renderer for Rumble Racing (PS2_GS_HW=1).
+// Host VRAM stays the source for textures and uploads; the colour buffers and
+// depth live as GPU render targets. Included by gs_diligent_device.cpp.
+#include "runtime/gs/gs_backend.h"
+#include "rr_gfx.h"
+#include "rr_touch.h"
+#include "runtime/gs/gs_cpu_backend.h"
+#include "Graphics/GraphicsEngine/interface/Texture.h"
+#include "Graphics/GraphicsEngine/interface/Sampler.h"
+#include "Graphics/GraphicsEngine/interface/PipelineResourceSignature.h"
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <cstdio>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include "hw_share.inl"
+#endif
+
+namespace
+{
+constexpr char HwShader[] = R"hlsl(
+struct VSIn
+{
+    float3 pos : ATTRIB0;
+    float4 col : ATTRIB1;
+    float3 stq : ATTRIB2;
+    uint flags : ATTRIB3;
+    float4 extra : ATTRIB4;
+};
+struct PSIn
+{
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+    float3 stq : TEXCOORD0;
+    nointerpolation uint flags : FLAGS;
+    float4 extra : COLOR1;
+};
+#ifdef VERTEX
+void main(in VSIn i, out PSIn o)
+{
+    o.pos = float4(i.pos, 1.0); o.col = i.col; o.stq = i.stq; o.flags = i.flags; o.extra = i.extra;
+}
+#else
+Texture2D g_Tex;
+SamplerState g_Tex_sampler;
+float4 main(in PSIn i) : SV_Target
+{
+    const float K = 255.0 / 128.0;
+    uint f = i.flags;
+#ifdef SPEC
+    const uint S = SPEC; // what this pipeline always draws; the compiler drops the rest
+#else
+    uint S = f;
+#endif
+    float4 c = i.col;
+#if !defined(SPEC) || (SPEC & 1)
+    float4 t = g_Tex.Sample(g_Tex_sampler, i.stq.xy / i.stq.z);
+    if ((S & 1u) != 0u)
+    {
+        if ((S & (1u << 18)) != 0u) t = float4(0.5, 0.5, 0.5, lerp(i.extra.r, i.extra.g, t.r));
+        uint tfx = (S >> 1) & 3u;
+        bool tcc = (S & 8u) != 0u;
+        if (tfx == 0u) { t.rgb = saturate(t.rgb * c.rgb * K); t.a = tcc ? saturate(t.a * c.a * K) : c.a; }
+        else if (tfx == 1u) { t.a = tcc ? t.a : c.a; }
+        else
+        {
+            t.rgb = saturate(t.rgb * c.rgb * K + c.a);
+            t.a = !tcc ? c.a : tfx == 2u ? saturate(t.a + c.a) : t.a;
+        }
+        c = t;
+    }
+#endif
+    if ((S & (1u << 17)) != 0u) c.rgb = lerp(i.extra.rgb, c.rgb, i.extra.a);
+#ifdef ATE
+    uint method = (S >> 4) & 7u, a8 = uint(c.a * 255.0 + 0.5), ref = (f >> 7) & 255u;
+    bool ok = method == 1u || (method == 2u && a8 < ref) || (method == 3u && a8 <= ref) ||
+        (method == 4u && a8 == ref) || (method == 5u && a8 >= ref) || (method == 6u && a8 > ref) ||
+        (method == 7u && a8 != ref);
+    if (!ok) discard;
+#endif
+    uint mode = (S >> 28) & 7u;
+    float af = ((S & (1u << 19)) != 0u ? float((f >> 20) & 255u) / 128.0 : c.a * K);
+    if (mode == 1u) c.rgb *= af;
+    else if (mode == 2u) c.rgb *= saturate(1.0 - af);
+    else if (mode == 3u) c.rgb = float3(af, af, af);
+    else if (mode == 4u) c.rgb *= 1.0 + af;
+    else if (mode == 5u) c.rgb = float3(0.0, 0.0, 0.0);
+    return float4(c.rgb, saturate(af));
+}
+#endif
+)hlsl";
+
+class GSHwBackend final : public GSRasterBackend
+{
+    static constexpr uint32_t VramSize = 4u << 20;
+    struct Vertex { float x, y, z; uint32_t rgba; float s, t, q; uint32_t flags, extra; };
+    struct Target
+    {
+        RefCntAutoPtr<ITexture> tex;
+        std::array<RefCntAutoPtr<IShaderResourceBinding>, 8> srb;
+        uint32_t fbp = 0, fbw = 0, w = 0, h = 0; // logical size
+        uint64_t drawn = 0, synced = 0;
+        bool fresh = true;
+    };
+    struct Texture
+    {
+        RefCntAutoPtr<ITexture> tex;
+        std::array<RefCntAutoPtr<IShaderResourceBinding>, 8> srb;
+        uint64_t used = 0;
+        uint8_t amin = 0, amax = 255;
+        bool wide = false; // a menu picture made for wide screens
+    };
+    // One guest texture register setting; several may show the same picture.
+    struct TextureEntry
+    {
+        std::shared_ptr<Texture> image;
+        std::vector<uint16_t> pages;
+        uint64_t checked = 0, stamp = 0, used = 0;
+    };
+    struct Item
+    {
+        uint32_t pso = 0, first = 0, count = 0, stencil = 0;
+        IShaderResourceBinding *srb = nullptr;
+        uint16_t sc[4]{};
+    };
+    struct Pass { Target *target = nullptr; bool mask = false; std::vector<Item> items; };
+    // Resolved state of the current run of primitives.
+    struct Resolved
+    {
+        bool skip = true, sprite = false, twoPass = false, ate = false;
+        uint32_t psoColor = 0, flags = 0, extra = 0, afail = 0;
+        IShaderResourceBinding *srb = nullptr;
+        Target *target = nullptr;
+        bool mask = false;
+        uint8_t amin = 0, amax = 255;
+        bool textured = false, tcc = false, zwrite = false, colorOn = true;
+        uint32_t stencil = 0, stencilRef = 0;
+        uint32_t zfunc = 0, blend = 0;
+        float su = 1.f, sv = 1.f; // texture size relative to a sampled target
+    };
+
+    GSCpuBackend cpu;
+    uint8_t *vram = nullptr;
+    mutable std::mutex mutex;
+    RefCntAutoPtr<IRenderDevice> device;
+    RefCntAutoPtr<IDeviceContext> ctx;
+    RefCntAutoPtr<IPipelineResourceSignature> signature;
+    RefCntAutoPtr<IShader> vs, ps[2];
+    std::array<RefCntAutoPtr<ISampler>, 16> samplers;
+    std::unordered_map<uint32_t, RefCntAutoPtr<IPipelineState>> psos;
+    TEXTURE_FORMAT depthFormat = TEX_FORMAT_D24_UNORM_S8_UINT;
+    uint32_t sx = 1, sy = 1;
+    bool mips = true;
+    int aniso = 0, hd = 0; // in use; the player's settings are in rr_gfx
+
+    std::map<uint32_t, std::unique_ptr<Target>> targets;            // by fbp | fbw << 16
+    std::map<uint32_t, RefCntAutoPtr<ITexture>> depths;             // by w | h << 16
+    std::vector<std::unique_ptr<Target>> maskPool;
+    std::vector<bool> maskBusy;
+    std::map<uint32_t, Target *> lastMask;                          // by fbp | fbw << 16
+    std::map<std::array<uint64_t, 4>, TextureEntry> textures;
+    std::map<std::array<uint64_t, 3>, std::shared_ptr<Texture>> images; // by content hash, so animation frames come back for free
+    std::vector<uint32_t> decoded;
+    std::vector<std::shared_ptr<Texture>> keepAlive;                // referenced by pending items
+    Texture white;
+    template <class T> struct Raw : std::allocator<T> // resize() leaves new elements uninitialised
+    {
+        template <class U> struct rebind { using other = Raw<U>; };
+        template <class U> void construct(U *p) { ::new (static_cast<void *>(p)) U; }
+        template <class U, class... A> void construct(U *p, A &&...a) { ::new (static_cast<void *>(p)) U{std::forward<A>(a)...}; }
+    };
+    std::vector<Vertex, Raw<Vertex>> verts;
+    std::vector<uint32_t, Raw<uint32_t>> indices;                                  // everything is drawn indexed
+    std::vector<uint8_t> outside;                                   // per vertex of a run: edges it lies beyond
+    std::vector<Pass> masks, mains;
+    struct Vb { RefCntAutoPtr<IBuffer> buf, idx; uint32_t size = 0, idxSize = 0; };
+    std::array<Vb, 4> vbs;
+    uint32_t vbIndex = 0;
+
+    std::array<uint64_t, 512> pageStamp{};
+    std::array<uint64_t, 512> colorStamp{};                         // uploads that replace frame RGB
+    uint64_t stamp = 1, presents = 0, drawCounter = 0;
+    GSTransferCommand transfer{};
+
+    GSDrawState lastState{};
+    bool lastValid = false;
+    Resolved run;
+    uint32_t runFirst = 0, runVertex = 0;
+    void MarkRun() { runFirst = uint32_t(indices.size()); runVertex = uint32_t(verts.size()); }
+    void Push(const Vertex &v) { indices.push_back(uint32_t(verts.size())); verts.push_back(v); }
+    uint8_t runAmin = 255, runAmax = 0;
+    uint16_t runSc[4]{};
+    GSContext runContext{};
+
+    struct Shot { RefCntAutoPtr<ITexture> tex; uint64_t serial = 0; uint32_t w = 0, h = 0, fbp = 0; bool pending = false; };
+    std::array<Shot, 3> shots;
+#if defined(__ANDROID__)
+    struct Shared { RefCntAutoPtr<ITexture> tex; hw_share::Frame frame; uint64_t serial = 0; };
+    std::array<Shared, hw_share::Slots> shared;
+    uint32_t sharedGeneration = 0;
+    bool sharing = false;
+    std::array<RefCntAutoPtr<IQuery>, 8> gpuQueries; // frame durations for the overlay
+    uint32_t gpuNext = 0, gpuRead = 0;
+    bool gpuOpen = false;
+    double gpuAverage = 0, gpuSum = 0;
+    uint32_t gpuCount = 0;
+#endif
+    RefCntAutoPtr<IFence> fence;
+    uint64_t serial = 0, lastShown = 0, lastDrawn = 0;
+    uint32_t lastFbp = ~0u;
+    std::vector<uint8_t> spare;
+    uint64_t gpuDraws = 0, skipped = 0, uploads = 0, readbacks = 0;
+    std::map<std::string, uint32_t> warned;
+
+    void Warn(const char *what, uint64_t value = 0)
+    {
+        auto &n = warned[what];
+        if (n++) return;
+        std::fprintf(stderr, "[GS HW] unhandled: %s %llx\n", what, (unsigned long long)value);
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_WARN, "RumbleHW", "unhandled: %s %llx", what, (unsigned long long)value);
+#endif
+    }
+
+    // ---- device -------------------------------------------------------
+    void CreateDevice(const char *api)
+    {
+#if PS2X_GPU_D3D11
+        if (std::strcmp(api, "d3d11") == 0)
+        {
+            auto *factory = GetEngineFactoryD3D11();
+            EngineD3D11CreateInfo ci; ChooseAdapter(factory, ci);
+            factory->CreateDeviceAndContextsD3D11(ci, &device, &ctx);
+        }
+#endif
+#if PS2X_GPU_Vk
+        if (std::strcmp(api, "vulkan") == 0)
+        {
+            auto *factory = GetEngineFactoryVk();
+            EngineVkCreateInfo ci; ChooseAdapter(factory, ci);
+#if defined(__ANDROID__)
+            const char *share = std::getenv("PS2_HW_SHARE");
+            sharing = !(share && *share == '0');
+            ci.Features.DurationQueries = DEVICE_FEATURE_STATE_OPTIONAL;
+            ci.Features.TimestampQueries = DEVICE_FEATURE_STATE_OPTIONAL;
+            static const char *const extensions[] = {"VK_EXT_queue_family_foreign", "VK_ANDROID_external_memory_android_hardware_buffer"};
+            if (sharing) { ci.ppDeviceExtensionNames = extensions; ci.DeviceExtensionCount = 2; }
+            factory->CreateDeviceAndContextsVk(ci, &device, &ctx);
+            if (!device && sharing) { sharing = false; ci.ppDeviceExtensionNames = nullptr; ci.DeviceExtensionCount = 0; }
+            if (!device)
+#endif
+            factory->CreateDeviceAndContextsVk(ci, &device, &ctx);
+        }
+#endif
+        if (!device || !ctx) throw std::runtime_error("HW GS: device creation failed");
+        if (!(device->GetTextureFormatInfoExt(depthFormat).BindFlags & BIND_DEPTH_STENCIL)) depthFormat = TEX_FORMAT_D32_FLOAT_S8X24_UINT;
+
+        for (int i = 0; i < 3; ++i)
+        {
+            ShaderCreateInfo ci;
+            ci.SourceLanguage = SHADER_SOURCE_LANGUAGE_HLSL;
+            ci.Source = HwShader;
+            ci.EntryPoint = "main";
+            ci.Desc.UseCombinedTextureSamplers = true;
+            ci.Desc.ShaderType = i == 0 ? SHADER_TYPE_VERTEX : SHADER_TYPE_PIXEL;
+            ci.Desc.Name = i == 0 ? "HW GS VS" : "HW GS PS";
+            ShaderMacro vertex[] = {{"VERTEX", "1"}}, ate[] = {{"ATE", "1"}}, none[] = {{"PLAIN", "1"}};
+            ci.Macros = ShaderMacroArray{i == 0 ? vertex : i == 1 ? none : ate, 1};
+            device->CreateShader(ci, i == 0 ? &vs : &ps[i - 1]);
+        }
+        if (!vs || !ps[0] || !ps[1]) throw std::runtime_error("HW GS: shader compilation failed");
+
+        PipelineResourceDesc res[] = {
+            {SHADER_TYPE_PIXEL, "g_Tex", 1, SHADER_RESOURCE_TYPE_TEXTURE_SRV, SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE},
+            {SHADER_TYPE_PIXEL, "g_Tex_sampler", 1, SHADER_RESOURCE_TYPE_SAMPLER, SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE}};
+        PipelineResourceSignatureDesc sig;
+        sig.Name = "HW GS signature";
+        sig.Resources = res; sig.NumResources = 2;
+        sig.UseCombinedTextureSamplers = true;
+        device->CreatePipelineResourceSignature(sig, &signature);
+        if (!signature) throw std::runtime_error("HW GS: signature failed");
+
+        MakeSamplers();
+        FenceDesc fd; fd.Name = "HW GS frames";
+        device->CreateFence(fd, &fence);
+#if defined(__ANDROID__)
+        hw_share::setDone([this] { return fence->GetCompletedValue(); });
+#endif
+        const uint32_t one = 0xffffffffu;
+        MakeTexture(white, 1, 1, {one}, false);
+    }
+    void MakeSamplers()
+    {
+        for (uint32_t i = 0; i < samplers.size(); ++i) // bit0 linear, bit1 clamp U, bit2 clamp V, bit3 mips
+        {
+            SamplerDesc s;
+            const auto filter = i & 1 ? FILTER_TYPE_LINEAR : FILTER_TYPE_POINT;
+            s.MinFilter = s.MagFilter = filter;
+            s.MipFilter = i & 8 ? FILTER_TYPE_LINEAR : FILTER_TYPE_POINT;
+            s.AddressU = i & 2 ? TEXTURE_ADDRESS_CLAMP : TEXTURE_ADDRESS_WRAP;
+            s.AddressV = i & 4 ? TEXTURE_ADDRESS_CLAMP : TEXTURE_ADDRESS_WRAP;
+            if (!(i & 8)) s.MaxLOD = 0;
+            else if ((i & 1) && aniso)
+            {
+                s.MinFilter = s.MagFilter = s.MipFilter = FILTER_TYPE_ANISOTROPIC; s.MaxAnisotropy = 1u << aniso;
+            }
+            samplers[i].Release();
+            device->CreateSampler(s, &samplers[i]);
+        }
+    }
+    // Twice the size: between four texels, blend along the diagonal that changes least, then bring back some of the contrast.
+    static std::vector<uint32_t> Upscale(const std::vector<uint32_t> &src, uint32_t w, uint32_t h)
+    {
+        std::vector<uint32_t> out(size_t(w) * h * 4);
+        const auto apart = [](uint32_t p, uint32_t q) {
+            int d = 0; for (int k = 0; k < 32; k += 8) d += std::abs(int(p >> k & 255) - int(q >> k & 255)); return d; };
+        for (int y = -1; y < int(h); ++y)
+            for (int x = -1; x < int(w); ++x)
+            {
+                const uint32_t x0 = uint32_t(std::max(x, 0)), x1 = std::min(uint32_t(x + 1), w - 1), y0 = uint32_t(std::max(y, 0)), y1 = std::min(uint32_t(y + 1), h - 1);
+                const uint32_t t[4]{src[y0 * w + x0], src[y0 * w + x1], src[y1 * w + x0], src[y1 * w + x1]};
+                // weights (of 16) of the texels for the output texel nearest to each
+                static constexpr int plain[4][4] = {{9, 3, 3, 1}, {3, 9, 1, 3}, {3, 1, 9, 3}, {1, 3, 3, 9}};
+                static constexpr int down[4][4] = {{12, 0, 0, 4}, {4, 8, 0, 4}, {4, 0, 8, 4}, {4, 0, 0, 12}};  // like along 0-3
+                static constexpr int up[4][4] = {{8, 4, 4, 0}, {0, 12, 4, 0}, {0, 4, 12, 0}, {0, 4, 4, 8}};    // like along 1-2
+                const int a = apart(t[0], t[3]), b = apart(t[1], t[2]);
+                const auto &weights = a * 2 < b ? down : b * 2 < a ? up : plain;
+                uint32_t made[4]{};
+                if (t[0] == t[1] && t[0] == t[2] && t[0] == t[3]) made[0] = made[1] = made[2] = made[3] = t[0];
+                else
+                    for (int k = 0; k < 32; k += 8)
+                    {
+                        const int c[4]{int(t[0] >> k & 255), int(t[1] >> k & 255), int(t[2] >> k & 255), int(t[3] >> k & 255)};
+                        const int low = std::min({c[0], c[1], c[2], c[3]}), high = std::max({c[0], c[1], c[2], c[3]}), mean = (c[0] + c[1] + c[2] + c[3]) / 4;
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            const int v = (weights[i][0] * c[0] + weights[i][1] * c[1] + weights[i][2] * c[2] + weights[i][3] * c[3] + 8) / 16;
+                            made[i] |= uint32_t(std::clamp(v + (v - mean) / 2, low, high)) << k;
+                        }
+                    }
+                for (int i = 0; i < 4; ++i)
+                    if (const int ox = x * 2 + 1 + (i & 1), oy = y * 2 + 1 + (i >> 1); ox >= 0 && oy >= 0 && ox < int(w * 2) && oy < int(h * 2)) out[size_t(oy) * w * 2 + ox] = made[i];
+            }
+        return out;
+    }
+
+    void MakeTexture(Texture &t, uint32_t w, uint32_t h, std::vector<uint32_t> level0, bool mip)
+    {
+        TextureDesc d;
+        d.Name = "HW GS texture"; d.Type = RESOURCE_DIM_TEX_2D;
+        d.Width = w; d.Height = h; d.Format = TEX_FORMAT_RGBA8_UNORM;
+        d.BindFlags = BIND_SHADER_RESOURCE; d.Usage = USAGE_IMMUTABLE;
+        std::vector<std::vector<uint32_t>> levels; levels.push_back(std::move(level0));
+        uint32_t mw = w, mh = h;
+        while (mip && (mw > 1 || mh > 1) && levels.size() < 8)
+        {
+            const auto &src = levels.back();
+            const uint32_t nw = std::max(mw / 2, 1u), nh = std::max(mh / 2, 1u);
+            std::vector<uint32_t> dst(size_t(nw) * nh);
+            for (uint32_t y = 0; y < nh; ++y)
+                for (uint32_t x = 0; x < nw; ++x)
+                {
+                    const uint32_t x0 = std::min(x * 2, mw - 1), x1 = std::min(x * 2 + 1, mw - 1);
+                    const uint32_t y0 = std::min(y * 2, mh - 1), y1 = std::min(y * 2 + 1, mh - 1);
+                    const uint32_t p[4]{src[y0 * mw + x0], src[y0 * mw + x1], src[y1 * mw + x0], src[y1 * mw + x1]};
+                    uint32_t out = 0;
+                    for (uint32_t k = 0; k < 32; k += 8)
+                        out |= (((p[0] >> k & 255) + (p[1] >> k & 255) + (p[2] >> k & 255) + (p[3] >> k & 255) + 2) / 4) << k;
+                    dst[y * nw + x] = out;
+                }
+            levels.push_back(std::move(dst)); mw = nw; mh = nh;
+        }
+        d.MipLevels = uint32_t(levels.size());
+        std::vector<TextureSubResData> sub;
+        uint32_t row = w;
+        for (auto &l : levels) { sub.push_back({l.data(), uint64_t(row) * 4}); row = std::max(row / 2, 1u); }
+        TextureData data{sub.data(), uint32_t(sub.size())};
+        t.tex.Release();
+        for (auto &s : t.srb) s.Release();
+        device->CreateTexture(d, &data, &t.tex);
+        if (!t.tex) throw std::runtime_error("HW GS: texture creation failed");
+    }
+
+    IShaderResourceBinding *Binding(ITexture *tex, std::array<RefCntAutoPtr<IShaderResourceBinding>, 8> &srb, uint32_t sampler, bool mip)
+    {
+        auto &b = srb[sampler];
+        if (!b)
+        {
+            RefCntAutoPtr<ITextureView> view;
+            TextureViewDesc vd; vd.ViewType = TEXTURE_VIEW_SHADER_RESOURCE; vd.TextureDim = RESOURCE_DIM_TEX_2D;
+            tex->CreateView(vd, &view);
+            view->SetSampler(samplers[sampler | (mip ? 8u : 0u)]);
+            signature->CreateShaderResourceBinding(&b, true);
+            b->GetVariableByName(SHADER_TYPE_PIXEL, "g_Tex")->Set(view);
+        }
+        return b;
+    }
+
+    // PSO key: 0 ate, 1-4 blend, 5-6 zfunc(0 off,1 always,2 ge,3 gt), 7 zwrite, 8 colour, 9-11 stencil, 12 mask target
+    // Bits 13-26 name a shader made for exactly these draws (see Variant). It is built on a worker;
+    // until it is ready, and on drivers that refuse it, the general shader draws the same picture.
+    static constexpr uint32_t BaseKey = 0x1fff;
+    static uint32_t Variant(uint32_t flags, bool ate)
+    {
+        uint32_t v = flags & 1 ? flags & 15 : 0;                    // texture function
+        if (ate) v |= flags & 7 << 4;                               // alpha test method
+        v |= (flags >> 17 & 1) << 7 | (flags & 1 ? flags >> 18 & 1 : 0) << 8 | (flags >> 19 & 1) << 9; // fog, mask source, fixed alpha
+        v |= (flags >> 28 & 7) << 10;                               // blend mode
+        return v << 13 | 1u << 26;
+    }
+    static uint32_t VariantFlags(uint32_t key)
+    {
+        const uint32_t v = key >> 13;
+        return (v & 0x7f) | (v >> 7 & 7) << 17 | (v >> 10 & 7) << 28;
+    }
+    std::thread specThread;
+    std::mutex specMutex;
+    std::condition_variable specWake;
+    std::vector<uint32_t> specWanted;
+    std::vector<std::pair<uint32_t, RefCntAutoPtr<IPipelineState>>> specDone;
+    std::atomic<bool> specReady{false};
+    bool specStop = false, spec = true;
+    std::unordered_set<uint32_t> specAsked, refused;
+    void SpecWorker()
+    {
+        std::unique_lock lock(specMutex);
+        for (;;)
+        {
+            specWake.wait(lock, [&] { return specStop || !specWanted.empty(); });
+            if (specStop) return;
+            const uint32_t key = specWanted.back(); specWanted.pop_back();
+            lock.unlock();
+            if (!(key >> 13)) // a general pipeline known from an earlier race
+            {
+                auto made = MakePso(key, ps[key & 1]);
+                lock.lock();
+                specDone.emplace_back(key, made); specReady = true;
+                continue;
+            }
+            char text[16]; std::snprintf(text, sizeof text, "0x%x", VariantFlags(key));
+            ShaderMacro macros[] = {{"SPEC", text}, {key & 1 ? "ATE" : "PLAIN", "1"}};
+            ShaderCreateInfo ci;
+            ci.SourceLanguage = SHADER_SOURCE_LANGUAGE_HLSL; ci.Source = HwShader; ci.EntryPoint = "main";
+            ci.Desc.UseCombinedTextureSamplers = true; ci.Desc.ShaderType = SHADER_TYPE_PIXEL; ci.Desc.Name = "HW GS PS variant";
+            ci.Macros = ShaderMacroArray{macros, 2};
+            RefCntAutoPtr<IShader> shader; RefCntAutoPtr<IPipelineState> made;
+            device->CreateShader(ci, &shader);
+            if (shader) made = MakePso(key & BaseKey, shader);
+            lock.lock();
+            specDone.emplace_back(key, made); specReady = true;
+        }
+    }
+    // Making a pipeline in the middle of a race costs up to 0.1 s. Every one ever needed is noted in a
+    // file and made in the background at the next start, before the first race.
+    void LoadKeys()
+    {
+#if defined(__ANDROID__)
+        std::vector<uint32_t> base, variants;
+        for (uint32_t k : KnownKeys) if (specAsked.insert(k).second) (k >> 13 ? variants : base).push_back(k);
+        if (FILE *f = std::fopen(KeyFile, "r"))
+        {
+            for (unsigned k; specAsked.size() < 512 && std::fscanf(f, "%x", &k) == 1;)
+                if (k < 1u << 27 && specAsked.insert(k).second) (k >> 13 ? variants : base).push_back(k);
+            std::fclose(f);
+        }
+        if (!spec) variants.clear();
+        specWanted = variants; specWanted.insert(specWanted.end(), base.begin(), base.end()); // taken from the back
+        if (!specWanted.empty()) specThread = std::thread([this] { SpecWorker(); });
+#endif
+    }
+    void SaveKey(uint32_t key)
+    {
+#if defined(__ANDROID__)
+        std::thread([key] { if (FILE *f = std::fopen(KeyFile, "a")) { std::fprintf(f, "%x%c", key, 10); std::fclose(f); } }).detach(); // storage can be slow
+#endif
+        (void)key;
+    }
+    static constexpr uint32_t KnownKeys[] = {0xc3, 0x100, 0x102, 0x104, 0x10c, 0x140, 0x141, 0x142, 0x143, 0x144, 0x145, 0x148, 0x1a0, 0x1ac, 0x1c0, 0x1c1, 0x1c2, 0x1c3, 0x1c4, 0x1c5, 0x302, 0x346, 0x347, 0x400, 0x544, 0x7c7, 0x1100, 0x4000100, 0x400010c, 0x40001a0, 0x40001ac, 0x40001c0, 0x4001100, 0x40021c0, 0x4012100, 0x4012140, 0x40121c0, 0x4016100, 0x4052141, 0x40b21c1, 0x4212346, 0x4272347, 0x42d27c7, 0x4800102, 0x4800104, 0x4800142, 0x4800144, 0x48001c2, 0x4800544, 0x4802142, 0x4812142, 0x4812144, 0x4812148, 0x48121c2, 0x48121c4, 0x4840143, 0x4852143, 0x4852145, 0x48a01c3, 0x48b20c3, 0x48b21c3, 0x48b21c5, 0x4c00102, 0x4c00144, 0x4c001c2, 0x4c12142, 0x4c12148, 0x4c121c2, 0x4c12302, 0x4c52143, 0x4cb21c3, 0x6c00400}; // used by races on all 15 tracks
+    static constexpr const char *KeyFile = "/storage/emulated/0/Android/data/com.rumble.port/files/pipelines-1.txt"; // new number when keys change meaning
+    IPipelineState *Pso(uint32_t key)
+    {
+        if (specReady.exchange(false))
+        {
+            std::lock_guard lock(specMutex);
+            for (auto &[k, made] : specDone) if (made) psos[k] = made; else Warn("shader variant refused", k);
+            specDone.clear();
+        }
+        if (const auto it = psos.find(key); it != psos.end()) return it->second;
+        if (key >> 13)
+        {
+            if (spec && specAsked.insert(key).second)
+            {
+                if (!specThread.joinable()) specThread = std::thread([this] { SpecWorker(); });
+                { std::lock_guard lock(specMutex); specWanted.push_back(key); }
+                specWake.notify_one(); SaveKey(key);
+            }
+            return Pso(key & BaseKey);
+        }
+        if (refused.contains(key)) return nullptr;
+        const auto begun = std::chrono::steady_clock::now();
+        auto made = MakePso(key, ps[key & 1]);
+        if (specAsked.insert(key).second) SaveKey(key);
+        std::fprintf(stderr, "[pso] %x made while drawing, %.0f ms%c", key, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count(), 10);
+        if (!made) { refused.insert(key); Warn("pipeline refused", key); return nullptr; } // lose these draws, not the game
+        return psos[key] = made;
+    }
+    RefCntAutoPtr<IPipelineState> MakePso(uint32_t key, IShader *pixel)
+    {
+        RefCntAutoPtr<IPipelineState> p;
+        GraphicsPipelineStateCreateInfo ci;
+        ci.PSODesc.Name = "HW GS pipeline"; ci.PSODesc.PipelineType = PIPELINE_TYPE_GRAPHICS;
+        auto &g = ci.GraphicsPipeline;
+        const bool mask = key >> 12 & 1;
+        g.NumRenderTargets = 1; g.RTVFormats[0] = TEX_FORMAT_RGBA8_UNORM;
+        g.DSVFormat = mask ? TEX_FORMAT_UNKNOWN : depthFormat;
+        g.PrimitiveTopology = PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        g.RasterizerDesc.CullMode = CULL_MODE_NONE;
+        g.RasterizerDesc.ScissorEnable = true;
+        g.RasterizerDesc.DepthClipEnable = true;
+        const uint32_t zf = key >> 5 & 3;
+        g.DepthStencilDesc.DepthEnable = !mask && zf != 0;
+        g.DepthStencilDesc.DepthWriteEnable = key >> 7 & 1;
+        g.DepthStencilDesc.DepthFunc = zf == 2 ? COMPARISON_FUNC_GREATER_EQUAL : zf == 3 ? COMPARISON_FUNC_GREATER : COMPARISON_FUNC_ALWAYS;
+        const uint32_t st = key >> 9 & 7; // bit0 test, bit1 write, bit2 test value
+        if (st && !mask)
+        {
+            auto &d = g.DepthStencilDesc;
+            d.StencilEnable = true;
+            StencilOpDesc op;
+            op.StencilFunc = st & 1 ? COMPARISON_FUNC_EQUAL : COMPARISON_FUNC_ALWAYS;
+            op.StencilPassOp = !(st & 2) ? STENCIL_OP_KEEP : !(st & 1) ? STENCIL_OP_REPLACE : st & 4 ? STENCIL_OP_KEEP : STENCIL_OP_INCR_SAT;
+            d.FrontFace = d.BackFace = op;
+        }
+        auto &b = g.BlendDesc.RenderTargets[0];
+        b.RenderTargetWriteMask = key >> 8 & 1 && (key >> 1 & 15) != 8 ? COLOR_MASK_RGB : COLOR_MASK_NONE;
+        const uint32_t blend = key >> 1 & 15;
+        if (blend && blend != 8) // 8 keeps the old colour; some PowerVR drivers refuse Zero/One blending
+        {
+            static constexpr struct { BLEND_FACTOR s, d; BLEND_OPERATION op; } T[] = {
+                {BLEND_FACTOR_ONE, BLEND_FACTOR_ZERO, BLEND_OPERATION_ADD},
+                {BLEND_FACTOR_ONE, BLEND_FACTOR_INV_SRC_ALPHA, BLEND_OPERATION_ADD},  // 1 lerp
+                {BLEND_FACTOR_ONE, BLEND_FACTOR_ONE, BLEND_OPERATION_ADD},            // 2 add
+                {BLEND_FACTOR_ZERO, BLEND_FACTOR_INV_SRC_ALPHA, BLEND_OPERATION_ADD}, // 3 darken
+                {BLEND_FACTOR_ONE, BLEND_FACTOR_ONE, BLEND_OPERATION_REV_SUBTRACT},   // 4 subtract
+                {BLEND_FACTOR_ONE, BLEND_FACTOR_SRC_ALPHA, BLEND_OPERATION_ADD},      // 5 src + dst*a
+                {BLEND_FACTOR_ZERO, BLEND_FACTOR_SRC_ALPHA, BLEND_OPERATION_ADD},     // 6 dst*a
+                {BLEND_FACTOR_DEST_COLOR, BLEND_FACTOR_ONE, BLEND_OPERATION_ADD},     // 7 dst*(1+a)
+                {BLEND_FACTOR_ZERO, BLEND_FACTOR_ONE, BLEND_OPERATION_ADD},           // 8 dst
+            };
+            b.BlendEnable = true;
+            b.SrcBlend = T[blend].s; b.DestBlend = T[blend].d; b.BlendOp = T[blend].op;
+        }
+        LayoutElement layout[] = {{0, 0, 3, VT_FLOAT32, False}, {1, 0, 4, VT_UINT8, True}, {2, 0, 3, VT_FLOAT32, False},
+            {3, 0, 1, VT_UINT32, False}, {4, 0, 4, VT_UINT8, True}};
+        g.InputLayout.LayoutElements = layout; g.InputLayout.NumElements = 5;
+        ci.pVS = vs; ci.pPS = pixel;
+        IPipelineResourceSignature *sigs[] = {signature};
+        ci.ppResourceSignatures = sigs; ci.ResourceSignaturesCount = 1;
+        device->CreateGraphicsPipelineState(ci, &p);
+        return p;
+    }
+
+    void MakeTarget(Target &t, uint32_t w, uint32_t h)
+    {
+        TextureDesc d;
+        d.Name = "HW GS target"; d.Type = RESOURCE_DIM_TEX_2D;
+        d.Width = w * sx; d.Height = h * sy; d.Format = TEX_FORMAT_RGBA8_UNORM;
+        d.BindFlags = BIND_RENDER_TARGET | BIND_SHADER_RESOURCE; d.Usage = USAGE_DEFAULT;
+        device->CreateTexture(d, nullptr, &t.tex);
+        if (!t.tex) throw std::runtime_error("HW GS: target creation failed");
+        t.w = w; t.h = h;
+    }
+    Target *GetTarget(const GSFrameReg &f, uint32_t maxY)
+    {
+        const uint32_t fbw = std::max(f.fbw, 1u);
+        auto &t = targets[f.fbp | fbw << 16];
+        const uint32_t h = maxY >= 256 ? 512 : 256;
+        if (!t || t->h < h)
+        {
+            if (t) { Execute(); ctx->Flush(); }
+            t = std::make_unique<Target>();
+            t->fbp = f.fbp; t->fbw = fbw;
+            MakeTarget(*t, fbw * 64, h);
+        }
+        return t.get();
+    }
+    ITexture *GetDepth(uint32_t w, uint32_t h)
+    {
+        auto &z = depths[w | h << 16];
+        if (!z)
+        {
+            TextureDesc d;
+            d.Name = "HW GS depth"; d.Type = RESOURCE_DIM_TEX_2D;
+            d.Width = w * sx; d.Height = h * sy; d.Format = depthFormat;
+            d.BindFlags = BIND_DEPTH_STENCIL; d.Usage = USAGE_DEFAULT;
+            device->CreateTexture(d, nullptr, &z);
+            if (!z) throw std::runtime_error("HW GS: depth creation failed");
+            auto *dsv = z->GetDefaultView(TEXTURE_VIEW_DEPTH_STENCIL);
+            ctx->SetRenderTargets(0, nullptr, dsv, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+            ctx->ClearDepthStencil(dsv, CLEAR_DEPTH_FLAG | CLEAR_STENCIL_FLAG, 0.f, 0, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        }
+        return z;
+    }
+
+    // ---- textures -----------------------------------------------------
+    uint32_t ReadRaw(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+    {
+        const auto w32 = [&] { uint32_t v; std::memcpy(&v, vram + (GSPSMCT32::addrPSMCT32(base, std::max(bw, 1u), x, y) & (VramSize - 4)), 4); return v; };
+        const auto h16 = [&](uint32_t a) { uint16_t v; std::memcpy(&v, vram + (a & (VramSize - 2)), 2); return uint32_t(v); };
+        switch (psm)
+        {
+        case GS_PSM_CT32: return w32();
+        case GS_PSM_CT24: return w32() & 0xffffff;
+        case GS_PSM_CT16: return h16(GSPSMCT16::addrPSMCT16(base, std::max(bw, 1u), x, y));
+        case GS_PSM_CT16S: return h16(GSPSMCT16::addrPSMCT16S(base, std::max(bw, 1u), x, y));
+        case GS_PSM_T8: return vram[GSPSMT8::addrPSMT8(base, bw, x, y) & (VramSize - 1)];
+        case GS_PSM_T4: { const uint32_t a = GSPSMT4::addrPSMT4(base, bw, x, y); return vram[(a >> 1) & (VramSize - 1)] >> ((a & 1) * 4) & 15; }
+        case GS_PSM_T8H: return w32() >> 24;
+        case GS_PSM_T4HL: return w32() >> 24 & 15;
+        case GS_PSM_T4HH: return w32() >> 28;
+        default: return 0;
+        }
+    }
+    static uint32_t Expand(const GSTexaReg &a, uint32_t psm, uint32_t v)
+    {
+        if (psm == GS_PSM_CT32) return v;
+        if (psm == GS_PSM_CT24) return v | uint32_t(a.aem && v == 0 ? 0 : a.ta0) << 24;
+        const uint32_t rgb = (v & 31) << 3 | (v >> 5 & 31) << 11 | (v >> 10 & 31) << 19;
+        return rgb | uint32_t(v & 32768 ? a.ta1 : a.aem && !(v & 32767) ? 0 : a.ta0) << 24;
+    }
+    static uint32_t ClutIndex(const GSTex0Reg &t, uint32_t index)
+    {
+        if (t.csm) return index;
+        const bool p16 = t.cpsm == GS_PSM_CT16 || t.cpsm == GS_PSM_CT16S;
+        index = (index + ((t.csa & (p16 ? 31u : 15u)) << 4)) & (p16 ? 511u : 255u);
+        return (index & ~24u) | (index & 8) << 1 | (index & 16) >> 1;
+    }
+    uint32_t Clut(const GSDrawState &s, uint32_t index) const
+    {
+        const auto &t = s.context.tex0;
+        index = ClutIndex(t, index);
+        return Expand(s.texa, t.cpsm, ReadRaw(t.cpsm, t.cbp, std::max(uint32_t(s.texclut.cbw), 1u),
+            s.texclut.cou + (index & 15), s.texclut.cov + (index >> 4)));
+    }
+    static void AddPages(std::bitset<512> &set, uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+    {
+        const bool indexed = psm == GS_PSM_T8 || psm == GS_PSM_T4;
+        const uint32_t pw = indexed ? 128 : 64;
+        const uint32_t ph = psm == GS_PSM_T4 ? 128 : psm == GS_PSM_T8 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S ||
+            psm == GS_PSM_Z16 || psm == GS_PSM_Z16S ? 64 : 32;
+        const uint32_t row = std::max(indexed ? bw >> 1 : bw, 1u);
+        for (uint32_t y = y0 / ph; y <= y1 / ph; ++y)
+            for (uint32_t x = x0 / pw; x <= x1 / pw; ++x)
+            {
+                const uint32_t p = (base >> 5) + y * row + x;
+                set.set(p & 511); if (base & 31) set.set((p + 1) & 511);
+            }
+    }
+    // Texel offsets inside one memory page; pages and the base just add to them.
+    struct PageLayout { uint32_t xs, ys; std::vector<uint16_t> at; };
+    template <class F> static PageLayout MakeLayout(uint32_t xs, uint32_t ys, F f)
+    {
+        PageLayout l{xs, ys, std::vector<uint16_t>(size_t(1) << (xs + ys))};
+        for (uint32_t y = 0; y < 1u << ys; ++y)
+            for (uint32_t x = 0; x < 1u << xs; ++x) l.at[y << xs | x] = uint16_t(f(x, y));
+        return l;
+    }
+    void Decode(const GSDrawState &s, uint32_t w, uint32_t h, uint8_t &lo, uint8_t &hi)
+    {
+        static const PageLayout l32 = MakeLayout(6, 5, [](uint32_t x, uint32_t y) { return GSPSMCT32::addrPSMCT32(0, 1, x, y); });
+        static const PageLayout l16 = MakeLayout(6, 6, [](uint32_t x, uint32_t y) { return GSPSMCT16::addrPSMCT16(0, 1, x, y); });
+        static const PageLayout l16s = MakeLayout(6, 6, [](uint32_t x, uint32_t y) { return GSPSMCT16::addrPSMCT16S(0, 1, x, y); });
+        static const PageLayout l8 = MakeLayout(7, 6, [](uint32_t x, uint32_t y) { return GSPSMT8::addrPSMT8(0, 2, x, y); });
+        static const PageLayout l4 = MakeLayout(7, 7, [](uint32_t x, uint32_t y) { return GSPSMT4::addrPSMT4(0, 2, x, y); });
+        const auto &t = s.context.tex0;
+        const bool pal = IsPalette(t.psm);
+        std::array<uint32_t, 256> clut{};
+        if (pal) for (uint32_t i = 0; i < (t.psm == GS_PSM_T8 || t.psm == GS_PSM_T8H ? 256u : 16u); ++i) clut[i] = Clut(s, i);
+        decoded.resize(size_t(w) * h);
+        uint32_t low = 0xffffffffu, high = 0;
+        const auto walk = [&](const PageLayout &l, uint32_t shift, uint32_t pageUnit, uint32_t blockUnit, auto texel)
+        {
+            const uint32_t row = std::max(uint32_t(t.tbw) >> shift, 1u);
+            for (uint32_t y = 0; y < h; ++y)
+            {
+                uint32_t *out = decoded.data() + size_t(y) * w;
+                const uint16_t *at = l.at.data() + ((y & ((1u << l.ys) - 1)) << l.xs);
+                uint32_t base = t.tbp0 * blockUnit + (y >> l.ys) * row * pageUnit;
+                for (uint32_t x = 0; x < w; base += pageUnit)
+                {
+                    const uint32_t n = std::min(w - x, 1u << l.xs);
+                    for (uint32_t i = 0; i < n; ++i)
+                    {
+                        const uint32_t c = texel(base + at[i]);
+                        out[x + i] = c; low = std::min(low, c >> 24); high = std::max(high, c >> 24);
+                    }
+                    x += n;
+                }
+            }
+        };
+        const auto word = [&](uint32_t a) { uint32_t v; std::memcpy(&v, vram + (a & (VramSize - 4)), 4); return v; };
+        const auto half = [&](uint32_t a) { uint16_t v; std::memcpy(&v, vram + (a & (VramSize - 2)), 2); return Expand(s.texa, t.psm, v); };
+        switch (t.psm)
+        {
+        case GS_PSM_CT32: walk(l32, 0, 8192, 256, word); break;
+        case GS_PSM_CT24: walk(l32, 0, 8192, 256, [&](uint32_t a) { return Expand(s.texa, GS_PSM_CT24, word(a) & 0xffffff); }); break;
+        case GS_PSM_CT16: walk(l16, 0, 8192, 256, half); break;
+        case GS_PSM_CT16S: walk(l16s, 0, 8192, 256, half); break;
+        case GS_PSM_T8: walk(l8, 1, 8192, 256, [&](uint32_t a) { return clut[vram[a & (VramSize - 1)]]; }); break;
+        case GS_PSM_T4: walk(l4, 1, 16384, 512, [&](uint32_t a) { return clut[vram[(a >> 1) & (VramSize - 1)] >> ((a & 1) * 4) & 15]; }); break;
+        case GS_PSM_T8H: walk(l32, 0, 8192, 256, [&](uint32_t a) { return clut[word(a) >> 24]; }); break;
+        case GS_PSM_T4HL: walk(l32, 0, 8192, 256, [&](uint32_t a) { return clut[word(a) >> 24 & 15]; }); break;
+        case GS_PSM_T4HH: walk(l32, 0, 8192, 256, [&](uint32_t a) { return clut[word(a) >> 28]; }); break;
+        default: // unknown format: all texels read as zero
+        {
+            const uint32_t c = pal ? clut[0] : Expand(s.texa, t.psm, 0);
+            std::fill(decoded.begin(), decoded.end(), c); low = high = c >> 24;
+        }
+        }
+        lo = uint8_t(low); hi = uint8_t(high);
+        static const bool check = std::getenv("PS2_HW_TEXCHECK") != nullptr;
+        if (check)
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const uint32_t v = ReadRaw(t.psm, t.tbp0, t.tbw, x, y);
+                    if ((pal ? clut[v & 255] : Expand(s.texa, t.psm, v)) == decoded[y * w + x]) continue;
+                    std::fprintf(stderr, "[hwtex] DIFFERS psm %x tbp %x tbw %u at %u,%u\n", unsigned(t.psm), unsigned(t.tbp0), unsigned(t.tbw), x, y);
+                    return;
+                }
+    }
+    std::array<uint64_t, 3> Hash(uint32_t w, uint32_t h, bool mip) const
+    {
+        const auto rot = [](uint64_t v) { return v << 29 | v >> 35; };
+        uint64_t a = 0x9e3779b97f4a7c15ull, b = 0xc2b2ae3d27d4eb4full;
+        size_t i = 0; const size_t n = decoded.size();
+        for (; i + 4 <= n; i += 4)
+        {
+            uint64_t v[2]; std::memcpy(v, &decoded[i], 16);
+            a = rot(a ^ v[0] * 0x87c37b91114253d5ull) * 0x9fb21c651e98df25ull + v[1];
+            b = rot(b ^ v[1] * 0x4cf5ad432745937full) * 0xd6e8feb86659fd93ull + v[0];
+        }
+        for (; i < n; ++i) { a = rot(a ^ decoded[i]) * 0x9fb21c651e98df25ull; b = rot(b + decoded[i]) * 0xd6e8feb86659fd93ull; }
+        return {a ^ a >> 32, b ^ b >> 29, uint64_t(w) | uint64_t(h) << 20 | uint64_t(mip) << 40};
+    }
+    Texture *GetTexture(const GSDrawState &s, bool mip)
+    {
+        const auto &t = s.context.tex0;
+        const bool pal = IsPalette(t.psm);
+        const uint32_t csize = pal ? t.cpsm : t.psm;
+        const uint64_t texa = csize == GS_PSM_CT32 ? 0 : uint64_t(s.texa.ta0) | uint64_t(s.texa.aem) << 8 | uint64_t(s.texa.ta1) << 16 | 1ull << 24;
+        const std::array<uint64_t, 4> key{
+            uint64_t(t.tbp0) | uint64_t(t.tbw) << 14 | uint64_t(t.psm) << 20 | uint64_t(s.textureWidth) << 28 | uint64_t(s.textureHeight) << 40 | uint64_t(mip) << 52,
+            pal ? uint64_t(t.cbp) | uint64_t(t.cpsm) << 14 | uint64_t(t.csm) << 20 | uint64_t(t.csa) << 24 : 0,
+            pal ? uint64_t(s.texclut.cbw) | uint64_t(s.texclut.cou) << 8 | uint64_t(s.texclut.cov) << 16 : 0, texa};
+        auto &e = textures[key];
+        e.used = presents + 1;
+        bool fresh = !e.image;
+        if (!fresh && e.checked != stamp)
+        {
+            uint64_t newest = 0;
+            for (auto p : e.pages) newest = std::max(newest, pageStamp[p]);
+            e.checked = stamp;
+            fresh = newest > e.stamp;
+        }
+        if (fresh)
+        {
+            const uint32_t w = s.textureWidth, h = s.textureHeight;
+            uint8_t lo = 255, hi = 0;
+            Decode(s, w, h, lo, hi);
+            auto &image = images[Hash(w, h, mip)];
+            if (!image)
+            {
+                static const bool log = std::getenv("PS2_HW_TEXLOG") != nullptr;
+                if (log) std::fprintf(stderr, "[hwtex] %s tbp %x psm %x %ux%u cbp %x\n", e.image ? "changed" : "new", unsigned(t.tbp0), unsigned(t.psm), w, h, unsigned(t.cbp));
+                auto made = std::make_shared<Texture>();
+                made->amin = lo; made->amax = hi;
+                std::vector<uint32_t> wider; uint32_t ww = 0, wh = 0;
+                const auto menu = w == 512 && h >= 448 && rr_gfx::get(rr_gfx::gScreen) < 3 ? rr_touch::menuPicture.load() : nullptr;
+                if (menu && menu(decoded, w, h, wider, ww, wh)) { MakeTexture(*made, ww, wh, std::move(wider), mip); made->wide = true; }
+                else if (hd && w * h <= 65536 && w >= 8 && h >= 8) MakeTexture(*made, w * 2, h * 2, Upscale(decoded, w, h), mip);
+                else MakeTexture(*made, w, h, decoded, mip);
+                image = std::move(made);
+                ++uploads;
+            }
+            e.image = image;
+            if (e.pages.empty())
+            {
+                std::bitset<512> set;
+                AddPages(set, t.psm, t.tbp0, t.tbw, 0, 0, w - 1, h - 1);
+                if (pal) AddPages(set, t.cpsm, t.cbp, std::max(uint32_t(s.texclut.cbw), 1u), s.texclut.cou, s.texclut.cov, s.texclut.cou + 15u, s.texclut.cov + 31u);
+                for (uint32_t i = 0; i < 512; ++i) if (set[i]) e.pages.push_back(uint16_t(i));
+            }
+            e.stamp = e.checked = stamp;
+        }
+        e.image->used = presents + 1;
+        if (e.image->wide) rr_touch::wideShown = rr_touch::now();
+        keepAlive.push_back(e.image);
+        return e.image.get();
+    }
+    void DropOldTextures()
+    {
+        std::erase_if(textures, [&](auto &e) { return !e.second.image || e.second.used + 600 < presents; });
+        std::erase_if(images, [&](auto &i) { return !i.second || (i.second.use_count() == 1 && i.second->used + 180 < presents); });
+    }
+
+    // ---- command building --------------------------------------------
+    std::vector<Pass> &List(bool mask) { return mask ? masks : mains; }
+    Pass &PassFor(Target *t, bool mask)
+    {
+        auto &list = List(mask);
+        if (list.empty() || list.back().target != t) { list.emplace_back(); list.back().target = t; list.back().mask = mask; }
+        return list.back();
+    }
+    void AddItem(uint32_t pso, uint32_t first, uint32_t count, IShaderResourceBinding *srb, uint32_t stencil, const uint16_t sc[4], Target *t, bool mask)
+    {
+        pso |= Variant(verts[indices[first]].flags, pso & 1);
+        auto &p = PassFor(t, mask);
+        if (!p.items.empty())
+        {
+            auto &l = p.items.back();
+            if (l.pso == pso && l.srb == srb && l.stencil == stencil && l.first + l.count == first && std::equal(sc, sc + 4, l.sc))
+            { l.count += count; return; }
+        }
+        Item i; i.pso = pso; i.first = first; i.count = count; i.srb = srb; i.stencil = stencil;
+        std::copy(sc, sc + 4, i.sc);
+        p.items.push_back(i);
+        ++drawCounter; t->drawn = drawCounter;
+    }
+    static uint32_t Key(uint32_t ate, const Resolved &r, bool zwrite, bool color, uint32_t stencil)
+    {
+        return ate | r.blend << 1 | r.zfunc << 5 | uint32_t(zwrite) << 7 | uint32_t(color) << 8 | stencil << 9 | uint32_t(r.mask) << 12;
+    }
+    void CloseRun()
+    {
+        const uint32_t count = uint32_t(indices.size()) - runFirst;
+        if (!count || run.skip) { MarkRun(); return; }
+        const uint32_t first = runFirst, firstVertex = runVertex; MarkRun();
+        // Alpha range decides whether the alpha test can be dropped.
+        uint32_t method = run.ate ? (run.flags >> 4 & 7) : 1u, ref = run.flags >> 7 & 255;
+        bool all = !run.ate || method == 1, none = run.ate && method == 0;
+        if (run.ate && method > 1)
+        {
+            uint32_t lo = runAmin, hi = runAmax;
+            if (run.textured && run.tcc)
+            {
+                const uint32_t tfx = run.flags >> 1 & 3;
+                if (tfx == 0) { lo = std::min(255u, run.amin * lo >> 7); hi = std::min(255u, (run.amax * hi >> 7) + 1); }
+                else if (tfx == 1 || tfx == 3) { lo = run.amin; hi = run.amax; }
+                else { lo = std::min(255u, lo + run.amin); hi = std::min(255u, hi + run.amax); }
+            }
+            switch (method)
+            {
+            case 2: all = hi < ref; none = lo >= ref; break;
+            case 3: all = hi <= ref; none = lo > ref; break;
+            case 4: all = lo == ref && hi == ref; none = hi < ref || lo > ref; break;
+            case 5: all = lo >= ref; none = hi < ref; break;
+            case 6: all = lo > ref; none = hi <= ref; break;
+            case 7: none = lo == ref && hi == ref; all = hi < ref || lo > ref; break;
+            }
+        }
+        const bool color = run.colorOn;
+        if (run.sprite && run.ate && !all && !none && run.afail == 1 && run.zwrite)
+        {
+            // Layered 2D text: keep painter's order in colour, then write depth where the test passes.
+            AddItem(Key(0, run, false, color, run.stencil), first, count, run.srb, run.stencilRef, runSc, run.target, run.mask);
+            AddItem(Key(1, run, true, false, run.stencil & ~2u), first, count, run.srb, run.stencilRef, runSc, run.target, run.mask);
+            return;
+        }
+        if (!none)
+        {
+            // When failing pixels would be written identically there is no need to test.
+            const bool same = !all && run.afail == 1 && !run.zwrite;
+            AddItem(Key(all || same ? 0 : 1, run, run.zwrite, color, run.stencil), first, count, run.srb, run.stencilRef, runSc, run.target, run.mask);
+            if (same) return;
+        }
+        if (!all && run.afail != 0)
+        {
+            bool z = run.zwrite, c = color; uint32_t st = run.stencil;
+            if (run.afail == 1) z = false;
+            else if (run.afail == 2) { c = false; st &= ~2u; }
+            else { z = false; st &= ~2u; }
+            if (!z && !c && !(st & 2)) return;
+            if (none) { AddItem(Key(0, run, z, c, st), first, count, run.srb, run.stencilRef, runSc, run.target, run.mask); return; }
+            // Second pass draws the pixels that failed the test.
+            static constexpr uint32_t inverse[] = {1, 0, 5, 6, 7, 2, 3, 4};
+            const uint32_t start = uint32_t(indices.size()), copy = uint32_t(verts.size());
+            for (uint32_t i = firstVertex; i < copy; ++i)
+            {
+                Vertex v = verts[i];
+                v.flags = (v.flags & ~(7u << 4)) | inverse[method] << 4;
+                verts.push_back(v);
+            }
+            for (uint32_t i = 0; i < count; ++i) indices.push_back(indices[first + i] - firstVertex + copy);
+            MarkRun();
+            AddItem(Key(1, run, z, c, st), start, count, run.srb, run.stencilRef, runSc, run.target, run.mask);
+        }
+    }
+
+    // Frame memory written by the host: redraw those pages into the target.
+    void SyncTarget(Target *t)
+    {
+        uint64_t newest = 0;
+        for (uint32_t i = 0; i < t->fbw * (t->h / 32); ++i) newest = std::max(newest, colorStamp[(t->fbp + i) & 511]);
+        if (!t->fresh && newest <= t->synced) return;
+        const uint64_t since = t->fresh ? 0 : t->synced;
+        t->synced = stamp; t->fresh = false;
+        std::vector<uint32_t> px(size_t(t->w) * t->h);
+        for (uint32_t y = 0; y < t->h; ++y)
+            for (uint32_t x = 0; x < t->w; ++x) px[y * t->w + x] = ReadRaw(GS_PSM_CT32, t->fbp * 32, t->fbw, x, y) | 0xff000000u;
+        auto tex = std::make_shared<Texture>();
+        MakeTexture(*tex, t->w, t->h, std::move(px), false);
+        keepAlive.push_back(tex);
+        auto *srb = Binding(tex->tex, tex->srb, 0 | 2 | 4, false);
+        const uint32_t first = uint32_t(indices.size());
+        const uint32_t flags = 1 | 1 << 1 | 1 << 3; // textured, decal
+        const auto put = [&](float x, float y) { Push({x * 2 - 1, 1 - y * 2, 0, 0xffffffffu, x, y, 1, flags, 0}); };
+        put(0, 0); put(1, 0); put(0, 1); put(1, 0); put(1, 1); put(0, 1);
+        for (uint32_t row = 0; row < t->h / 32; ++row)
+            for (uint32_t col = 0; col < t->fbw; ++col)
+                if (colorStamp[(t->fbp + row * t->fbw + col) & 511] > since)
+                {
+                    const uint16_t sc[4]{uint16_t(col * 64), uint16_t(row * 32), uint16_t(col * 64 + 64), uint16_t(row * 32 + 32)};
+                    AddItem(1u << 8, first, 6, srb, 0, sc, t, false);
+                }
+        MarkRun();
+    }
+
+    Target *NewMask(uint32_t fbp, uint32_t fbw, uint32_t w, uint32_t h)
+    {
+        size_t i = 0;
+        for (; i < maskPool.size(); ++i) if (!maskBusy[i] && maskPool[i]->w == w && maskPool[i]->h == h) break;
+        if (i == maskPool.size())
+        {
+            maskPool.push_back(std::make_unique<Target>()); maskBusy.push_back(false);
+            MakeTarget(*maskPool[i], w, h);
+        }
+        maskBusy[i] = true;
+        maskPool[i]->fbp = fbp; maskPool[i]->fbw = fbw;
+        return lastMask[fbp | fbw << 16] = maskPool[i].get();
+    }
+
+    void Resolve(const GSPrimitiveBatch &b)
+    {
+        const auto &s = b.state; const auto &c = s.context;
+        run = {};
+        run.sprite = s.prim.type == GS_PRIM_SPRITE;
+        const uint32_t ztst = c.test >> 17 & 3;
+        if (ztst == 0 || c.scissor.x1 < c.scissor.x0 || c.scissor.y1 < c.scissor.y0) return;
+        const bool c32 = c.frame.psm == GS_PSM_CT32;
+        if (!c32 && c.frame.psm != GS_PSM_CT24) Warn("frame psm", c.frame.psm);
+        const uint32_t fbw = std::max(c.frame.fbw, 1u);
+
+        // Silhouettes drawn only into spare alpha bits: an independent mask target.
+        if (c32 && (c.frame.fbmsk & 0x80ffffffu) == 0x80ffffffu && c.frame.fbmsk != 0xffffffffu)
+        {
+            if (!rr_gfx::get(rr_gfx::gShadow)) return;
+            const uint32_t w = fbw * 64, h = uint32_t(c.scissor.y1) + 1;
+            bool clear = false;
+            if (run.sprite)
+            {
+                const auto &v0 = b.vertices[0]; const auto &v1 = b.vertices[1];
+                clear = std::abs(v1.x - v0.x) >= w - 1 && std::abs(v1.y - v0.y) >= h - 1;
+            }
+            auto it = lastMask.find(c.frame.fbp | fbw << 16);
+            Target *t = clear || it == lastMask.end() || it->second->h != h ? NewMask(c.frame.fbp, fbw, w, h) : it->second;
+            run.skip = false; run.mask = true; run.target = t;
+            run.srb = Binding(white.tex, white.srb, 0, false);
+            run.flags = 0;
+            return;
+        }
+
+        const bool rgb = (c.frame.fbmsk & 0xffffffu) != 0xffffffu;
+        if (rgb && (c.frame.fbmsk & 0xffffffu)) Warn("partial colour mask", c.frame.fbmsk);
+        const bool alphaBit = c32 && !(c.frame.fbmsk & 0x80000000u);
+        run.zwrite = !c.zbuf.zmask;
+        if (!rgb && !alphaBit && !run.zwrite) return;
+        run.target = GetTarget(c.frame, c.scissor.y1);
+        run.colorOn = rgb;
+        run.zfunc = ztst == 1 ? (run.zwrite ? 1 : 0) : ztst;
+
+        run.ate = c.test & 1;
+        run.afail = c.test >> 12 & 3;
+        uint32_t flags = run.ate ? (uint32_t(c.test >> 1) & 7) << 4 | (uint32_t(c.test >> 4) & 255) << 7 : 0;
+        if (c32 && (c.test >> 14 & 1)) run.stencil |= 1u | (c.test >> 15 & 1 ? 4u : 0u);
+        run.stencilRef = c.test >> 15 & 1;
+        if (alphaBit)
+        {
+            if (c.fba & 1) { run.stencil |= 2; if (!(run.stencil & 1)) run.stencilRef = 1; }
+            else if (!s.prim.tme) { run.stencil |= 2; if (!(run.stencil & 1)) run.stencilRef = b.vertices[b.vertexCount - 1].a >> 7; }
+            else Warn("textured alpha write", c.frame.fbmsk);
+        }
+
+        if (s.prim.abe)
+        {
+            if (s.pabe) Warn("pabe");
+            const uint32_t sel = c.alpha & 255, A = sel & 3, B = sel >> 2 & 3, C = sel >> 4 & 3, D = sel >> 6 & 3;
+            uint32_t mode = 0, blend = 0;
+            const auto n = [](uint32_t v) { return std::min(v, 2u); };
+            const uint32_t a = n(A), bb = n(B), d = n(D);
+            if (a == bb) { if (d == 1) blend = 8; else if (d == 2) { blend = 0; mode = 5; } }
+            else if (a == 0 && bb == 1 && d == 1) { blend = 1; mode = 1; }
+            else if (a == 0 && bb == 2 && d == 1) { blend = 2; mode = 1; }
+            else if (a == 2 && bb == 1 && d == 1) blend = 3;
+            else if (a == 2 && bb == 0 && d == 1) { blend = 4; mode = 1; }
+            else if (a == 0 && bb == 2 && d == 2) mode = 1;
+            else if (a == 0 && bb == 2 && d == 0) mode = 4;
+            else if (a == 2 && bb == 0 && d == 0) mode = 2;
+            else if (a == 2 && bb == 0 && d == 2) mode = 5;
+            else if (a == 1 && bb == 0 && d == 0) { blend = 5; mode = 2; }
+            else if (a == 1 && bb == 2 && d == 0) blend = 5;
+            else if (a == 1 && bb == 2 && d == 2) blend = 6;
+            else if (a == 1 && bb == 2 && d == 1) { blend = 7; mode = 3; }
+            else { Warn("blend", c.alpha); blend = 1; mode = 1; }
+            run.blend = blend;
+            flags |= mode << 28;
+            if (C == 1) { Warn("destination alpha blend", c.alpha); flags |= 1u << 19 | 128u << 20; }
+            else if (C == 2) flags |= 1u << 19 | uint32_t(c.alpha >> 32 & 255) << 20;
+        }
+        if (c.frame.psm == GS_PSM_CT24 || c32) {}
+        if (s.prim.fge && rr_gfx::get(rr_gfx::gFog))
+        {
+            flags |= 1u << 17;
+            run.extra = uint32_t(s.fogR) | uint32_t(s.fogG) << 8 | uint32_t(s.fogB) << 16;
+        }
+        run.srb = Binding(white.tex, white.srb, 0, false);
+        if (s.prim.tme)
+        {
+            const auto &t = c.tex0;
+            run.textured = true; run.tcc = t.tcc;
+            flags |= 1u | uint32_t(t.tfx) << 1 | uint32_t(t.tcc ? 1 : 0) << 3;
+            const uint32_t wu = c.clamp & 3, wv = c.clamp >> 2 & 3;
+            if (wu > 1 || wv > 1) Warn("region clamp", c.clamp);
+            const uint32_t sampler = uint32_t(s.linearFilter && rr_gfx::get(rr_gfx::gFilter)) | (wu & 1) << 1 | (wv & 1) << 2 | (wu == 2 ? 2 : 0) | (wv == 2 ? 4 : 0);
+            Target *source = nullptr; bool maskSource = false;
+            if (t.psm == GS_PSM_T8H && (t.tbp0 & 31) == 0)
+            {
+                auto it = lastMask.find(t.tbp0 >> 5 | uint32_t(std::max<uint32_t>(t.tbw, 1)) << 16);
+                if (it != lastMask.end()) { source = it->second; maskSource = true; }
+            }
+            else if ((t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24) && (t.tbp0 & 31) == 0)
+            {
+                auto it = targets.find(t.tbp0 >> 5 | uint32_t(std::max<uint32_t>(t.tbw, 1)) << 16);
+                if (it != targets.end() && it->second->drawn) { source = it->second.get(); if (source == run.target) { Warn("feedback"); source = nullptr; } }
+            }
+            if (maskSource)
+            {
+                flags |= 1u << 18;
+                run.extra = (Clut(s, 0) >> 24) | (Clut(s, 64) >> 24) << 8;
+                run.srb = Binding(source->tex, source->srb, sampler | 1, false);
+                run.amin = 0; run.amax = 255;
+            }
+            else if (source)
+            {
+                SyncTarget(source);
+                run.srb = Binding(source->tex, source->srb, sampler, false);
+                if (run.ate) { run.ate = false; flags &= ~(0x7ffu << 4); } // frame alpha is not stored
+                run.su = float(s.textureWidth) / source->w; run.sv = float(s.textureHeight) / source->h;
+            }
+            else
+            {
+                const bool mip = mips && ((c.tex1 >> 6) & 7) >= 2 && s.textureWidth > 8 && s.textureHeight > 8;
+                auto *tex = GetTexture(s, mip);
+                run.srb = Binding(tex->tex, tex->srb, sampler, mip);
+                run.amin = tex->amin; run.amax = tex->amax;
+            }
+        }
+        run.flags = flags;
+        run.skip = false;
+        SyncTarget(run.target);
+    }
+
+    void BeginState(const GSPrimitiveBatch &b)
+    {
+        if (!lastValid || std::memcmp(&b.state, &lastState, sizeof lastState) != 0)
+        {
+            CloseRun();
+            std::memcpy(static_cast<void *>(&lastState), &b.state, sizeof lastState);
+            lastValid = true;
+            runAmin = 255; runAmax = 0;
+            Resolve(b);
+            MarkRun();
+            const auto &sc = b.state.context.scissor;
+            runSc[0] = sc.x0; runSc[1] = sc.y0; runSc[2] = uint16_t(sc.x1 + 1); runSc[3] = uint16_t(sc.y1 + 1);
+        }
+        else if (run.mask && run.sprite) { CloseRun(); Resolve(b); MarkRun(); }
+    }
+    // Same vertices as Draw() makes one by one; shared between triangles, invisible triangles left out.
+    bool DrawRun(const GSPrimitiveBatch &b, const VertexRun &r)
+    {
+        BeginState(b);
+        if (run.skip) { ++skipped; return true; }
+        if (run.mask) return false;
+        const auto &s = b.state; const auto &c = s.context;
+        const float kx = 2.f / run.target->w, ky = 2.f / run.target->h;
+        const int ofx = c.xyoffset.ofx >> 4, ofy = c.xyoffset.ofy >> 4;
+        const float ox = float(ofx), oy = float(ofy);
+        const int left = (ofx + c.scissor.x0) * 16, right = (ofx + c.scissor.x1 + 1) * 16;
+        const int top = (ofy + c.scissor.y0) * 16, bottom = (ofy + c.scissor.y1 + 1) * 16;
+        const uint32_t base = uint32_t(verts.size()), begin = uint32_t(indices.size()), n = r.count;
+        verts.resize(base + n); indices.resize(begin + size_t(n) * 3);
+        if (outside.size() < n) outside.resize(n);
+        Vertex *v = verts.data() + base; uint32_t *out = indices.data() + begin; uint8_t *code = outside.data();
+        const uint8_t *p = r.data;
+        uint8_t amin = runAmin, amax = runAmax;
+#if defined(__aarch64__)
+        // run.* copied out: the vertex writes below could alias it.
+        const bool textured = run.textured, fogged = s.prim.fge;
+        const uint32_t flagsWord = run.flags, extraWord = run.extra;
+        const auto edge = [](int x, int y) { const uint32_t e[2] = {uint32_t(std::max(x, 0)), uint32_t(std::max(y, 0))}; return vld1_u32(e); };
+        const auto pair = [](float x, float y) { const float e[2] = {x, y}; return vld1_f32(e); };
+        const uint32x2_t lowEdge = edge(left, top), highEdge = edge(right, bottom), lowBit = edge(1, 4), highBit = edge(2, 8);
+        const float32x2_t posAdd = pair(-1.f, 1.f), posScale = pair(kx, -ky), posOrigin = pair(ox, oy), stScale = pair(run.su, run.sv);
+#endif
+        for (uint32_t i = 0; i < n; ++i, p += 48, ++v)
+        {
+#if defined(__aarch64__)
+            const uint32x4_t col = vld1q_u32(reinterpret_cast<const uint32_t *>(p + 16));
+            const uint32x4_t pos = vld1q_u32(reinterpret_cast<const uint32_t *>(p + 32));
+            const uint32x2_t xy = vand_u32(vget_low_u32(pos), vdup_n_u32(0xffff));
+            const uint32x2_t low = vcle_u32(xy, lowEdge), high = vcge_u32(xy, highEdge);
+            code[i] = uint8_t(vaddv_u32(vorr_u32(vand_u32(low, lowBit), vand_u32(high, highBit))));
+            vst1_f32(&v->x, vfma_f32(posAdd, vsub_f32(vmul_n_f32(vcvt_f32_u32(xy), 0.0625f), posOrigin), posScale));
+            const uint32_t zw = vgetq_lane_u32(pos, 2);
+            const float z = float(r.fogInPosition ? (zw >> 4 & 0xffffffu) : zw);
+            v->z = float(std::min(double(z), 16777215.0) * (1.0 / 16777215.0));
+            const uint32_t rgba = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(vmovn_u32(col), vdup_n_u16(0)))), 0);
+            const uint8_t a = uint8_t(rgba >> 24);
+            amin = std::min(amin, a); amax = std::max(amax, a);
+            v->rgba = rgba;
+            const float32x2_t st = vld1_f32(reinterpret_cast<const float *>(p));
+            vst1_f32(&v->s, vmul_f32(st, stScale));
+            float q; std::memcpy(&q, p + 8, 4);
+            v->q = (q == 0.f || !textured) ? 1.f : q;
+            v->flags = flagsWord;
+            v->extra = fogged ? extraWord | (r.fogInPosition ? vgetq_lane_u32(pos, 3) >> 4 & 255u : uint32_t(r.fog)) << 24 : extraWord;
+#else
+            uint32_t w[12]; std::memcpy(w, p, 48);
+            const int x = int(w[8] & 0xffff), y = int(w[9] & 0xffff);
+            code[i] = uint8_t(x <= left) | uint8_t(x >= right) << 1 | uint8_t(y <= top) << 2 | uint8_t(y >= bottom) << 3;
+            v->x = (float(x) / 16.0f - ox) * kx - 1.f; v->y = 1.f - (float(y) / 16.0f - oy) * ky;
+            const float z = float(r.fogInPosition ? (w[10] >> 4 & 0xffffffu) : w[10]);
+            v->z = float(std::min(double(z), 16777215.0) * (1.0 / 16777215.0));
+            const uint8_t a = uint8_t(w[7]);
+            amin = std::min(amin, a); amax = std::max(amax, a);
+            v->rgba = (w[4] & 255) | (w[5] & 255) << 8 | (w[6] & 255) << 16 | uint32_t(a) << 24;
+            float q = std::bit_cast<float>(w[2]);
+            if (q == 0.f || !run.textured) q = 1.f;
+            v->s = std::bit_cast<float>(w[0]) * run.su; v->t = std::bit_cast<float>(w[1]) * run.sv; v->q = q;
+            v->flags = run.flags;
+            v->extra = run.extra | (s.prim.fge ? uint32_t(r.fogInPosition ? (w[11] >> 4 & 255u) : r.fog) << 24 : 0);
+#endif
+        }
+        runAmin = amin; runAmax = amax;
+        const uint8_t *at = r.data;
+        const auto word = [](const uint8_t *where) { uint32_t x; std::memcpy(&x, where, 4); return x; };
+        const auto spot = [&](uint32_t i) { return (word(at + size_t(i) * 48 + 32) & 0xffffu) | word(at + size_t(i) * 48 + 36) << 16; };
+        for (uint32_t i = 2, step = r.strip ? 1 : 3; i < n; i += step)
+        {
+            if (at[size_t(i) * 48 + 45] & 0x80 || (code[i] & code[i - 1] & code[i - 2])) continue;
+            const uint32_t e = spot(i), f = spot(i - 1), g = spot(i - 2);
+            if (e == f || f == g || e == g) continue;
+            out[0] = base + i - 2; out[1] = base + i - 1; out[2] = base + i; out += 3;
+            ++gpuDraws;
+        }
+        indices.resize(size_t(out - indices.data()));
+        if (indices.size() == begin) verts.resize(base);
+        return true;
+    }
+    void Draw(const GSPrimitiveBatch &b)
+    {
+        BeginState(b);
+        if (run.skip) { ++skipped; return; }
+        const auto &s = b.state; const auto &c = s.context;
+        const float kx = 2.f / run.target->w, ky = 2.f / run.target->h;
+        const float ox = float(c.xyoffset.ofx >> 4), oy = float(c.xyoffset.ofy >> 4);
+        const uint32_t n = b.vertexCount;
+        Vertex v[3];
+        const bool flat = !s.prim.iip || run.sprite;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const auto &g = b.vertices[i]; const auto &k = flat ? b.vertices[n - 1] : g;
+            v[i].x = (g.x - ox) * kx - 1.f; v[i].y = 1.f - (g.y - oy) * ky;
+            v[i].z = float(std::min(g.z, 16777215.0) * (1.0 / 16777215.0));
+            if (run.mask) v[i].rgba = k.a & 0x40 ? 0xffffffffu : 0xff000000u;
+            else v[i].rgba = uint32_t(k.r) | uint32_t(k.g) << 8 | uint32_t(k.b) << 16 | uint32_t(k.a) << 24;
+            runAmin = std::min(runAmin, k.a); runAmax = std::max(runAmax, k.a);
+            if (s.prim.fst) { v[i].s = g.u / (16.f * s.textureWidth); v[i].t = g.v / (16.f * s.textureHeight); v[i].q = 1.f; }
+            else { v[i].s = g.s; v[i].t = g.t; v[i].q = run.sprite ? b.vertices[n - 1].q : g.q; }
+            v[i].s *= run.su; v[i].t *= run.sv;
+            if (!run.textured || v[i].q == 0.f) v[i].q = run.textured ? 1e-8f : 1.f;
+            v[i].flags = run.flags;
+            v[i].extra = run.extra | (s.prim.fge ? uint32_t(run.sprite ? b.vertices[1].fog : g.fog) << 24 : 0);
+        }
+        ++gpuDraws;
+        if (run.sprite && n >= 2)
+        {
+            v[0].z = v[1].z;
+            Vertex p = v[1], q = v[0];
+            p.x = v[0].x; p.s = v[0].s;   // left bottom
+            q.x = v[1].x; q.s = v[1].s;   // right top
+            p.q = q.q = v[0].q = v[1].q;
+            for (const auto &e : {v[0], q, p, q, v[1], p}) Push(e);
+        }
+        else if (n == 3 && s.prim.type >= GS_PRIM_TRIANGLE) { Push(v[0]); Push(v[1]); Push(v[2]); }
+        else if (n == 2)
+        {
+            // Lines: one-pixel-wide quads.
+            const float dx = (v[1].x - v[0].x) / kx, dy = (v[1].y - v[0].y) / ky;
+            const bool steep = std::abs(dy) > std::abs(dx);
+            const float hx = steep ? kx * .5f : 0, hy = steep ? 0 : ky * .5f;
+            Vertex a0 = v[0], a1 = v[0], b0 = v[1], b1 = v[1];
+            a0.x -= hx; a0.y -= hy; a1.x += hx; a1.y += hy; b0.x -= hx; b0.y -= hy; b1.x += hx; b1.y += hy;
+            for (const auto &e : {a0, a1, b0, a1, b1, b0}) Push(e);
+        }
+        else if (n == 1)
+        {
+            Vertex a = v[0], e[4]{a, a, a, a};
+            e[1].x += kx; e[2].y -= ky; e[3].x += kx; e[3].y -= ky;
+            for (const auto &o : {e[0], e[1], e[2], e[1], e[3], e[2]}) Push(o);
+        }
+    }
+
+    // ---- execution ----------------------------------------------------
+    void Execute()
+    {
+        CloseRun();
+        lastValid = false;
+        if (!verts.empty() && (!masks.empty() || !mains.empty()))
+        {
+            auto &vb = vbs[vbIndex = (vbIndex + 1) % vbs.size()];
+            const uint32_t bytes = uint32_t(verts.size() * sizeof(Vertex));
+            if (vb.size < bytes)
+            {
+                vb.size = std::max(bytes * 3 / 2, 2u << 20);
+                BufferDesc d; d.Name = "HW GS vertices"; d.Size = vb.size; d.BindFlags = BIND_VERTEX_BUFFER; d.Usage = USAGE_DEFAULT;
+                vb.buf.Release(); device->CreateBuffer(d, nullptr, &vb.buf);
+                if (!vb.buf) throw std::runtime_error("HW GS: vertex buffer failed");
+            }
+            ctx->UpdateBuffer(vb.buf, 0, bytes, verts.data(), RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+            const uint32_t idxBytes = uint32_t(indices.size() * sizeof(uint32_t));
+            if (vb.idxSize < idxBytes)
+            {
+                vb.idxSize = std::max(idxBytes * 3 / 2, 1u << 20);
+                BufferDesc d; d.Name = "HW GS indices"; d.Size = vb.idxSize; d.BindFlags = BIND_INDEX_BUFFER; d.Usage = USAGE_DEFAULT;
+                vb.idx.Release(); device->CreateBuffer(d, nullptr, &vb.idx);
+                if (!vb.idx) throw std::runtime_error("HW GS: index buffer failed");
+            }
+            ctx->UpdateBuffer(vb.idx, 0, idxBytes, indices.data(), RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+            for (auto *list : {&masks, &mains})
+                for (auto &p : *list) RunPass(p, vb.buf, vb.idx);
+        }
+        masks.clear(); mains.clear(); verts.clear(); indices.clear(); MarkRun(); keepAlive.clear();
+        std::fill(maskBusy.begin(), maskBusy.end(), false);
+    }
+    void RunPass(Pass &p, IBuffer *vb, IBuffer *ib)
+    {
+        auto *t = p.target;
+        // Sampled resources must leave the render-target state before the pass begins.
+        for (auto &i : p.items) ctx->TransitionShaderResources(i.srb);
+        ITextureView *rtv = t->tex->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
+        ITextureView *dsv = p.mask ? nullptr : GetDepth(t->w, t->h)->GetDefaultView(TEXTURE_VIEW_DEPTH_STENCIL);
+        ctx->SetRenderTargets(1, &rtv, dsv, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        if (p.mask)
+        {
+            const float zero[4]{0, 0, 0, 1};
+            ctx->ClearRenderTarget(rtv, zero, RESOURCE_STATE_TRANSITION_MODE_VERIFY);
+        }
+        IBuffer *bufs[]{vb};
+        ctx->SetVertexBuffers(0, 1, bufs, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, SET_VERTEX_BUFFERS_FLAG_RESET);
+        ctx->SetIndexBuffer(ib, 0, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        IPipelineState *current = nullptr;
+        uint32_t pso = ~0u, stencil = ~0u; IShaderResourceBinding *srb = nullptr; uint16_t sc[4]{0, 0, 0, 0}; bool first = true;
+        static const int limit = std::getenv("PS2_HW_LIMIT") ? std::atoi(std::getenv("PS2_HW_LIMIT")) : 1 << 30;
+        static const bool trace = std::getenv("PS2_HW_TRACE") != nullptr;
+        int index = 0;
+        for (auto &i : p.items)
+        {
+            if (index++ >= limit) break;
+            if (trace && presents < 4) std::fprintf(stderr, "[HW] pass %x item %d pso %x first %u n %u z %f flags %x srb %p st %u\n", p.target->fbp, index, i.pso, i.first, i.count, verts[indices[i.first]].z, verts[indices[i.first]].flags, (void *)i.srb, i.stencil);
+            if (i.pso != pso)
+            {
+                current = Pso(i.pso); pso = i.pso; srb = nullptr;
+                if (current) ctx->SetPipelineState(current);
+            }
+            if (!current) continue;
+            if (i.srb != srb) { ctx->CommitShaderResources(i.srb, RESOURCE_STATE_TRANSITION_MODE_VERIFY); srb = i.srb; }
+            if (first || !std::equal(sc, sc + 4, i.sc))
+            {
+                std::copy(i.sc, i.sc + 4, sc); first = false;
+                Rect r(int(sc[0] * sx), int(sc[1] * sy), int(std::min<uint32_t>(sc[2], t->w) * sx), int(std::min<uint32_t>(sc[3], t->h) * sy));
+                ctx->SetScissorRects(1, &r, t->w * sx, t->h * sy);
+            }
+            if (i.stencil != stencil) { ctx->SetStencilRef(i.stencil); stencil = i.stencil; }
+            DrawIndexedAttribs a(i.count, VT_UINT32, DRAW_FLAG_NONE, 1, i.first);
+            ctx->DrawIndexed(a);
+        }
+    }
+
+    void Touch(const GSTransferCommand &c, bool color)
+    {
+        if (!c.trxreg.rrw || !c.trxreg.rrh) return;
+        std::bitset<512> set;
+        const auto psm = c.bitbltbuf.dpsm;
+        AddPages(set, psm, c.bitbltbuf.dbp, std::max<uint32_t>(c.bitbltbuf.dbw, 1), c.trxpos.dsax, c.trxpos.dsay,
+            uint32_t(c.trxpos.dsax) + c.trxreg.rrw - 1, uint32_t(c.trxpos.dsay) + c.trxreg.rrh - 1);
+        ++stamp;
+        const bool high = psm == GS_PSM_T8H || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH;
+        for (uint32_t i = 0; i < 512; ++i) if (set[i]) { pageStamp[i] = stamp; if (color && !high) colorStamp[i] = stamp; }
+        lastValid = false;
+    }
+
+public:
+    explicit GSHwBackend(const char *api)
+    {
+        colorStamp.fill(1);
+        if (const char *p = std::getenv("PS2_HW_SCALE"))
+        {
+            unsigned a = 1, b = 0;
+            const int n = std::sscanf(p, "%u,%u", &a, &b);
+            sx = std::clamp(a, 1u, 8u); sy = n > 1 ? std::clamp(b, 1u, 8u) : sx;
+        }
+        rr_gfx::load();
+#if defined(__ANDROID__)
+        sx = rr_gfx::kScale[rr_gfx::get(rr_gfx::gRes)].x; sy = rr_gfx::kScale[rr_gfx::get(rr_gfx::gRes)].y;
+        aniso = rr_gfx::get(rr_gfx::gAniso); hd = rr_gfx::get(rr_gfx::gHd);
+#endif
+        if (const char *p = std::getenv("PS2_HW_SPEC")) spec = std::strcmp(p, "0") != 0;
+        if (const char *p = std::getenv("PS2_HW_MIPS")) mips = std::strcmp(p, "0") != 0;
+        CreateDevice(api);
+        LoadKeys();
+    }
+    ~GSHwBackend() override
+    {
+#if defined(__ANDROID__)
+        hw_share::setDone(nullptr);
+#endif
+        if (specThread.joinable())
+        {
+            { std::lock_guard lock(specMutex); specStop = true; }
+            specWake.notify_one(); specThread.join();
+        }
+        if (ctx) { ctx->Flush(); ctx->WaitForIdle(); }
+    }
+
+    void Initialize(uint8_t *memory, uint32_t size) override
+    {
+        std::lock_guard lock(mutex);
+        vram = memory; cpu.Initialize(memory, size);
+        ++stamp; pageStamp.fill(stamp); colorStamp.fill(stamp); lastValid = false;
+    }
+    void Reset() override { std::lock_guard lock(mutex); CloseRun(); lastValid = false; cpu.Reset(); }
+    void Submit(const GSPrimitiveBatch &b) override { SubmitBatch({&b, 1}); }
+    bool SupportsBatchedSubmit() const override { return true; }
+    void SubmitBatch(std::span<const GSPrimitiveBatch> list) override
+    {
+        std::lock_guard lock(mutex);
+        if (!vram) return;
+        for (const auto &b : list) Draw(b);
+    }
+    bool SubmitVertexRun(const GSPrimitiveBatch &first, const VertexRun &r) override
+    {
+        std::lock_guard lock(mutex);
+        return !vram || DrawRun(first, r);
+    }
+    void BeginTransfer(const GSTransferCommand &c) override
+    {
+        std::lock_guard lock(mutex);
+        transfer = c;
+        if (c.direction == 0) CloseRun(), lastValid = false; // ordering only: textures are captured at Resolve
+        cpu.BeginTransfer(c);
+        if (c.direction == 2) { CloseRun(); Touch(c, true); }
+    }
+    void UploadImage(const uint8_t *data, uint32_t size) override
+    {
+        std::lock_guard lock(mutex);
+        CloseRun();
+        cpu.UploadImage(data, size);
+        Touch(transfer, true);
+    }
+    void Flush() override {}
+    void TextureFlush() override {}
+    void Sync(GSSyncReason) override {}
+
+#if defined(__ANDROID__)
+    void EndGpuTimer()
+    {
+        if (!gpuOpen) return;
+        ctx->EndQuery(gpuQueries[gpuNext++ % gpuQueries.size()]);
+        gpuOpen = false;
+    }
+    void BeginGpuTimer()
+    {
+        if (!hw_share::wantGpu.load(std::memory_order_relaxed) || !device->GetDeviceInfo().Features.DurationQueries) return;
+        for (QueryDataDuration data; gpuRead < gpuNext; ++gpuRead)
+        {
+            if (!gpuQueries[gpuRead % gpuQueries.size()]->GetData(&data, sizeof(data))) break;
+            if (!data.Frequency) continue;
+            const double us = double(data.Duration) * 1e6 / double(data.Frequency);
+            gpuAverage = gpuAverage ? gpuAverage * 0.95 + us * 0.05 : us;
+            hw_share::gpuMicros.store(uint32_t(gpuAverage), std::memory_order_relaxed);
+            gpuSum += us;
+            if (++gpuCount == 300) { std::fprintf(stderr, "[gpu] %.2f ms, %zu pipelines%c", gpuSum / 300000, psos.size(), 10); gpuSum = 0; gpuCount = 0; }
+        }
+        if (gpuNext - gpuRead >= gpuQueries.size()) return;
+        auto &q = gpuQueries[gpuNext % gpuQueries.size()];
+        if (!q) { QueryDesc d; d.Name = "HW GS frame"; d.Type = QUERY_TYPE_DURATION; device->CreateQuery(d, &q); }
+        if (q) { ctx->BeginQuery(q); gpuOpen = true; }
+    }
+    // Copy the finished picture into shared GPU memory; the display draws it without any CPU copy.
+    bool PresentShared(Target *t, uint32_t fbp, uint32_t pw, uint32_t ph)
+    {
+        Shared *sent = nullptr;
+        if (t->drawn != lastDrawn || fbp != lastFbp)
+            for (int i = 0; i < hw_share::Slots; ++i)
+            {
+                auto &s = shared[i];
+                if (!hw_share::writable(i)) continue;
+                if (!s.tex || s.frame.width != pw || s.frame.height != ph)
+                {
+                    if (s.frame.buffer) AHardwareBuffer_release(s.frame.buffer);
+                    s.frame = {}; s.tex = hw_share::createShared(device, pw, ph, s.frame.buffer);
+                    if (!s.tex) { sharing = false; Warn("shared frame"); return false; }
+                    s.frame.width = pw; s.frame.height = ph; s.frame.slot = i; s.frame.generation = ++sharedGeneration;
+                }
+                Box box(0, pw, 0, ph);
+                CopyTextureAttribs a(t->tex, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, s.tex, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+                a.pSrcBox = &box;
+                ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+                ctx->CopyTexture(a);
+                StateTransitionDesc done{s.tex, RESOURCE_STATE_UNKNOWN, RESOURCE_STATE_SHADER_RESOURCE, STATE_TRANSITION_FLAG_UPDATE_STATE};
+                ctx->TransitionResourceStates(1, &done);
+                hw_share::release(device, ctx, s.tex);
+                ctx->EnqueueSignal(fence, s.serial = ++serial);
+                pace::note('d', (long long)serial); sent = &s; lastDrawn = t->drawn; lastFbp = fbp;
+                break;
+            }
+        EndGpuTimer();
+        ctx->Flush();
+        ctx->FinishFrame();
+        BeginGpuTimer();
+        device->ReleaseStaleResources();
+        if (presents % 300 == 0)
+            DropOldTextures();
+        if (sent) hw_share::submit(sent->frame, sent->serial);
+        readbacks = hw_share::shown.load(std::memory_order_relaxed);
+        return true;
+    }
+#endif
+    PresentationFrame Present(const GSPresentationRequest &r) override
+    {
+        std::lock_guard lock(mutex);
+        auto out = PresentFrame(r);
+#if defined(__ANDROID__)
+        Adopt();
+#endif
+        return out;
+    }
+    // New graphics settings, taken over between two frames.
+    void Adopt()
+    {
+        const auto scale = rr_gfx::kScale[rr_gfx::get(rr_gfx::gRes)]; const int wantAniso = rr_gfx::get(rr_gfx::gAniso), wantHd = rr_gfx::get(rr_gfx::gHd);
+        const bool size = scale.x != sx || scale.y != sy, look = wantAniso != aniso || wantHd != hd;
+        if (!size && !look) return;
+        Execute();
+        ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+        ctx->Flush();
+        run = {}; lastValid = false;
+        if (size)
+        {
+            sx = scale.x; sy = scale.y;
+            targets.clear(); depths.clear(); maskPool.clear(); maskBusy.clear(); lastMask.clear();
+            lastDrawn = 0; lastFbp = ~0u;
+        }
+        if (look)
+        {
+            aniso = wantAniso; hd = wantHd;
+            textures.clear(); images.clear(); MakeSamplers();
+            for (auto &b : white.srb) b.Release();
+        }
+        ctx->FinishFrame(); device->ReleaseStaleResources();
+    }
+    PresentationFrame PresentFrame(const GSPresentationRequest &r)
+    {
+        PresentationFrame out;
+        if (!vram) return out;
+        ++presents;
+        const uint64_t dispfb = r.pmode & 1 ? r.dispfb1 : r.dispfb2, display = r.pmode & 1 ? r.display1 : r.display2;
+        if (!(r.pmode & 3)) { Execute(); ctx->Flush(); return out; }
+        GSFrameReg f; f.fbp = dispfb & 511; f.fbw = dispfb >> 9 & 63; f.psm = uint8_t(dispfb >> 15 & 31);
+        if (!f.fbw) { Execute(); return cpu.Present(r); }
+        const uint32_t mag = display >> 23 & 15;
+        uint32_t w = (uint32_t(display >> 32 & 4095) + 1) / (mag + 1), h = uint32_t(display >> 44 & 2047) + 1;
+        if (w < 64 || h < 64) { w = 640; h = 448; }
+        w = std::min({w, f.fbw * 64, 640u}); h = std::min(h, 512u);
+        if (f.psm != GS_PSM_CT32 && f.psm != GS_PSM_CT24) { Warn("display psm", f.psm); Execute(); return cpu.Present(r); }
+        Target *t = GetTarget(f, h - 1);
+        CloseRun();
+        SyncTarget(t);
+        lastValid = false;
+        Execute();
+#if defined(__ANDROID__)
+        if (sharing && PresentShared(t, f.fbp, w * sx, h * sy)) { out.pending = true; return out; }
+        hw_share::withdraw();
+#endif
+        if (t->drawn != lastDrawn || f.fbp != lastFbp)
+            for (auto &s : shots)
+                if (!s.pending)
+                {
+                    const uint32_t pw = w * sx, ph = h * sy;
+                    if (!s.tex || s.w != pw || s.h != ph)
+                    {
+                        TextureDesc d; d.Name = "HW GS readback"; d.Type = RESOURCE_DIM_TEX_2D; d.Width = pw; d.Height = ph;
+                        d.Format = TEX_FORMAT_RGBA8_UNORM; d.Usage = USAGE_STAGING; d.CPUAccessFlags = CPU_ACCESS_READ;
+                        s.tex.Release(); device->CreateTexture(d, nullptr, &s.tex); s.w = pw; s.h = ph;
+                    }
+                    Box box(0, pw, 0, ph);
+                    CopyTextureAttribs a(t->tex, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, s.tex, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+                    a.pSrcBox = &box;
+                    ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+                    ctx->CopyTexture(a);
+                    ctx->EnqueueSignal(fence, s.serial = ++serial);
+                    s.fbp = f.fbp; s.pending = true;
+                    lastDrawn = t->drawn; lastFbp = f.fbp;
+                    break;
+                }
+        ctx->Flush();
+        ctx->FinishFrame();
+        device->ReleaseStaleResources();
+        if (presents % 300 == 0)
+            DropOldTextures();
+        const uint64_t done = fence->GetCompletedValue();
+        Shot *best = nullptr;
+        for (auto &s : shots)
+            if (s.pending && s.serial <= done)
+            {
+                if (best && best->serial < s.serial) best->pending = false;
+                if (!best || best->serial < s.serial) best = &s; else s.pending = false;
+            }
+        if (!best) { out.pending = true; return out; }
+        MappedTextureSubresource m;
+        ctx->MapTextureSubresource(best->tex, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, m);
+        if (m.pData)
+        {
+            out.pixels.swap(spare);
+            out.pixels.resize(size_t(best->w) * best->h * 4);
+            for (uint32_t y = 0; y < best->h; ++y)
+            {
+                const auto *src = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(m.pData) + y * m.Stride);
+                auto *dst = reinterpret_cast<uint32_t *>(out.pixels.data()) + size_t(y) * best->w;
+                for (uint32_t x = 0; x < best->w; ++x) dst[x] = src[x] | 0xff000000u;
+            }
+            ctx->UnmapTextureSubresource(best->tex, 0, 0);
+            out.width = out.stride = best->w; out.height = best->h;
+            out.displayFbp = out.sourceFbp = best->fbp;
+            ++readbacks;
+        }
+        else out.pending = true;
+        best->pending = false;
+        return out;
+    }
+    void RecyclePresentation(std::vector<uint8_t> &pixels) override
+    { std::lock_guard lock(mutex); if (spare.empty()) spare.swap(pixels); }
+
+    bool ClearFramebuffer(const GSContext &c, uint32_t rgba) override
+    {
+        GSPrimitiveBatch b{};
+        b.state.context = c;
+        b.state.context.test = 1u << 17; b.state.context.zbuf.zmask = true; b.state.context.fba = 0;
+        b.state.prim.type = GS_PRIM_SPRITE;
+        b.vertexCount = 2;
+        b.vertices[0].x = float(c.xyoffset.ofx >> 4) + c.scissor.x0; b.vertices[0].y = float(c.xyoffset.ofy >> 4) + c.scissor.y0;
+        b.vertices[1].x = float(c.xyoffset.ofx >> 4) + c.scissor.x1 + 1; b.vertices[1].y = float(c.xyoffset.ofy >> 4) + c.scissor.y1 + 1;
+        for (int i = 0; i < 2; ++i)
+        { b.vertices[i].r = uint8_t(rgba); b.vertices[i].g = uint8_t(rgba >> 8); b.vertices[i].b = uint8_t(rgba >> 16); b.vertices[i].a = uint8_t(rgba >> 24); }
+        Submit(b);
+        return true;
+    }
+    uint32_t ConsumeLocalToHostBytes(uint8_t *d, uint32_t n) override { std::lock_guard lock(mutex); return cpu.ConsumeLocalToHostBytes(d, n); }
+    uint32_t ReadVram(uint32_t p, uint32_t b, uint32_t w, uint32_t x, uint32_t y) const override { std::lock_guard lock(mutex); return cpu.ReadVram(p, b, w, x, y); }
+    void WriteVram(uint32_t p, uint32_t b, uint32_t w, uint32_t x, uint32_t y, uint32_t v) override
+    {
+        std::lock_guard lock(mutex);
+        CloseRun();
+        cpu.WriteVram(p, b, w, x, y, v);
+        GSTransferCommand c{}; c.bitbltbuf.dbp = b; c.bitbltbuf.dbw = uint8_t(w); c.bitbltbuf.dpsm = uint8_t(p);
+        c.trxpos.dsax = uint16_t(x); c.trxpos.dsay = uint16_t(y); c.trxreg.rrw = c.trxreg.rrh = 1;
+        Touch(c, true);
+    }
+    void SnapshotVram(std::vector<uint8_t> &o) const override { std::lock_guard lock(mutex); cpu.SnapshotVram(o); }
+    GSTransferSnapshot GetTransferSnapshot() const override { std::lock_guard lock(mutex); return cpu.GetTransferSnapshot(); }
+    GSBackendStats GetBackendStats() const override
+    { GSBackendStats s; s.name = "hw"; s.gpuDraws = gpuDraws; s.uploads = uploads; s.readbacks = readbacks; return s; }
+};
+}
+
+std::unique_ptr<GSRasterBackend> CreateHwGSBackend(const char *api) { return std::make_unique<GSHwBackend>(api); }

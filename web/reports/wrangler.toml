@@ -1,0 +1,8 @@
+name = "rumble-reports"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "rumble-reports"
+database_id = "FILL_IN" # wrangler d1 create rumble-reports

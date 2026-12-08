@@ -1,0 +1,10 @@
+# Game data and everything made from it never belongs here
+*.bin
+*.cue
+*.iso
+*.chd
+*.apk
+extracted/
+toolchain/
+vendor/
+__pycache__/

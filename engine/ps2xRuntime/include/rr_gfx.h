@@ -1,0 +1,90 @@
+#pragma once
+// local: the player's graphics settings, kept in graphics.cfg. Read by the window, the GS and the guest threads.
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+namespace rr_gfx
+{
+    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gCount };
+    struct Option { const char *key, *label; int count, first; const char *names[6]; };
+    inline constexpr Option kOption[gCount] = {
+        {"resolution", "Resolution", 6, 3, {"512 x 448 (PS2)", "1024 x 896", "1536 x 896", "1536 x 1344", "2048 x 1344", "2560 x 1792"}},
+        {"screen", "Screen", 5, 0, {"Widescreen", "21:9", "16:9", "4:3 original", "4:3 stretched"}},
+        {"fps", "Frame rate", 2, 0, {"60 FPS", "30 FPS"}},
+        {"counter", "FPS counter", 3, 1, {"Off", "FPS only", "Full"}},
+        {"detail", "World detail", 4, 2, {"Low", "Medium", "Original", "Maximum"}},
+        {"hd_textures", "HD textures", 2, 0, {"Off", "On"}},
+        {"filter", "Texture filter", 2, 1, {"Pixels", "Smooth"}},
+        {"anisotropic", "Road sharpness", 5, 2, {"Off", "2x", "4x", "8x", "16x"}},
+        {"fog", "Fog", 2, 1, {"Off", "On"}},
+        {"shadows", "Car shadows", 2, 1, {"Off", "On"}},
+        {"skid_marks", "Skid marks", 2, 1, {"Off", "On"}},
+        {"dust", "Dust and debris", 2, 1, {"Off", "On"}},
+        {"glow", "Light glow", 2, 1, {"Off", "On"}},
+        {"sun", "Sun glare", 2, 1, {"Off", "On"}},
+        {"motion_blur", "Motion blur", 2, 1, {"Off", "On"}},
+        {"language", "Language", 2, 1, {"English", "Indonesia"}},
+        {"gyro", "Gyro steering", 2, 0, {"Off", "On"}},
+        {"gyro_sensitivity", "Gyro sensitivity", 5, 2, {"Very low", "Low", "Medium", "High", "Very high"}},
+        {"bug_reports", "Bug reports", 2, 0, {"Off", "On"}},
+        {"bug_reports_asked", "", 2, 0, {"No", "Yes"}}};
+    struct Scale { unsigned x, y; };
+    inline constexpr Scale kScale[6] = {{1, 1}, {2, 2}, {3, 2}, {3, 3}, {4, 3}, {5, 4}};
+    // Everything a preset decides; the screen shape, the fps limit and the counter stay the player's.
+    inline constexpr int kPresets = 5;
+    inline constexpr const char *kPresetName[kPresets] = {"Very low", "Low", "Medium", "High", "Ultra"};
+    inline constexpr Id kPresetIds[] = {gRes, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur};
+    inline constexpr int kPreset[kPresets][12] = {
+{0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0}, {2, 2, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0},
+        {3, 2, 0, 1, 2, 1, 1, 1, 1, 1, 1, 1}, {4, 3, 1, 1, 4, 1, 1, 1, 1, 1, 1, 1}};
+
+#if defined(__ANDROID__)
+    inline constexpr const char *kFile = "/storage/emulated/0/Android/data/com.rumble.port/files/graphics.cfg";
+#else
+    inline constexpr const char *kFile = "graphics.cfg";
+#endif
+    inline std::atomic<int> value[gCount];
+    inline void load()
+    {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            for (int i = 0; i < gCount; ++i) value[i] = kOption[i].first;
+            if (const char *p = std::getenv("PS2_HW_SCALE"))
+            {
+                unsigned a = 1, b = 0; const int n = std::sscanf(p, "%u,%u", &a, &b); if (n < 2) b = a;
+                for (int i = 0; i < 6; ++i) if (kScale[i].x <= a && kScale[i].y <= b) value[gRes] = i;
+            }
+            if (FILE *f = std::fopen(kFile, "r"))
+            {
+                char row[96], key[48]; int v;
+                while (std::fgets(row, sizeof row, f))
+                    if (std::sscanf(row, "%47[^=]=%d", key, &v) == 2)
+                        for (int i = 0; i < gCount; ++i)
+                            if (!std::strcmp(key, kOption[i].key) && v >= 0 && v < kOption[i].count) value[i] = v;
+                std::fclose(f);
+            }
+        });
+    }
+    inline int get(Id id) { return value[id].load(std::memory_order_relaxed); }
+    inline void save()
+    {
+        if (FILE *f = std::fopen(kFile, "w"))
+        {
+            for (int i = 0; i < gCount; ++i) std::fprintf(f, "%s=%d\n", kOption[i].key, value[i].load());
+            std::fclose(f);
+        }
+    }
+    inline int preset()
+    {
+        for (int p = 0; p < kPresets; ++p)
+        {
+            bool same = true;
+            for (int i = 0; i < 12; ++i) same = same && get(kPresetIds[i]) == kPreset[p][i];
+            if (same) return p;
+        }
+        return -1;
+    }
+    inline void usePreset(int p) { for (int i = 0; i < 12; ++i) value[kPresetIds[i]] = kPreset[p][i]; }
+}
