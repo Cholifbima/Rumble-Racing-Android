@@ -3,13 +3,13 @@
 ## Install
 
 1. Download the APK from [Releases](../../../releases) and open it on the phone. Android asks you to allow installing from that source.
-2. Start the game once. It creates its folder and says that the data is missing.
-3. Connect the phone to a computer with USB and choose file transfer. Copy the `.bin` or `.iso` of your own disc to `Android/data/com.rumble.port/files`.
-4. Keep the game open, or start it again. It unpacks the data once (about 500 MB). Afterwards you can delete the image.
+2. Start the game. It asks for "All files access", so that its folder `RumbleRacing` sits in the phone's storage where file managers see it. You may say no: the files then stay in `Android/data/com.rumble.port/files`, which needs a computer to reach.
+3. Put the `.bin` or `.iso` of your own disc in `RumbleRacing` or `Download`, and choose it on the game's screen.
+4. Choose **Compressed** (about 310 MB, a few minutes) or **Plain** (about 520 MB, faster). The game asks afterwards whether to delete the image.
 
-Only the USA release (SLUS-20174) works. Compressed images (`.chd`, `.cso`) do not: convert them first. File managers on the phone usually cannot see `Android/data`, hence the computer. With adb: `adb push game.bin /sdcard/Android/data/com.rumble.port/files/`.
+Only the USA release (SLUS-20174) works. Compressed images (`.chd`, `.cso`) do not: convert them first. With adb: `adb push game.bin /sdcard/Download/`.
 
-**Uninstalling deletes your saves.** They are in `files/saves`; copy that folder first.
+Saves are in `RumbleRacing/saves`. If you kept the hidden folder, uninstalling deletes them: copy `files/saves` first.
 
 ## Controls
 

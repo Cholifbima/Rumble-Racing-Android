@@ -17,6 +17,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include "rr_path.h"
 #include <unistd.h>
 #include <thread>
 #include <cstdio>
@@ -148,7 +149,7 @@ namespace
             return std::filesystem::path(argv[1]);
         }
 #if defined(__ANDROID__)
-        return "/storage/emulated/0/Android/data/com.rumble.port/files/disc/SLUS_201.74";
+        return rr_path::file("disc/SLUS_201.74");
 #elif defined(PS2X_DEFAULT_BOOT_ELF)
         std::cout << "Using default boot file" << std::endl;
         const std::filesystem::path configuredPath = std::filesystem::path(PS2X_DEFAULT_BOOT_ELF);
@@ -171,8 +172,10 @@ namespace android_profiler { void Start(); }
 #include <android_native_app_glue.h>
 extern "C" struct android_app *GetAndroidApp(void);
 static void (*gFocusChanged)(ANativeActivity *, int) = nullptr;
+ALooper *gRumbleUiLooper = nullptr; // local: the UI thread's looper, for work that must run there (android_ime.inl)
 static void hideBars(ANativeActivity *activity, int focused) // local: full screen; Android calls this on its UI thread
 {
+    if (!gRumbleUiLooper && (gRumbleUiLooper = ALooper_forThread())) ALooper_acquire(gRumbleUiLooper);
     if (gFocusChanged) gFocusChanged(activity, focused);
     if (!focused) return;
     JNIEnv *env = activity->env;
@@ -198,7 +201,8 @@ int main(int argc, char *argv[])
         for (const char *name : {"PS2_GS_GPU_ASYNC_PRESENT", "PS2_GS_ASYNC_LOCAL_COPY", "PS2_GS_ASYNC_TEXFLUSH", "PS2_GS_DEPTH_PREFETCH", "PS2_GS_NO_DRAW_DEBUG", "PS2_GRAPHICS_THREADS"}) setenv(name, "1", 1);
         setenv("PS2_GS_GPU", "vulkan", 1); setenv("PS2_GS_HW", "1", 1);
         setenv("PS2_DISPLAY_ASPECT", "4:3", 1);
-        if (FILE *config = std::fopen("/storage/emulated/0/Android/data/com.rumble.port/files/rumble.cfg", "r"))
+        rr_path::pick();
+        if (FILE *config = std::fopen(rr_path::file("rumble.cfg").c_str(), "r"))
         {
             char line[512];
             while (std::fgets(line, sizeof(line), config))
@@ -265,6 +269,7 @@ int main(int argc, char *argv[])
 
 #if defined(__ANDROID__)
         if (!RumbleSetup()) std::_Exit(0);
+        filePathStr = rr_path::file("disc/SLUS_201.74"); // the folder may have changed
 #endif
         if (!runtime.loadELF(filePathStr))
         {

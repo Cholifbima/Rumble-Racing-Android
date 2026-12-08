@@ -17,6 +17,8 @@
 #include <GLES2/gl2.h>
 #include "android_native_app_glue.h"
 extern "C" struct android_app *GetAndroidApp(void);
+extern ALooper *gRumbleUiLooper; // main.cpp
+#include <fcntl.h>
 namespace android_touch
 {
 #include "rumble_icons.inl"
@@ -24,7 +26,7 @@ namespace android_touch
     struct Picture { int index = 0, x0 = 0, y0 = 0; Image image{}; Texture2D texture{}; };
     static std::vector<Picture> pictures;
     static std::atomic<int> loadState{0}; // 0 idle, 1 reading, 2 decoded, 3 uploaded, -1 failed
-    static constexpr const char *kDisc = "/storage/emulated/0/Android/data/com.rumble.port/files/disc/GLBLDATA.PS2";
+    static std::string discFile() { return rr_path::file("disc/GLBLDATA.PS2"); }
 
     struct Glyph { float w = 0, h = 0, u = 0, v = 0, advance = 0, a = 0, b = 0; };
     static Glyph glyphs[128];
@@ -34,7 +36,7 @@ namespace android_touch
     static Glyph slanted[128];
     static Image slantedImage{};
     static Texture2D slantedFont{};
-    static constexpr const char *kMenu = "/storage/emulated/0/Android/data/com.rumble.port/files/menu/";
+    static std::string menuDir() { return rr_path::file("menu/"); }
     static std::vector<uint8_t> readFile(const char *path, size_t limit)
     {
         std::vector<uint8_t> out;
@@ -81,7 +83,7 @@ namespace android_touch
     }
     static std::vector<uint8_t> findResource(const char *tag, uint32_t index)
     {
-        const auto d = readFile(kDisc, 8u << 20);
+        const auto d = readFile(discFile().c_str(), 8u << 20);
         std::vector<uint8_t> out; size_t want = 0; bool mine = false;
         for (size_t p = 0; p + 40 <= d.size();)
         {
@@ -105,7 +107,7 @@ namespace android_touch
     // The menus' 20 pixel font, four times as large with clean edges. x/y in the sheet are kept in u/v.
     static void decodeSlanted()
     {
-        const auto f = readFile((std::string(kMenu) + "font.sfn").c_str(), 1u << 18);
+        const auto f = readFile((menuDir() + "font.sfn").c_str(), 1u << 18);
         if (f.size() < 64) return;
         const uint32_t n = le(f, 10, 2), o = le(f, 0x1c), w = le(f, o + 4, 2), h = le(f, o + 6, 2);
         constexpr int S = 1024, K = 4, P = 4;
@@ -335,6 +337,30 @@ namespace android_touch
     struct Race { bool parked = false, stopped = false, braked = false, rear = false, gasLock = false, air = false, both = false; double airSince = 0, rearUntil = 0, lastGas = -10, pulse[kRoles]{}; } race;
 
 #include "android_gyro.inl"
+    // First start: graphics from the phone's GPU and memory (the owner's Adreno 710 / 8 GB runs his own settings at 60 fps).
+    static int phoneTier(const std::string &gpu, long memoryMB)
+    {
+        int tier = 2; // unknown: medium
+        const auto number = [&](const char *after) { const size_t at = gpu.find(after); return at == gpu.npos ? -1 : std::atoi(gpu.c_str() + at + std::strlen(after)); };
+        if (const int a = number("Adreno (TM) "); a > 0)
+            tier = a >= 700 ? (a >= 710 ? 5 : 3) : a >= 650 ? 5 : a >= 640 ? 3 : a >= 618 ? 2 : a >= 600 ? 1 : a >= 530 ? 1 : 0;
+        else if (gpu.find("Immortalis") != gpu.npos) tier = 5;
+        else if (const int m = number("Mali-G"); m > 0)
+            tier = m >= 710 ? 5 : m >= 610 ? 3 : m >= 100 ? 1 : m >= 78 ? 5 : m >= 76 ? 3 : m >= 68 ? 2 : m >= 57 ? (gpu.find("MC") != gpu.npos && number("MC") >= 5 ? 2 : 1) : m >= 52 ? 1 : 0;
+        else if (gpu.find("PowerVR") != gpu.npos || gpu.find("Mali-T") != gpu.npos) tier = 0;
+        if (memoryMB > 0 && memoryMB < 3800) tier = std::min(tier, 1);
+        else if (memoryMB > 0 && memoryMB < 5800) tier = std::min(tier, 3);
+        return tier;
+    }
+    static void autoGraphics()
+    {
+        if (!rr_gfx::fresh.exchange(false)) return;
+        const char *r = reinterpret_cast<const char *>(glGetString(GL_RENDERER)); const std::string gpu = r ? r : "";
+        const long memory = long(sysconf(_SC_PHYS_PAGES) / 256);
+        const int tier = phoneTier(gpu, memory);
+        rr_gfx::choose(tier);
+        RUNTIME_LOG("[gfx] first start: " << gpu << ", " << memory << " MB -> tier " << tier << std::endl);
+    }
     static bool invertX = false; // free camera
     static bool autoGas = false; // layout.cfg auto_gas=1: gas by itself; brake to a stop = parked, double tap gas = go again
     // The game squares the stick and ignores its middle (6C..94): undo that, so v is the steering it ends up with.
@@ -383,6 +409,7 @@ namespace android_touch
         return x > std::abs(y) ? aCancel : y > 0 && aimed(f.kind) ? aBack : aFront;
     }
 #include "android_pad.inl"
+#include "android_ime.inl"
     static void raceControls(const Game &g)
     {
         const double t = GetTime();
@@ -478,7 +505,7 @@ namespace android_touch
             if (arrows) { const float d = (steer->now.x - padX) / padS; lx = std::abs(d) < 0.015f ? 0.0f : d < 0 ? -1.0f : 1.0f; }
             else lx = std::clamp((steer->now.x - steer->start.x) / (0.11f * padS), -1.0f, 1.0f);
         }
-        else if (!padStunt) { lx = padX2; if (lx == 0 && !race.air) lx = gyro::steer(); }
+        else if (!padStunt) { lx = padX2; if (lx == 0) lx = gyro::steer(); }
         if (down[kBrake]) press(5);
         else if (!autoGas || race.parked ? down[kGas] || (race.gasLock && !down[kDrift]) : g.clock >= 3600) press(3);
         if (down[kDrift]) press(4);
@@ -715,10 +742,10 @@ namespace android_touch
     }
 
     // ---- layout editor: opened from the pause menu. Drag = move, two fingers or - / + = size.
-    static constexpr const char *kLayout = "/storage/emulated/0/Android/data/com.rumble.port/files/layout.cfg";
+    static std::string layoutFile() { return rr_path::file("layout.cfg"); }
     static void loadLayout()
     {
-        FILE *f = std::fopen(kLayout, "r");
+        FILE *f = std::fopen(layoutFile().c_str(), "r");
         if (!f) return;
         char row[128]; int version = 1;
         while (std::fgets(row, sizeof(row), f))
@@ -734,7 +761,7 @@ namespace android_touch
     }
     static void saveLayout()
     {
-        FILE *f = std::fopen(kLayout, "w");
+        FILE *f = std::fopen(layoutFile().c_str(), "w");
         if (!f) return;
         std::fprintf(f, "version=4\nauto_gas=%d\ninvert_camera=%d\n", int(autoGas), int(invertX));
         for (int e = 0; e < rr_hud::eCount; ++e) std::fprintf(f, "%d %.4f %.4f %.3f %.2f\n", e, rr_hud::place[e].x.load(), rr_hud::place[e].y.load(), rr_hud::place[e].s.load(), rr_hud::place[e].a.load());
@@ -892,6 +919,7 @@ namespace android_touch
         if (g.racing || rr_touch::fresh(rr_touch::menu.listTime)) rr_lang::loading = 0;
         if (static int shown = -1; shown != rr_gfx::get(rr_gfx::gCounter)) android_overlay::mode = shown = rr_gfx::get(rr_gfx::gCounter);
         if (mode != 1) rr_touch::stunt = 0;
+        autoGraphics();
         gyro::tick(mode == 1 && rr_gfx::get(rr_gfx::gGyro));
         if (reportPage && (mode != 1 || GetTime() - reportSince > 1.5)) reportScreen();
         else if (mode == 1) raceControls(g);
@@ -907,7 +935,7 @@ namespace android_touch
             menuControls(false);
         }
         if (mode) rr_touch::front = 0;
-        focusDone(); reportButton(g);
+        focusDone(); reportButton(g); watermark();
         if (static double next = 0; mode == 1 && std::getenv("PS2_TOUCH_LOG") && GetTime() > next)
         {
             next = GetTime() + 0.25;

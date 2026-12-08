@@ -5,17 +5,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#if defined(__ANDROID__)
+#include "rr_path.h"
+#endif
 namespace rr_gfx
 {
     enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gCount };
     struct Option { const char *key, *label; int count, first; const char *names[6]; };
+    // Defaults: the owner's own settings for the open test (gyro and bug reports stay off until the player turns them on).
     inline constexpr Option kOption[gCount] = {
-        {"resolution", "Resolution", 6, 3, {"512 x 448 (PS2)", "1024 x 896", "1536 x 896", "1536 x 1344", "2048 x 1344", "2560 x 1792"}},
+        {"resolution", "Resolution", 6, 5, {"512 x 448 (PS2)", "1024 x 896", "1536 x 896", "1536 x 1344", "2048 x 1344", "2560 x 1792"}},
         {"screen", "Screen", 5, 0, {"Widescreen", "21:9", "16:9", "4:3 original", "4:3 stretched"}},
         {"fps", "Frame rate", 2, 0, {"60 FPS", "30 FPS"}},
         {"counter", "FPS counter", 3, 1, {"Off", "FPS only", "Full"}},
-        {"detail", "World detail", 4, 2, {"Low", "Medium", "Original", "Maximum"}},
-        {"hd_textures", "HD textures", 2, 0, {"Off", "On"}},
+        {"detail", "World detail", 4, 1, {"Low", "Medium", "Original", "Maximum"}},
+        {"hd_textures", "HD textures", 2, 1, {"Off", "On"}},
         {"filter", "Texture filter", 2, 1, {"Pixels", "Smooth"}},
         {"anisotropic", "Road sharpness", 5, 2, {"Off", "2x", "4x", "8x", "16x"}},
         {"fog", "Fog", 2, 1, {"Off", "On"}},
@@ -41,11 +46,14 @@ namespace rr_gfx
         {3, 2, 0, 1, 2, 1, 1, 1, 1, 1, 1, 1}, {4, 3, 1, 1, 4, 1, 1, 1, 1, 1, 1, 1}};
 
 #if defined(__ANDROID__)
-    inline constexpr const char *kFile = "/storage/emulated/0/Android/data/com.rumble.port/files/graphics.cfg";
+    inline std::string kFile_() { return rr_path::file("graphics.cfg"); }
+#define RR_GFX_FILE kFile_().c_str()
 #else
     inline constexpr const char *kFile = "graphics.cfg";
+#define RR_GFX_FILE kFile
 #endif
     inline std::atomic<int> value[gCount];
+    inline std::atomic<bool> fresh{false}; // no settings file yet: the first start picks them from the phone
     inline void load()
     {
         static std::once_flag once;
@@ -56,7 +64,8 @@ namespace rr_gfx
                 unsigned a = 1, b = 0; const int n = std::sscanf(p, "%u,%u", &a, &b); if (n < 2) b = a;
                 for (int i = 0; i < 6; ++i) if (kScale[i].x <= a && kScale[i].y <= b) value[gRes] = i;
             }
-            if (FILE *f = std::fopen(kFile, "r"))
+            FILE *f = std::fopen(RR_GFX_FILE, "r"); fresh = !f;
+            if (f)
             {
                 char row[96], key[48]; int v;
                 while (std::fgets(row, sizeof row, f))
@@ -70,11 +79,19 @@ namespace rr_gfx
     inline int get(Id id) { return value[id].load(std::memory_order_relaxed); }
     inline void save()
     {
-        if (FILE *f = std::fopen(kFile, "w"))
+        if (FILE *f = std::fopen(RR_GFX_FILE, "w"))
         {
             for (int i = 0; i < gCount; ++i) std::fprintf(f, "%s=%d\n", kOption[i].key, value[i].load());
             std::fclose(f);
         }
+    }
+    // The owner's own settings, the top of the automatic choice (above the Ultra preset in resolution only).
+    inline constexpr int kOwner[12] = {5, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1};
+    inline void choose(int tier) // 0..4 like the presets; 5 = the owner's
+    {
+        const int *row = tier >= 5 ? kOwner : kPreset[tier < 0 ? 0 : tier];
+        for (int i = 0; i < 12; ++i) value[kPresetIds[i]] = row[i];
+        save();
     }
     inline int preset()
     {

@@ -23,7 +23,7 @@ A fan-made native Android port of **Rumble Racing** (PlayStation 2, 2001, USA re
 
 ## Requirements
 
-Android 10 or newer, a 64-bit ARM phone with Vulkan, about 1.2 GB free during setup, and an image (`.bin` or `.iso`) of your own USA disc.
+Android 10 or newer, a 64-bit ARM phone with Vulkan, about 1 GB free during setup, and an image (`.bin` or `.iso`) of your own USA disc.
 
 ## Documentation
 
@@ -52,7 +52,8 @@ The code here is [GPL-3.0](LICENSE), like PS2Recomp. That covers our code only, 
 Port Android native Rumble Racing (PS2, versi USA) buatan penggemar, bukan emulator dan bukan produk resmi EA. **Data game tidak disertakan:** pakai salinan game milikmu sendiri. Kami tidak mendukung pembajakan.
 
 1. Pasang APK dari halaman [Releases](../../releases), lalu buka sekali.
-2. Sambungkan HP ke komputer dengan kabel USB. Salin file `.bin` atau `.iso` game ke `Android/data/com.rumble.port/files`.
-3. Game menyiapkan datanya sendiri, lalu mulai.
+2. Izinkan "Akses semua file" saat diminta. Game menyimpan filenya di folder `RumbleRacing` di penyimpanan internal, supaya bisa kamu lihat.
+3. Taruh file `.bin` atau `.iso` game milikmu di folder `RumbleRacing` atau `Download`, lalu pilih di layar game.
+4. Pilih **Kompres** (sekitar 310 MB, beberapa menit) atau **Biasa** (sekitar 520 MB, lebih cepat). Setelah selesai, file disk boleh dihapus.
 
-Menemukan bug? Nyalakan **Laporan bug** di Pengaturan, lalu tekan ikon kecil di atas layar.
+Menemukan bug? Nyalakan **Laporan bug** di Pengaturan, lalu tekan ikon kecil di atas layar. Selama menyala, crash dan force close juga dilaporkan otomatis.

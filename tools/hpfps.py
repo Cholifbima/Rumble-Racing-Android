@@ -1,6 +1,6 @@
 """Per-second fps of the game running on the phone (inspector.json over adb). usage: python -I tools/hpfps.py SECONDS"""
 import subprocess, json, time, sys
-J = '/sdcard/Android/data/com.rumble.port/files/inspector.json'; last = None; end = time.time() + float(sys.argv[1])
+J = '/sdcard/RumbleRacing/inspector.json'; last = None; end = time.time() + float(sys.argv[1])
 while time.time() < end:
     time.sleep(.7)
     try: s = json.loads(subprocess.run(['adb', 'shell', 'cat', J], capture_output=True).stdout)['snapshot']

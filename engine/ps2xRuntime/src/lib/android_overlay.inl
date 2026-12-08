@@ -1,5 +1,5 @@
 // local: on-screen performance readout (Android); included by ps2_runtime.cpp after android_display.inl.
-// Tap the panel (left bar, middle): full -> FPS only -> off. PS2_OVERLAY=0/1/2 sets the starting mode.
+// Tap the top left corner: full -> FPS only -> off. PS2_OVERLAY=0/1/2 sets the starting mode.
 #if defined(__ANDROID__)
 namespace android_overlay
 {
@@ -112,7 +112,7 @@ namespace android_overlay
         if (touching && !held)
         {
             const Vector2 p = GetTouchPosition(0);
-            if (std::abs(p.x - GetScreenWidth() * 0.5f) < GetScreenHeight() * 0.12f && p.y < GetScreenHeight() * 0.08f) { mode = (mode + 2) % 3; }
+            if (p.x < GetScreenHeight() * 0.16f && p.y < GetScreenHeight() * 0.07f) { mode = (mode + 2) % 3; } // the top left corner, away from the bug report button
         }
         held = touching;
         hw_share::wantGpu.store(mode == 2, std::memory_order_relaxed);
@@ -136,9 +136,16 @@ namespace android_overlay
         static std::string fps; static std::vector<std::string> lines;
         { std::lock_guard lock(linesMutex); fps = shownFps; lines = shownLines; }
         if (mode != 2) lines.clear();
+        if (mode == 1) // small, in the top left corner
+        {
+            const int small = std::max(16, GetScreenHeight() / 40), w = MeasureText(fps.c_str(), small);
+            DrawRectangle(0, 0, w + small, small + small / 2, Color{0, 0, 0, 90});
+            DrawText(fps.c_str(), small / 2, small / 4, small, Color{120, 255, 140, 220});
+            return;
+        }
         constexpr int size = 30, gap = 38;
-        const int x = mode == 2 ? 24 : GetScreenWidth() / 2 - 60, width = 388, top = mode == 2 ? 310 : 0;
-        DrawRectangle(x - 16, top, mode == 2 ? width : 150, gap * int(1 + lines.size()) + 20, Color{0, 0, 0, 150});
+        const int x = 24, width = 388, top = 310;
+        DrawRectangle(x - 16, top, width, gap * int(1 + lines.size()) + 20, Color{0, 0, 0, 150});
         DrawText(fps.c_str(), x, top + 12, size, Color{120, 255, 140, 255});
         for (size_t i = 0; i < lines.size(); ++i) DrawText(lines[i].c_str(), x, top + 12 + gap * int(i + 1), size, RAYWHITE);
     }

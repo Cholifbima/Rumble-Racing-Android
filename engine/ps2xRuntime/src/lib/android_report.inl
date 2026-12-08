@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "0.3", *kFiles = "/storage/emulated/0/Android/data/com.rumble.port/files/";
+    static constexpr const char *kVersion = "0.3";
     static constexpr const char *kReportServer = "https://rumble-reports.potatorecomp.workers.dev"; // https address of web/reports; empty: reports stay in files/reports
     static bool reportPage = false, reportWanted = false; static double reportSince = 0; static std::string reportText, reportTrack;
     static Texture2D reportPicture{};
@@ -30,7 +30,7 @@
         if (s.size() > limit) s.erase(0, s.size() - limit);
         return s;
     }
-    static std::string fileText(const char *name) { const auto d = readFile((std::string(kFiles) + name).c_str(), 8192); return {d.begin(), d.end()}; }
+    static std::string fileText(const char *name) { const auto d = readFile((rr_path::dir() + name).c_str(), 8192); return {d.begin(), d.end()}; }
     struct Jvm
     {
         JNIEnv *env = nullptr; JavaVM *vm; bool mine = false;
@@ -94,7 +94,7 @@
     static std::mutex sendMutex;
     static void sendReports() // on a thread: everything still waiting in files/reports
     {
-        std::lock_guard lock(sendMutex); const std::string dir = std::string(kFiles) + "reports/", server = reportServer(); std::vector<std::string> files;
+        std::lock_guard lock(sendMutex); const std::string dir = rr_path::dir() + "reports/", server = reportServer(); std::vector<std::string> files;
         if (DIR *d = opendir(dir.c_str())) { while (const dirent *e = readdir(d)) if (std::string n = e->d_name; n.size() > 4 && n.substr(n.size() - 4) == ".rpt") files.push_back(n); closedir(d); }
         std::sort(files.begin(), files.end()); int left = int(files.size());
         for (const auto &f : files)
@@ -106,6 +106,54 @@
             else break;
         }
         if (reportState == 1) reportState = left ? 3 : 2;
+    }
+    // A crash, a freeze (ANR) or Android ending the game for memory becomes a report by itself, the next time the game
+    // starts with reports on. Android keeps those ends (11 and newer), with the native crash's tombstone or the ANR's traces.
+    static void crashReports() // on a thread
+    {
+        Jvm j; if (!j.env) return; JNIEnv *e = j.env;
+        jobject manager = j.call(GetAndroidApp()->activity->clazz, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", e->NewStringUTF("activity"));
+        jobject list = j.call(manager, "getHistoricalProcessExitReasons", "(Ljava/lang/String;II)Ljava/util/List;", nullptr, 0, 8);
+        if (!list) return;
+        const std::string dir = rr_path::dir() + "reports/", mark = dir + "last-exit"; mkdir(dir.c_str(), 0770);
+        long long seen = 0; if (FILE *f = std::fopen(mark.c_str(), "r")) { if (std::fscanf(f, "%lld", &seen) != 1) seen = 0; std::fclose(f); }
+        if (!seen) seen = (long long)(std::time(nullptr) - 24 * 3600) * 1000; // first time: only the last day
+        long long newest = seen; const int n = int(reinterpret_cast<intptr_t>(j.call(list, "size", "()I")));
+        static const char *names[] = {"unknown", "exit", "signal", "low memory", "Java crash", "native crash", "freeze (ANR)", "start failed", "too many resources", "dependency died", "stopped by the user", "user stopped", "package updated", "other", "freezer", "package state", "?"};
+        for (int i = 0; i < n; ++i)
+        {
+            jobject x = j.call(list, "get", "(I)Ljava/lang/Object;", i); if (!x) continue;
+            jclass type = e->GetObjectClass(x);
+            const int reason = e->CallIntMethod(x, e->GetMethodID(type, "getReason", "()I"));
+            const long long when = e->CallLongMethod(x, e->GetMethodID(type, "getTimestamp", "()J")); if (j.bad()) continue;
+            if (when <= seen || !(reason >= 3 && reason <= 8)) continue;
+            newest = std::max(newest, when);
+            std::string trace;
+            if (jobject in = j.call(x, "getTraceInputStream", "()Ljava/io/InputStream;"))
+            {
+                jbyteArray buffer = e->NewByteArray(16384); std::vector<jbyte> part(16384);
+                for (int got; trace.size() < 400000 && (got = e->CallIntMethod(in, e->GetMethodID(e->GetObjectClass(in), "read", "([B)I"), buffer)) > 0 && !j.bad();)
+                    { e->GetByteArrayRegion(buffer, 0, got, part.data()); trace.append(reinterpret_cast<const char *>(part.data()), size_t(got)); }
+                j.call(in, "close", "()V");
+            }
+            const std::string what = names[std::min(reason, 16)];
+            std::string s = "{\"version\":" + jsonText(kVersion) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what) + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model"))
+                + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")") + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform"))
+                + ",\"ends\":" + jsonText(j.text(j.call(x, "toString", "()Ljava/lang/String;"))) + ",\"crash\":" + jsonText(trace.empty() ? output("logcat -b crash -d -v time 2>/dev/null", 30000) : trace);
+            std::string settings; for (const char *f : {"graphics.cfg", "rumble.cfg"}) settings += std::string("[") + f + "]\n" + fileText(f) + "\n";
+            s += ",\"settings\":" + jsonText(settings) + "}";
+            std::vector<uint8_t> body{'R', 'R', 'B', '1'}; const auto size = uint32_t(s.size()); for (int b = 0; b < 4; ++b) body.push_back(uint8_t(size >> 8 * b));
+            body.insert(body.end(), s.begin(), s.end());
+            writeFile(dir + std::to_string(when / 1000) + "-auto.rpt", body.data(), body.size());
+            RUNTIME_LOG("[report] automatic report: " << what << std::endl);
+        }
+        if (newest != seen || access(mark.c_str(), F_OK) != 0) if (FILE *f = std::fopen(mark.c_str(), "w")) { std::fprintf(f, "%lld\n", newest); std::fclose(f); }
+    }
+    static bool reportsWaiting()
+    {
+        bool any = false; const std::string dir = rr_path::dir() + "reports/";
+        if (DIR *d = opendir(dir.c_str())) { while (const dirent *e = readdir(d)) if (std::string n = e->d_name; n.size() > 4 && n.substr(n.size() - 4) == ".rpt") any = true; closedir(d); }
+        return any;
     }
     static Image reportShot{};
     static void shootReport()
@@ -138,12 +186,12 @@
             body.insert(body.end(), all.begin(), all.end()); if (png && size > 0 && size < 1800000) body.insert(body.end(), png, png + size);
             if (png) RL_FREE(png);
             if (image.data) UnloadImage(image);
-            const std::string dir = std::string(kFiles) + "reports/"; mkdir(dir.c_str(), 0770);
+            const std::string dir = rr_path::dir() + "reports/"; mkdir(dir.c_str(), 0770);
             if (!writeFile(dir + std::to_string(std::time(nullptr)) + ".rpt", body.data(), body.size())) RUNTIME_ERROR("[report] cannot write" << std::endl);
             sendReports();
         }).detach();
     }
-    static void closeReport() { reportPage = false; press = {}; for (auto &f : fingers) f.role = kDead; }
+    static void closeReport() { reportPage = false; press = {}; for (auto &f : fingers) f.role = kDead; ime::hide(); }
     static void reportScreen()
     {
         feel(); publish(0); focusPage(5200); broad = 1.10f; italic = true;
@@ -155,30 +203,30 @@
         const Rectangle field{x0 + pw + 0.03f * H, y0, 1.60f * H - pw - 0.03f * H, ph};
         DrawRectangleRounded(field, 0.06f, 6, Color{6, 6, 30, 255}); DrawRectangleRoundedLinesEx(field, 0.06f, 6, 2, kYellow);
         italic = false;
-        if (reportText.empty()) say(indo() ? "Apa yang salah? (boleh dikosongkan)" : "What went wrong? (optional)", field.x + 0.03f * H, field.y + 0.04f * H, 0.036f * H, Color{170, 176, 190, 255});
+        if (reportText.empty())
+        {
+            const auto rows = wrap(indo() ? "Apa yang salah? Ketuk di sini untuk mengetik (boleh kosong)" : "What went wrong? Tap here to type (optional)", 0.036f * H, field.width - 0.07f * H);
+            for (size_t i = 0; i < rows.size(); ++i) say(rows[i].c_str(), field.x + 0.03f * H, field.y + 0.04f * H + 0.048f * H * float(i), 0.036f * H, Color{170, 176, 190, 255});
+        }
         else
         {
             auto rows = wrap(reportText, 0.036f * H, field.width - 0.07f * H); const size_t from = rows.size() > 5 ? rows.size() - 5 : 0;
             for (size_t i = from; i < rows.size(); ++i) say((rows[i] + (i + 1 == rows.size() ? "_" : "")).c_str(), field.x + 0.03f * H, field.y + 0.04f * H + 0.048f * H * float(i - from), 0.036f * H, WHITE);
         }
         say(indo() ? "Yang dikirim: gambar di atas, tulisanmu, log game, tipe HP, dan pengaturan game." : "Sent: this picture, your words, the game's log, the phone's model and the game's settings.", W / 2, y0 + ph + 0.037f * H, 0.032f * H, Color{190, 196, 210, 255}, true);
-        static const char *rows[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,."}; const float k = 0.150f * H, h = 0.092f * H, top = y0 + ph + 0.072f * H;
+        // The phone's own keyboard; it covers the lower half, so the buttons sit beside the title.
         const auto key = [&](Rectangle r, const char *t, bool bright = false) {
             r.x += 4; r.y += 4; r.width -= 8; r.height -= 8; const bool on = held(r);
-            DrawRectangleRounded(r, 0.2f, 6, on || bright ? Color{255, 212, 0, 240} : Color{20, 20, 70, 235}); word(t, r.x + r.width / 2, r.y + r.height / 2, 0.048f * H, on || bright ? BLACK : WHITE, true);
+            DrawRectangleRounded(r, 0.2f, 6, on || bright ? Color{255, 212, 0, 240} : Color{20, 20, 70, 235}); word(t, r.x + r.width / 2, r.y + r.height / 2, 0.042f * H, on || bright ? BLACK : WHITE, true);
             return clicked(r);
         };
-        const auto add = [&](char c) { if (reportText.size() < 400) reportText += c; };
-        for (int y = 0; y < 4; ++y)
-        {
-            const int n = int(std::strlen(rows[y])); const float x = W / 2 - k * float(n) / 2;
-            for (int i = 0; i < n; ++i) { const char t[2] = {rows[y][i], 0}; if (key({x + k * float(i), top + h * float(y), k, h}, t)) add(t[0]); }
-        }
-        const float y = top + h * 4; bool leave = padBack() || IsKeyPressed(KEY_BACK);
-        if (key({W / 2 - k * 5, y, k * 2, h}, indo() ? "Batal" : "Cancel")) leave = true;
-        if (key({W / 2 - k * 3, y, k * 3.4f, h}, "Space")) add(' ');
-        if (key({W / 2 + k * 0.4f, y, k * 2, h}, "Erase") && !reportText.empty()) reportText.pop_back();
-        if (key({W / 2 + k * 2.4f, y, k * 2.6f, h}, indo() ? "Kirim" : "Send", true)) { makeReport(); leave = true; }
+        if (!ime::open) ime::show(reportText);
+        if (clicked(field)) ime::show(reportText);
+        if (std::string t = ime::current(); t != reportText) // printable ASCII only: the server and the game's font know no more
+            { reportText.clear(); for (const char c : t) if (uint8_t(c) >= 32 && uint8_t(c) < 127 && reportText.size() < 400) reportText += c; }
+        bool leave = padBack() || IsKeyPressed(KEY_BACK); const float bw = 0.36f * H, bh = 0.085f * H, by = 0.017f * H;
+        if (key({0.04f * H, by, bw, bh}, indo() ? "Batal" : "Cancel")) leave = true;
+        if (key({W - 0.04f * H - bw, by, bw, bh}, indo() ? "Kirim" : "Send", true)) { makeReport(); leave = true; }
         broad = 1; italic = false;
         if (leave) closeReport();
     }
@@ -202,7 +250,9 @@
     static void reportTick(const Game &g) // every picture, before the controls
     {
         if (!reporting()) { samples.clear(); return; }
-        if (static bool once = false; !once) { once = true; std::thread(sendReports).detach(); }
+        if (static bool once = false; !once) { once = true; std::thread([] { crashReports(); sendReports(); }).detach(); }
+        // No signal before: try again every two minutes while the game runs.
+        if (static double retry = 0; GetTime() > retry) { retry = GetTime() + 120; if (retry > 130 && reportState != 1) std::thread([] { if (reportsWaiting()) sendReports(); }).detach(); }
         static double from = 0; static int frames = 0; static float worst = 0; const double t = GetTime();
         ++frames; worst = std::max(worst, GetFrameTime());
         if (t - from >= 1)
@@ -214,6 +264,15 @@
             if (samples.size() > 120) samples.pop_front();
             from = t; frames = 0; worst = 0;
         }
+    }
+    // Open test builds carry a faint mark across the middle of the screen, so a copied APK says what it is.
+    static constexpr const char *kMark[] = {"OPEN TEST", "YANPEI", "POTATO RECOMP"};
+    static void watermark()
+    {
+        const Color c{255, 255, 255, 34}; const float sizes[] = {0.080f * H, 0.052f * H, 0.052f * H}; float y = H / 2 - 0.10f * H;
+        for (int i = 0; i < 3; ++i, y += sizes[i - 1] * 1.25f)
+            if (font.id) word(kMark[i], W / 2, y + sizes[i] / 2, sizes[i], c, true);
+            else DrawText(kMark[i], int(W / 2 - float(MeasureText(kMark[i], int(sizes[i]))) / 2), int(y), int(sizes[i]), c);
     }
     static void reportButton(const Game &g) // after everything else is drawn
     {

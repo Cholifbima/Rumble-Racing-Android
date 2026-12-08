@@ -249,7 +249,7 @@
         }
         if (best < 0 || least / 192 > 36) { RUNTIME_LOG("[menu] no wide picture, closest " << best << " error " << least / 192 << std::endl); return false; }
         char name[16]; std::snprintf(name, sizeof name, "%02d.png", best);
-        const auto file = readFile((std::string(kMenu) + name).c_str(), 4u << 20);
+        const auto file = readFile((menuDir() + name).c_str(), 4u << 20);
         Image image = file.empty() ? Image{} : LoadImageFromMemory(".png", file.data(), int(file.size()));
         if (!image.data) return false;
         ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
@@ -262,7 +262,7 @@
     }
     static void findMenuPictures()
     {
-        menuThumbs = readFile((std::string(kMenu) + "index.bin").c_str(), 1u << 16);
+        menuThumbs = readFile((menuDir() + "index.bin").c_str(), 1u << 16);
         if (menuThumbs.size() >= 192) rr_touch::menuPicture = menuPictureFor;
     }
     static int frontLast = 0; static double frontShown = 0;

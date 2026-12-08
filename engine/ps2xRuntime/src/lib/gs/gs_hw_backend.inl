@@ -463,7 +463,7 @@ class GSHwBackend final : public GSRasterBackend
 #if defined(__ANDROID__)
         std::vector<uint32_t> base, variants;
         for (uint32_t k : KnownKeys) if (specAsked.insert(k).second) (k >> 13 ? variants : base).push_back(k);
-        if (FILE *f = std::fopen(KeyFile, "r"))
+        if (FILE *f = std::fopen(KeyFile().c_str(), "r"))
         {
             for (unsigned k; specAsked.size() < 512 && std::fscanf(f, "%x", &k) == 1;)
                 if (k < 1u << 27 && specAsked.insert(k).second) (k >> 13 ? variants : base).push_back(k);
@@ -477,12 +477,12 @@ class GSHwBackend final : public GSRasterBackend
     void SaveKey(uint32_t key)
     {
 #if defined(__ANDROID__)
-        std::thread([key] { if (FILE *f = std::fopen(KeyFile, "a")) { std::fprintf(f, "%x%c", key, 10); std::fclose(f); } }).detach(); // storage can be slow
+        std::thread([key] { if (FILE *f = std::fopen(KeyFile().c_str(), "a")) { std::fprintf(f, "%x%c", key, 10); std::fclose(f); } }).detach(); // storage can be slow
 #endif
         (void)key;
     }
     static constexpr uint32_t KnownKeys[] = {0xc3, 0x100, 0x102, 0x104, 0x10c, 0x140, 0x141, 0x142, 0x143, 0x144, 0x145, 0x148, 0x1a0, 0x1ac, 0x1c0, 0x1c1, 0x1c2, 0x1c3, 0x1c4, 0x1c5, 0x302, 0x346, 0x347, 0x400, 0x544, 0x7c7, 0x1100, 0x4000100, 0x400010c, 0x40001a0, 0x40001ac, 0x40001c0, 0x4001100, 0x40021c0, 0x4012100, 0x4012140, 0x40121c0, 0x4016100, 0x4052141, 0x40b21c1, 0x4212346, 0x4272347, 0x42d27c7, 0x4800102, 0x4800104, 0x4800142, 0x4800144, 0x48001c2, 0x4800544, 0x4802142, 0x4812142, 0x4812144, 0x4812148, 0x48121c2, 0x48121c4, 0x4840143, 0x4852143, 0x4852145, 0x48a01c3, 0x48b20c3, 0x48b21c3, 0x48b21c5, 0x4c00102, 0x4c00144, 0x4c001c2, 0x4c12142, 0x4c12148, 0x4c121c2, 0x4c12302, 0x4c52143, 0x4cb21c3, 0x6c00400}; // used by races on all 15 tracks
-    static constexpr const char *KeyFile = "/storage/emulated/0/Android/data/com.rumble.port/files/pipelines-1.txt"; // new number when keys change meaning
+    static std::string KeyFile() { return rr_path::file("pipelines-1.txt"); } // new number when keys change meaning
     IPipelineState *Pso(uint32_t key)
     {
         if (specReady.exchange(false))

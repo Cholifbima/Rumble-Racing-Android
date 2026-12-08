@@ -11,6 +11,7 @@ Rumble Racing is a game by Electronic Arts (2001). This project is not affiliate
 | [raylib](https://github.com/raysan5/raylib) | Window, input, sound output | zlib |
 | [Diligent Core](https://github.com/DiligentGraphics/DiligentCore) | Vulkan | Apache-2.0 |
 | [Abseil](https://github.com/abseil/abseil-cpp) | Library | Apache-2.0 |
+| [LZMA SDK](https://www.7-zip.org/sdk.html) 26.06, Igor Pavlov | LZMA encoder for packing a disc image on the phone; `engine/ps2xRuntime/third_party/lzma` | Public domain |
 
 ## Research we learned from
 

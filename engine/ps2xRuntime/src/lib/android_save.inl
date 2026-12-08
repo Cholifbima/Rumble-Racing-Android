@@ -1,6 +1,6 @@
     // local: the save files and their screen, and the code screen. Included by android_front.inl. files/saves holds NAME.sav (the PS2's own
     // save file) and NAME.png (a picture of the last race); a .zip or .psu put there is unpacked by itself.
-    static constexpr const char *kSaves = "/storage/emulated/0/Android/data/com.rumble.port/files/saves/";
+    static std::string savesDir() { return rr_path::file("saves/"); }
     enum FrontPage { fpNone, fpSave, fpCode };
     static FrontPage frontPage = fpNone;
     static bool indo() { return rr_lang::indonesian(); }
@@ -15,7 +15,7 @@
     {
         if (const auto d = readFile(from.c_str(), 4u << 20); !d.empty()) writeFile(to, d.data(), d.size()); else std::remove(to.c_str());
     }
-    static std::string savePath(const std::string &id, const char *end) { return std::string(kSaves) + id + end; }
+    static std::string savePath(const std::string &id, const char *end) { return savesDir() + id + end; }
     // The picture: what the race looked like when it was paused or over.
     static Image lastShot{};
     static void takeShot()
@@ -107,7 +107,7 @@
         for (auto &s : slots) if (s.picture.id) UnloadTexture(s.picture);
         slots.clear(); slotOpen = -1;
         std::vector<std::string> files;
-        if (DIR *dir = opendir(kSaves)) { while (const dirent *e = readdir(dir)) files.emplace_back(e->d_name); closedir(dir); }
+        if (DIR *dir = opendir(savesDir().c_str())) { while (const dirent *e = readdir(dir)) files.emplace_back(e->d_name); closedir(dir); }
         const auto has = [&](const std::string &f) { return std::find(files.begin(), files.end(), f) != files.end(); };
         for (const auto &f : std::vector<std::string>(files)) // unpack what the player put here
         {
@@ -115,7 +115,7 @@
             if (f[0] == '.' || (dot != f.npos && (f.substr(dot) == ".sav" || f.substr(dot) == ".png" || f.substr(dot) == ".new"))) continue;
             const std::string id = dot == f.npos ? f : f.substr(0, dot);
             if (has(id + ".sav")) continue;
-            if (const auto d = foreign(readFile((std::string(kSaves) + f).c_str(), 16u << 20)); !d.empty() && writeFile(savePath(id, ".sav"), d.data(), d.size())) files.push_back(id + ".sav");
+            if (const auto d = foreign(readFile((savesDir() + f).c_str(), 16u << 20)); !d.empty() && writeFile(savePath(id, ".sav"), d.data(), d.size())) files.push_back(id + ".sav");
         }
         for (const auto &f : files)
         {
@@ -269,7 +269,7 @@
     }
     static void startSaves()
     {
-        mkdir(kSaves, 0770);
+        mkdir(savesDir().c_str(), 0770);
         auto d = readFile(savePath("auto", ".sav").c_str(), 1u << 16);
         if (rr_save::good(d)) { std::lock_guard lock(rr_save::mutex); rr_save::load = std::move(d); }
         rr_save::boot = true;

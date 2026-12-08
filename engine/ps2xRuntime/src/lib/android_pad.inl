@@ -3,7 +3,7 @@
     enum PadButton { bA, bB, bX, bY, bL1, bR1, bL2, bR2, bL3, bR3, bSelect, bStart, bUp, bDown, bLeft, bRight, bButtons, bLX = bButtons, bLY, bRX, bRY, bAll };
     enum PadAction { aNone, aGas, aBrake, aDrift, aSkill1, aSkill2, aStunt, aRear, aCamera, aHorn, aReset, aPause, aTurnLeft, aTurnRight, aActions };
     static constexpr uint8_t kPadFirst[bButtons] = {aGas, aDrift, aBrake, aStunt, aSkill2, aSkill1, aBrake, aGas, aHorn, aRear, aReset, aPause, aCamera, aRear, aTurnLeft, aTurnRight};
-    static constexpr const char *kPadFile = "/storage/emulated/0/Android/data/com.rumble.port/files/gamepad.cfg";
+    static std::string padFile() { return rr_path::file("gamepad.cfg"); }
     // A raw input: 1.. a key code; 1000 + 2 * axis (+ 1: its negative side); 2000 + axis: a trigger that rests at -1.
     struct Pad
     {
@@ -32,7 +32,7 @@
 
     static void padSave()
     {
-        FILE *f = std::fopen(kPadFile, "w");
+        FILE *f = std::fopen(padFile().c_str(), "w");
         if (!f) return;
         std::fprintf(f, "style=%d\n", padStyle);
         for (int b = 0; b < bButtons; ++b) std::fprintf(f, "map %d %d\n", b, padMap[b]);
@@ -42,7 +42,7 @@
     static void padLoad()
     {
         std::copy(std::begin(kPadFirst), std::end(kPadFirst), padMap);
-        FILE *f = std::fopen(kPadFile, "r");
+        FILE *f = std::fopen(padFile().c_str(), "r");
         if (!f) return;
         char row[256], name[160]; int a, b;
         while (std::fgets(row, sizeof row, f))

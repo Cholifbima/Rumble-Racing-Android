@@ -427,6 +427,21 @@ add_library(ps2_runtime STATIC
     src/lib/games_database.cpp
 )
 
+# local: LZMA SDK encoder (public domain), packs a disc image while the phone installs it.
+if(PS2X_IS_ANDROID)
+    enable_language(C)
+    add_library(rr_lzma_enc STATIC
+        third_party/lzma/LzmaEnc.c
+        third_party/lzma/LzFind.c
+        third_party/lzma/LzFindOpt.c
+        third_party/lzma/CpuArch.c
+    )
+    target_compile_definitions(rr_lzma_enc PUBLIC Z7_ST)
+    target_include_directories(rr_lzma_enc PUBLIC third_party/lzma)
+    set_target_properties(rr_lzma_enc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(ps2_runtime PUBLIC rr_lzma_enc)
+endif()
+
 if(MSVC)
     # Keep PDBs for runtime research, but allow the small raster/VU helpers to
     # inline as in Release. No fast-math or additional ISA requirement.

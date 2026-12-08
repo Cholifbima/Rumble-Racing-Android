@@ -1,6 +1,12 @@
 // local: the first start. The game's data is not part of the app: the player puts an image of their own disc (.bin or .iso, USA SLUS-20174)
 // in the app's folder, and its files are unpacked to files/disc. Included by ps2_runtime.cpp after android_touch.inl; called by main().
 #if defined(__ANDROID__)
+#include <functional>
+#include "rr_path.h"
+#include <sys/system_properties.h>
+#include <map>
+#include <thread>
+#include "rr_pack_make.h"
 namespace android_setup
 {
     struct Disc
@@ -42,63 +48,413 @@ namespace android_setup
         }
         return true;
     }
-    static void show(const std::vector<std::string> &lines, float part = -1)
+    // The look of the game's own menus (yellow on dark blue, framed boxes), before any of its pictures or fonts exist: the phone's font.
+    static bool indo()
     {
-        BeginDrawing(); ClearBackground(Color{8, 10, 24, 255}); const int w = GetScreenWidth(), h = GetScreenHeight(), size = h / 24; int y = h / 2 - int(lines.size()) * size;
-        for (size_t i = 0; i < lines.size(); ++i, y += size * 2) DrawText(lines[i].c_str(), (w - MeasureText(lines[i].c_str(), i ? size : size * 3 / 2)) / 2, y, i ? size : size * 3 / 2, i ? WHITE : Color{255, 216, 59, 255});
-        if (part >= 0) { DrawRectangle(w / 5, h * 4 / 5, w * 3 / 5, h / 40, Color{50, 54, 80, 255}); DrawRectangle(w / 5, h * 4 / 5, int(w * 0.6f * part), h / 40, Color{255, 216, 59, 255}); }
+        static int v = -1; std::error_code ec;
+        if (v < 0)
+        {
+            if (std::filesystem::exists(rr_path::file("graphics.cfg"), ec)) v = rr_lang::indonesian();
+            else { char l[PROP_VALUE_MAX]{}; __system_property_get("persist.sys.locale", l); if (!*l) __system_property_get("ro.product.locale", l); v = !std::strncmp(l, "in", 2) || !std::strncmp(l, "id", 2); }
+        }
+        return v == 1;
+    }
+    static const char *T(const char *en)
+    {
+        static const std::pair<const char *, const char *> table[] = {
+            {"Preparing the game", "Menyiapkan game"}, {"This happens only once. Keep the app open.", "Hanya sekali. Biarkan aplikasi tetap terbuka."},
+            {"Moving the game's files", "Memindahkan file game"}, {"To the folder RumbleRacing. This happens only once.", "Ke folder RumbleRacing. Hanya sekali."},
+            {"The game keeps its files in the folder RumbleRacing on this phone, so you can see them.", "Game menyimpan filenya di folder RumbleRacing di penyimpanan HP, supaya bisa kamu lihat."},
+            {"Android asks you to allow \"All files access\" for that.", "Untuk itu Android meminta izin \"Akses semua file\"."},
+            {"Choose your disc", "Pilih file disk"}, {"Looking for disc images", "Mencari file disk"}, {"still being copied", "masih disalin"}, {"not Rumble Racing USA", "bukan Rumble Racing USA"},
+            {"Put the .bin or .iso of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here.", "Taruh file .bin atau .iso dari disk milikmu (USA, SLUS-20174) di folder RumbleRacing atau Download di HP ini, lalu pilih di sini."},
+            {"Copy the .bin or .iso of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.", "Salin file .bin atau .iso dari disk milikmu (USA, SLUS-20174) lewat kabel USB ke Android / data / com.rumble.port / files, lalu pilih di sini."},
+            {"How to install", "Cara memasang"}, {"Compressed: about 310 MB on the phone, takes a few minutes.", "Dikompres: sekitar 310 MB di HP, butuh beberapa menit."},
+            {"Plain: about 520 MB, faster.", "Biasa: sekitar 520 MB, lebih cepat."}, {"Compressed", "Kompres"}, {"Plain", "Biasa"}, {"Back", "Kembali"},
+            {"Compressing the game", "Mengompres game"}, {"The game is installed", "Game sudah terpasang"},
+            {"The disc image is no longer needed. Delete it to free space?", "File disk sudah tidak diperlukan. Hapus supaya hemat ruang?"}, {"Delete", "Hapus"}, {"Keep", "Simpan"},
+            {"Allow", "Izinkan"}, {"Open settings again", "Buka pengaturan lagi"}, {"Keep it hidden", "Biarkan tersembunyi"},
+            {"The game's data is not included. Use your own disc (USA, SLUS-20174).", "Data game tidak disertakan. Pakai disk milikmu sendiri (USA, SLUS-20174)."},
+            {"Put its .bin or .iso in the folder RumbleRacing or Download on this phone.", "Taruh file .bin atau .iso-nya di folder RumbleRacing atau Download di HP ini."},
+            {"Copy its .bin or .iso with a USB cable from a computer to this folder:", "Salin file .bin atau .iso lewat kabel USB dari komputer ke folder ini:"},
+            {"Internal storage / RumbleRacing", "Penyimpanan internal / RumbleRacing"},
+            {"The game starts by itself when the copy is complete.", "Game mulai sendiri setelah file selesai disalin."},
+            {"Waiting for the file", "Menunggu file"}, {"This file is not a disc image.", "File ini bukan image disk."},
+            {"The disc image is damaged.", "Image disk rusak."}, {"This is not Rumble Racing USA (SLUS-20174).", "Ini bukan Rumble Racing USA (SLUS-20174)."},
+            {"Cannot write. Is the storage full?", "Tidak bisa menulis. Penyimpanan penuh?"}, {"Copying failed. Is the storage full?", "Gagal menyalin. Penyimpanan penuh?"},
+            {"This is a different version of the game.", "Ini versi game yang berbeda."}};
+        if (indo()) for (const auto &p : table) if (!std::strcmp(p.first, en)) return p.second;
+        return en;
+    }
+    static constexpr Color kGold{255, 230, 0, 255}, kWords{240, 240, 240, 255}, kWarn{255, 150, 70, 255};
+    static Font uiFont()
+    {
+        static Font f{}; static bool tried = false;
+        if (!tried)
+        {
+            tried = true;
+            for (const char *p : {"/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf", "/system/fonts/DroidSans.ttf"})
+                if (FILE *in = std::fopen(p, "rb")) // raylib's own file reading looks inside the APK only
+                {
+                    std::vector<unsigned char> d; unsigned char part[65536];
+                    while (const size_t n = std::fread(part, 1, sizeof part, in)) d.insert(d.end(), part, part + n);
+                    std::fclose(in);
+                    if (!d.empty() && (f = LoadFontFromMemory(".ttf", d.data(), int(d.size()), 96, nullptr, 0)).texture.id) { GenTextureMipmaps(&f.texture); SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR); break; }
+                }
+            if (!f.texture.id) f = GetFontDefault();
+        }
+        return f;
+    }
+    static float textWidth(const char *t, float size) { return MeasureTextEx(uiFont(), t, size, size * 0.02f).x; }
+    static void text(const char *t, float x, float y, float size, Color c, bool centred = true, bool bold = true)
+    {
+        if (centred) x -= textWidth(t, size) / 2;
+        const float d = size * 0.06f;
+        DrawTextEx(uiFont(), t, {x + d, y + d}, size, size * 0.02f, Color{0, 0, 0, uint8_t(c.a * 0.8f)});
+        DrawTextEx(uiFont(), t, {x, y}, size, size * 0.02f, c);
+        if (bold) DrawTextEx(uiFont(), t, {x + size * 0.025f, y}, size, size * 0.02f, c);
+    }
+    static std::vector<std::string> wrapText(const std::string &t, float size, float width)
+    {
+        std::vector<std::string> rows; std::string row, word;
+        const auto flush = [&] { if (!word.empty()) { const std::string tryRow = row.empty() ? word : row + " " + word; if (!row.empty() && textWidth(tryRow.c_str(), size) > width) { rows.push_back(row); row = word; } else row = tryRow; word.clear(); } };
+        for (const char c : t) if (c == ' ') flush(); else word += c;
+        flush(); if (!row.empty()) rows.push_back(row);
+        return rows;
+    }
+    static void frame(Rectangle b, float k) // dark glass in a silver frame with the game's yellow corners
+    {
+        DrawRectangleRec(b, Color{4, 4, 10, 215});
+        DrawRectangleLinesEx({b.x - 3 * k, b.y - 3 * k, b.width + 6 * k, b.height + 6 * k}, 2 * k, Color{70, 76, 92, 255});
+        DrawRectangleLinesEx(b, 1.5f * k, Color{205, 212, 224, 255});
+        DrawRectangleGradientV(int(b.x), int(b.y), int(b.width), int(b.height * 0.35f), Color{255, 255, 255, 18}, Color{255, 255, 255, 0});
+        const float c = 14 * k, r = b.x + b.width, d = b.y + b.height;
+        DrawTriangle({r - c, b.y - 3 * k}, {r + 3 * k, b.y + c}, {r + 3 * k, b.y - 3 * k}, kGold);
+        DrawTriangle({b.x - 3 * k, d - c}, {b.x - 3 * k, d + 3 * k}, {b.x + c, d + 3 * k}, kGold);
+    }
+    static float panelBottom = 0;
+    static bool button(Rectangle r, const char *label, bool bright)
+    {
+        const float h = float(GetScreenHeight()); const bool inside = CheckCollisionPointRec(GetMousePosition(), r), down = inside && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        frame(r, h / 720);
+        if (down) DrawRectangleRec(r, Color{30, 30, 120, 220});
+        float size = h * 0.048f; label = T(label);
+        if (const float w = textWidth(label, size); w > r.width * 0.86f) size *= r.width * 0.86f / w;
+        text(label, r.x + r.width / 2, r.y + (r.height - size) / 2, size, bright || down ? kGold : kWords);
+        return inside && IsMouseButtonReleased(MOUSE_BUTTON_LEFT);
+    }
+    // lines[0] is the title; a line starting with '!' is a warning; part >= 0 draws a progress bar.
+    static void show(const std::vector<std::string> &lines, float part = -1, const std::function<void()> &more = {})
+    {
+        BeginDrawing();
+        const float W = float(GetScreenWidth()), H = float(GetScreenHeight()), k = H / 720;
+        DrawRectangleGradientV(0, 0, int(W), int(H), Color{6, 8, 24, 255}, Color{20, 24, 64, 255});
+        for (int i = -4; i < 14; ++i) { const float x = W * float(i) / 9; DrawLineEx({x, H}, {x + H * 0.6f, 0}, 28 * k, Color{255, 255, 255, 6}); }
+        DrawRectangle(0, int(H * 0.235f), int(W), int(3 * k), Color{255, 230, 0, 160});
+        float my = H * 0.50f; // the open-test mark, as in the game, behind everything else
+        for (const char *t : {"OPEN TEST", "YANPEI", "POTATO RECOMP"}) { const float sz = my < H * 0.51f ? H * 0.11f : H * 0.07f; DrawTextEx(uiFont(), t, {W / 2 - textWidth(t, sz) / 2, my}, sz, sz * 0.02f, Color{255, 255, 255, 22}); my += sz * 1.15f; }
+        text("RUMBLE RACING", W / 2, H * 0.045f, H * 0.095f, kGold);
+        if (!lines.empty()) text(T(lines[0].c_str()), W / 2, H * 0.155f, H * 0.055f, kWords);
+        const float size = H * 0.046f, gap = size * 1.35f, wide = std::min(W * 0.86f, H * 1.55f);
+        std::vector<std::pair<std::string, Color>> rows;
+        for (size_t i = 1; i < lines.size(); ++i)
+        {
+            const bool warn = !lines[i].empty() && lines[i][0] == '!'; const char *t = T(warn ? lines[i].c_str() + 1 : lines[i].c_str());
+            if (!*t) continue;
+            for (auto &r : wrapText(t, size, wide - H * 0.12f)) rows.emplace_back(std::move(r), warn ? kWarn : kWords);
+            rows.emplace_back("", BLANK);
+        }
+        if (!rows.empty()) rows.pop_back();
+        float high = H * 0.09f + gap * 0.62f * float(std::count_if(rows.begin(), rows.end(), [](auto &r) { return r.first.empty(); })) + gap * float(std::count_if(rows.begin(), rows.end(), [](auto &r) { return !r.first.empty(); }));
+        if (part >= 0) high += H * 0.12f;
+        const Rectangle box{(W - wide) / 2, H * 0.30f, wide, high}; frame(box, k);
+        float y = box.y + H * 0.045f;
+        for (const auto &r : rows) { if (r.first.empty()) { y += gap * 0.62f; continue; } text(r.first.c_str(), W / 2, y, size, r.second, true, false); y += gap; }
+        if (part >= 0)
+        {
+            const Rectangle bar{box.x + H * 0.06f, y + H * 0.03f, wide - H * 0.12f, H * 0.035f};
+            DrawRectangleRec(bar, Color{30, 34, 60, 255}); DrawRectangleRec({bar.x, bar.y, bar.width * std::clamp(part, 0.0f, 1.0f), bar.height}, kGold);
+            DrawRectangleLinesEx(bar, 1.5f * k, Color{205, 212, 224, 255});
+            char pct[8]; std::snprintf(pct, sizeof pct, "%d%%", int(part * 100)); text(pct, W / 2, bar.y + bar.height + H * 0.008f, H * 0.035f, kWords);
+        }
+        panelBottom = box.y + box.height;
+        if (more) more();
         EndDrawing();
     }
-    // An empty answer: done.
-    static std::string unpack(const std::string &image, const std::string &files)
+    static bool isRumble(const std::string &image) // for images found outside the game's folder: only this game
     {
-        Disc disc; if (!disc.open(image)) return "This file is not a disc image.";
+        if (std::string x = std::filesystem::path(image).extension().string(); x == ".rrpk" || x == ".RRPK")
+        {
+            FILE *f = std::fopen(image.c_str(), "rb"); if (!f) return false;
+            std::vector<std::pair<std::string, uint64_t>> names; char magic[8]; uint32_t n = 0; bool found = false;
+            if (std::fread(magic, 1, 8, f) == 8 && !std::memcmp(magic, "RRPA1\0\0\0", 8) && std::fread(&n, 4, 1, f) == 1 && n < 5000)
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    uint16_t length = 0; std::string name; uint64_t size;
+                    if (std::fread(&length, 2, 1, f) != 1 || !length || length > 255) break;
+                    name.resize(length); if (std::fread(name.data(), 1, length, f) != length || std::fread(&size, 8, 1, f) != 1) break;
+                    found = found || name == "SLUS_201.74";
+                }
+            std::fclose(f); return found;
+        }
+        Disc disc; uint8_t d[2048]; std::vector<Item> all;
+        if (!disc.open(image) || !disc.read(16, d) || !walk(disc, u32(d + 158), u32(d + 166), "", all)) return false;
+        for (const auto &i : all) if (i.name == "SLUS_201.74") return true;
+        return false;
+    }
+    // Copies (or packs, like tools/rrpack.py) every file of the image into files/disc.part, then renames it to files/disc.
+    struct Progress { std::atomic<uint64_t> done{0}, total{1}; std::atomic<bool> finished{false}; std::string error; };
+    static uint32_t crc32(const uint8_t *d, size_t n, uint32_t crc = ~0u)
+    {
+        for (size_t k = 0; k < n; ++k) { crc ^= d[k]; for (int b = 0; b < 8; ++b) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0); }
+        return crc;
+    }
+    static bool readItem(Disc &disc, const Item &i, std::vector<uint8_t> &out)
+    {
+        out.resize(i.size); uint8_t d[2048];
+        for (uint32_t at = 0, lba = i.lba; at < i.size; at += 2048, ++lba) { if (!disc.read(lba, d)) return false; std::memcpy(out.data() + at, d, std::min<uint32_t>(2048, i.size - at)); }
+        return true;
+    }
+    // A .rrpk (tools/rrpk.py): an already packed disc folder in one file, copied as it is.
+    struct Entry { std::string name; uint64_t size; };
+    static bool readArchive(FILE *f, std::vector<Entry> &out)
+    {
+        char magic[8]; uint32_t n = 0;
+        if (std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, "RRPA1\0\0\0", 8) || std::fread(&n, 4, 1, f) != 1 || n > 5000) return false;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            uint16_t length = 0; Entry e;
+            if (std::fread(&length, 2, 1, f) != 1 || !length || length > 255) return false;
+            e.name.resize(length); if (std::fread(e.name.data(), 1, length, f) != length || std::fread(&e.size, 8, 1, f) != 1) return false;
+            if (e.name[0] == '/' || e.name.find("..") != e.name.npos || e.name.find('\\') != e.name.npos) return false;
+            out.push_back(std::move(e));
+        }
+        return true;
+    }
+    static bool isArchive(const std::string &path) { std::string x = std::filesystem::path(path).extension().string(); for (char &c : x) c = char(std::tolower(uint8_t(c))); return x == ".rrpk"; }
+    static std::string installArchive(const std::string &image, const std::string &files, Progress &p)
+    {
+        namespace fs = std::filesystem; FILE *f = std::fopen(image.c_str(), "rb"); if (!f) return "This file is not a disc image.";
+        std::vector<Entry> all; bool game = false; uint64_t total = 0;
+        if (!readArchive(f, all)) { std::fclose(f); return "The disc image is damaged."; }
+        for (const auto &e : all) { total += e.size; game = game || e.name == "SLUS_201.74"; }
+        if (!game) { std::fclose(f); return "This is not Rumble Racing USA (SLUS-20174)."; }
+        p.total = std::max<uint64_t>(total, 1);
+        const fs::path part = files + "/disc.part"; std::error_code ec; fs::remove_all(part, ec);
+        std::vector<uint8_t> buffer(1 << 20);
+        for (const auto &e : all)
+        {
+            const auto to = part / e.name; fs::create_directories(to.parent_path(), ec);
+            FILE *o = std::fopen(to.c_str(), "wb"); if (!o) { std::fclose(f); return "Cannot write. Is the storage full?"; }
+            uint32_t crc = ~0u; bool ok = true;
+            for (uint64_t left = e.size; left && ok;)
+            {
+                const size_t n = size_t(std::min<uint64_t>(left, buffer.size()));
+                ok = std::fread(buffer.data(), 1, n, f) == n && std::fwrite(buffer.data(), 1, n, o) == n; left -= n; p.done += n;
+                if (e.name == "SLUS_201.74") crc = crc32(buffer.data(), n, crc);
+            }
+            ok = std::fclose(o) == 0 && ok;
+            if (!ok) { std::fclose(f); return "Copying failed. Is the storage full?"; }
+            if (e.name == "SLUS_201.74" && ~crc != 0x5720d8d8u) { std::fclose(f); return "This is a different version of the game."; }
+        }
+        std::fclose(f);
+        fs::rename(part, files + "/disc", ec);
+        return ec ? "Cannot finish: " + ec.message() : "";
+    }
+    static std::string installNow(const std::string &image, const std::string &files, bool compress, Progress &p)
+    {
+        if (isArchive(image)) return installArchive(image, files, p);
+        namespace fs = std::filesystem; Disc disc; if (!disc.open(image)) return "This file is not a disc image.";
         uint8_t d[2048]; std::vector<Item> all; disc.read(16, d);
         if (!walk(disc, u32(d + 158), u32(d + 166), "", all)) return "The disc image is damaged.";
-        uint64_t total = 0, done = 0; bool game = false; for (const auto &i : all) { total += i.size; game = game || i.name == "SLUS_201.74"; }
+        uint64_t total = 0; bool game = false; for (const auto &i : all) { total += i.size; game = game || i.name == "SLUS_201.74"; }
         if (!game) return "This is not Rumble Racing USA (SLUS-20174).";
-        const std::filesystem::path part = files + "/disc.part"; std::error_code ec;
+        p.total = std::max<uint64_t>(total, 1);
+        const fs::path part = files + "/disc.part"; std::error_code ec; fs::remove_all(part, ec);
+        std::vector<uint8_t> data, base;
         for (const auto &i : all)
         {
-            const auto to = part / i.name; std::filesystem::create_directories(to.parent_path(), ec);
+            const auto to = part / i.name; fs::create_directories(to.parent_path(), ec);
+            const std::string leaf = fs::path(i.name).filename().string();
+            if (compress)
+            {
+                if (!readItem(disc, i, data)) return "The disc image is damaged.";
+                if (i.name == "SLUS_201.74" && ~crc32(data.data(), data.size()) != 0x5720d8d8u) return "This is a different version of the game.";
+                std::string upper = leaf; for (char &c : upper) c = char(std::toupper(uint8_t(c)));
+                const Item *partner = nullptr; // an .AV2 shares chunks with the .AV beside it
+                if (upper.size() > 4 && upper.compare(upper.size() - 4, 4, ".AV2") == 0)
+                    for (const auto &j : all) if (j.name == i.name.substr(0, i.name.size() - 1)) partner = &j;
+                if (partner && !readItem(disc, *partner, base)) return "The disc image is damaged.";
+                if (!rr_pack_make::pack(data, leaf, partner ? &base : nullptr, partner ? leaf.substr(0, leaf.size() - 1) : "", to.string(), p.done)) return "Cannot write. Is the storage full?";
+                continue;
+            }
             FILE *o = std::fopen(to.c_str(), "wb"); if (!o) return "Cannot write. Is the storage full?";
             uint32_t crc = ~0u; bool ok = true;
             for (uint32_t left = i.size, lba = i.lba; left && ok; ++lba)
             {
-                const uint32_t n = std::min(left, 2048u); ok = disc.read(lba, d) && std::fwrite(d, 1, n, o) == n; left -= n; done += n;
-                if (i.name == "SLUS_201.74") for (uint32_t k = 0; k < n; ++k) { crc ^= d[k]; for (int b = 0; b < 8; ++b) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0); }
-                if (static double next = 0; GetTime() > next) { next = GetTime() + 0.1; show({"Preparing the game", "This happens only once. Keep the app open."}, float(done) / float(std::max<uint64_t>(total, 1))); }
+                const uint32_t n = std::min(left, 2048u); ok = disc.read(lba, d) && std::fwrite(d, 1, n, o) == n; left -= n; p.done += n;
+                if (i.name == "SLUS_201.74") crc = crc32(d, n, crc);
             }
             ok = std::fclose(o) == 0 && ok;
             if (!ok) return "Copying failed. Is the storage full?";
             if (i.name == "SLUS_201.74" && ~crc != 0x5720d8d8u) return "This is a different version of the game.";
         }
-        std::filesystem::rename(part, files + "/disc", ec);
+        fs::rename(part, files + "/disc", ec);
         return ec ? "Cannot finish: " + ec.message() : "";
+    }
+}
+namespace android_setup
+{
+    // Settings > "All files access" for this app; Android has no other way to share a folder the player can see.
+    static void askAllFiles()
+    {
+        android_app *app = GetAndroidApp(); JNIEnv *env = nullptr; JavaVM *vm = app->activity->vm; const bool attached = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK;
+        if (!attached && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        env->PushLocalFrame(16);
+        jclass uriClass = env->FindClass("android/net/Uri"), intentClass = env->FindClass("android/content/Intent");
+        jobject uri = env->CallStaticObjectMethod(uriClass, env->GetStaticMethodID(uriClass, "parse", "(Ljava/lang/String;)Landroid/net/Uri;"), env->NewStringUTF("package:com.rumble.port"));
+        jobject intent = env->NewObject(intentClass, env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;Landroid/net/Uri;)V"), env->NewStringUTF("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"), uri);
+        jobject activity = app->activity->clazz;
+        env->CallVoidMethod(activity, env->GetMethodID(env->GetObjectClass(activity), "startActivity", "(Landroid/content/Intent;)V"), intent);
+        if (env->ExceptionCheck()) // some phones have no page for one app: the list of all apps
+        {
+            env->ExceptionClear();
+            jobject all = env->NewObject(intentClass, env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;)V"), env->NewStringUTF("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"));
+            env->CallVoidMethod(activity, env->GetMethodID(env->GetObjectClass(activity), "startActivity", "(Landroid/content/Intent;)V"), all);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        env->PopLocalFrame(nullptr); if (!attached) vm->DetachCurrentThread();
+    }
+    // Everything in the app's own folder goes to the visible one: renamed where the phone allows it, copied where it does not.
+    static bool move(const std::filesystem::path &from, const std::filesystem::path &to, uint64_t &done, uint64_t total)
+    {
+        namespace fs = std::filesystem; std::error_code ec;
+        if (fs::exists(to, ec)) return true; // already there: keep the newer one
+        fs::rename(from, to, ec); if (!ec) return true;
+        if (fs::is_directory(from, ec))
+        {
+            fs::create_directories(to, ec);
+            for (fs::directory_iterator i(from, ec), end; !ec && i != end; i.increment(ec)) if (!move(i->path(), to / i->path().filename(), done, total)) return false;
+            fs::remove(from, ec); return true;
+        }
+        FILE *in = std::fopen(from.c_str(), "rb"), *out = in ? std::fopen((to.string() + ".part").c_str(), "wb") : nullptr; bool ok = in && out;
+        static std::vector<char> buffer(1 << 20);
+        while (ok) { const size_t n = std::fread(buffer.data(), 1, buffer.size(), in); if (!n) break; ok = std::fwrite(buffer.data(), 1, n, out) == n; done += n;
+            if (static double next = 0; GetTime() > next) { next = GetTime() + 0.1; show({"Moving the game's files", "To the folder RumbleRacing. This happens only once."}, float(done) / float(std::max<uint64_t>(total, 1))); } }
+        if (in) std::fclose(in);
+        if (out) ok = std::fclose(out) == 0 && ok;
+        if (ok) fs::rename(to.string() + ".part", to, ec);
+        if (!ok || ec) { fs::remove(to.string() + ".part", ec); return false; }
+        fs::remove(from, ec); return true;
+    }
+    static void moveAll()
+    {
+        namespace fs = std::filesystem; std::error_code ec; uint64_t total = 0, done = 0;
+        for (fs::recursive_directory_iterator i(rr_path::kOld, ec), end; !ec && i != end; i.increment(ec)) if (i->is_regular_file(ec)) total += i->file_size(ec);
+        if (!total) return;
+        for (fs::directory_iterator i(rr_path::kOld, ec), end; !ec && i != end; i.increment(ec))
+            if (const auto name = i->path().filename(); name != "stay-here" && !move(i->path(), fs::path(rr_path::kNew) / name, done, total))
+                RUNTIME_ERROR("[setup] could not move " << i->path() << std::endl);
     }
 }
 bool RumbleSetup() // false: the window was closed
 {
-    namespace fs = std::filesystem; using namespace android_setup;
-    const std::string files = "/storage/emulated/0/Android/data/com.rumble.port/files"; std::error_code ec;
-    std::string wrong, tried; uint64_t last = 0; double next = 0;
+    namespace fs = std::filesystem; using namespace android_setup; std::error_code ec;
+    const std::string stay = std::string(rr_path::kOld) + "stay-here"; // the player chose the hidden folder
+    if (!rr_path::pick() && !fs::exists(stay, ec))
+    {
+        double next = 0; bool asked = false;
+        while (!rr_path::visible)
+        {
+            if (WindowShouldClose()) return false;
+            if (GetTime() > next) { next = GetTime() + 0.5; if (rr_path::pick()) break; }
+            bool allow = false, hidden = false;
+            show({"Rumble Racing", "The game keeps its files in the folder RumbleRacing on this phone, so you can see them.", "Android asks you to allow \"All files access\" for that."}, -1, [&] {
+                const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), bw = h * 0.62f, bh = h * 0.11f, y = panelBottom + h * 0.07f;
+                allow = button({w / 2 + h * 0.03f, y, bw, bh}, asked ? "Open settings again" : "Allow", true);
+                hidden = button({w / 2 - bw - h * 0.03f, y, bw, bh}, "Keep it hidden", false);
+            });
+            if (allow) { askAllFiles(); asked = true; }
+            if (hidden) { fs::create_directories(rr_path::kOld, ec); if (FILE *f = std::fopen(stay.c_str(), "w")) std::fclose(f); break; }
+        }
+    }
+    if (rr_path::visible) moveAll();
+    const std::string files = rr_path::dir().substr(0, rr_path::dir().size() - 1);
+    // Disc images anywhere the player is likely to put them; each one checked once.
+    struct Found { std::string path; uint64_t size = 0; bool rumble = false, growing = false; };
+    std::vector<Found> found; std::map<std::string, std::pair<uint64_t, bool>> checked; std::string wrong; double next = 0;
+    const auto scan = [&] {
+        std::vector<std::string> where{files};
+        if (rr_path::visible) for (const char *d : {"/storage/emulated/0/Download", "/storage/emulated/0/Documents", "/storage/emulated/0"}) where.emplace_back(d);
+        std::vector<Found> now;
+        for (const auto &w : where)
+            for (fs::directory_iterator i(w, ec), end; !ec && i != end; i.increment(ec))
+            {
+                std::string x = i->path().extension().string(); for (char &c : x) c = char(std::tolower(uint8_t(c)));
+                if ((x != ".bin" && x != ".iso" && x != ".rrpk") || !i->is_regular_file(ec)) continue;
+                Found f{i->path().string(), i->file_size(ec)}; if (f.size < 50u << 20) continue;
+                auto &c = checked[f.path];
+                f.growing = c.first != f.size; // still being copied: wait until the size stops changing
+                if (f.growing) c = {f.size, false};
+                else if (!c.second) c.second = true, checked[f.path + "?"] = {isRumble(f.path), true};
+                f.rumble = !f.growing && checked[f.path + "?"].first;
+                now.push_back(f);
+            }
+        found = now;
+    };
     while (!fs::exists(files + "/disc/SLUS_201.74", ec))
     {
         if (WindowShouldClose()) return false;
-        if (GetTime() > next)
-        {
-            next = GetTime() + 1.5; std::string image; uint64_t size = 0;
-            for (fs::directory_iterator i(files, ec), end; !ec && i != end; i.increment(ec))
+        if (GetTime() > next) { next = GetTime() + 2; scan(); }
+        // 1. which image
+        static const char *dots[] = {"", ".", "..", "..."}; std::string chosen;
+        show({"Choose your disc", rr_path::visible ? "Put the .bin or .iso of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here."
+                                                  : "Copy the .bin or .iso of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.",
+              wrong.empty() ? "" : "!" + std::string(T(wrong.c_str()))}, -1, [&] {
+            const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), wide = std::min(w * 0.86f, h * 1.55f), rh = h * 0.105f; float y = panelBottom + h * 0.04f;
+            if (found.empty()) { text((std::string(T("Looking for disc images")) + dots[int(GetTime() * 2) % 4]).c_str(), w / 2, y + h * 0.02f, h * 0.042f, kWords); return; }
+            for (size_t i = 0; i < found.size() && i < 4; ++i, y += rh + h * 0.02f)
             {
-                std::string x = i->path().extension().string(); for (char &c : x) c = char(std::tolower(uint8_t(c)));
-                if ((x == ".bin" || x == ".iso") && i->file_size(ec) > 50u << 20) { image = i->path().string(); size = i->file_size(ec); break; }
+                const auto &f = found[i]; const Rectangle r{(w - wide) / 2, y, wide, rh};
+                char size[32]; std::snprintf(size, sizeof size, "%.0f MB", double(f.size) / 1e6);
+                const std::string name = fs::path(f.path).filename().string(), folder = fs::path(f.path).parent_path().filename().string();
+                const std::string note = f.growing ? T("still being copied") : !f.rumble ? T("not Rumble Racing USA") : "";
+                if (f.rumble) { if (button(r, "", false)) chosen = f.path; } else frame(r, h / 720);
+                text(name.c_str(), r.x + h * 0.04f, r.y + h * 0.016f, h * 0.040f, f.rumble ? kGold : Color{150, 150, 160, 255}, false);
+                text((std::string(size) + "  -  " + (folder == "0" ? "/" : folder) + (note.empty() ? "" : "  -  " + note)).c_str(), r.x + h * 0.04f, r.y + h * 0.060f, h * 0.030f, note.empty() ? kWords : kWarn, false, false);
             }
-            if (image.empty()) wrong.clear();
-            const std::string key = image + std::to_string(size);
-            if (!image.empty() && size == last && key != tried) { tried = key; wrong = unpack(image, files); if (wrong.empty()) break; RUNTIME_ERROR("[setup] " << wrong << std::endl); }
-            last = size; // still being copied while it grows
+        });
+        if (chosen.empty()) continue;
+        // 2. packed or plain
+        int how = isArchive(chosen) ? 2 : 0; // 1 packed, 2 plain, -1 back; an .rrpk is packed already
+        while (!how)
+        {
+            if (WindowShouldClose()) return false;
+            show({"How to install", "Compressed: about 310 MB on the phone, takes a few minutes.", "Plain: about 520 MB, faster.", fs::path(chosen).filename().string()}, -1, [&] {
+                const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), bw = h * 0.5f, bh = h * 0.11f, y = panelBottom + h * 0.06f;
+                if (button({w / 2 - bw * 1.5f - h * 0.04f, y, bw, bh}, "Back", false)) how = -1;
+                if (button({w / 2 - bw / 2, y, bw, bh}, "Plain", false)) how = 2;
+                if (button({w / 2 + bw / 2 + h * 0.04f, y, bw, bh}, "Compressed", true)) how = 1;
+            });
         }
-        show({"Rumble Racing", wrong.empty() ? "The game's data is not included. Use your own disc (USA, SLUS-20174)." : wrong, "Copy its .bin or .iso with a USB cable from a computer to this folder:", "Android / data / com.rumble.port / files", "The game starts by itself when the copy is complete."});
+        if (how < 0) continue;
+        // 3. install, the screen kept alive while a thread works
+        Progress p; std::thread work([&] { p.error = installNow(chosen, files, how == 1, p); p.finished = true; });
+        while (!p.finished) show({how == 1 ? "Compressing the game" : "Preparing the game", "This happens only once. Keep the app open."}, float(double(p.done) / double(p.total)));
+        work.join(); wrong = p.error;
+        if (!wrong.empty()) { RUNTIME_ERROR("[setup] " << wrong << std::endl); fs::remove_all(files + "/disc.part", ec); continue; }
+        // 4. the image is not needed any more
+        int keep = 0;
+        while (!keep && fs::exists(chosen, ec))
+        {
+            if (WindowShouldClose()) return false;
+            show({"The game is installed", "The disc image is no longer needed. Delete it to free space?", fs::path(chosen).filename().string()}, -1, [&] {
+                const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), bw = h * 0.5f, bh = h * 0.11f, y = panelBottom + h * 0.06f;
+                if (button({w / 2 - bw - h * 0.03f, y, bw, bh}, "Keep", false)) keep = 1;
+                if (button({w / 2 + h * 0.03f, y, bw, bh}, "Delete", true)) keep = 2;
+            });
+        }
+        if (keep == 2) fs::remove(chosen, ec);
     }
     return !WindowShouldClose();
 }
