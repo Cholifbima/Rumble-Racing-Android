@@ -1,7 +1,7 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
     static constexpr const char *kVersion = "0.3", *kFiles = "/storage/emulated/0/Android/data/com.rumble.port/files/";
-    static constexpr const char *kReportServer = ""; // https address of web/reports; empty: reports stay in files/reports
+    static constexpr const char *kReportServer = "https://rumble-reports.potatorecomp.workers.dev"; // https address of web/reports; empty: reports stay in files/reports
     static bool reportPage = false, reportWanted = false; static double reportSince = 0; static std::string reportText, reportTrack;
     static Texture2D reportPicture{};
     struct Sample { double at; int fps, worst, heat; long memory; int mode; };
