@@ -138,9 +138,10 @@ namespace android_overlay
         if (mode != 2) lines.clear();
         if (mode == 1) // small, in the top left corner
         {
-            const int small = std::max(16, GetScreenHeight() / 40), w = MeasureText(fps.c_str(), small);
-            DrawRectangle(0, 0, w + small, small + small / 2, Color{0, 0, 0, 90});
-            DrawText(fps.c_str(), small / 2, small / 4, small, Color{120, 255, 140, 220});
+            // in from the corner: phones round their corners and put cameras there
+            const int small = std::max(16, GetScreenHeight() / 40), w = MeasureText(fps.c_str(), small), x = GetScreenHeight() / 11, y = GetScreenHeight() / 60;
+            DrawRectangleRounded({float(x - small / 2), float(y), float(w + small), float(small + small / 2)}, 0.4f, 6, Color{0, 0, 0, 90});
+            DrawText(fps.c_str(), x, y + small / 4, small, Color{120, 255, 140, 220});
             return;
         }
         constexpr int size = 30, gap = 38;
