@@ -500,7 +500,7 @@ namespace android_touch
         const auto &pad = rr_hud::place[rr_hud::eSteer]; const float padX = pad.x * W, padY = pad.y * H, padS = pad.s * H;
         // Analog stick (option): one thumb steers and, while the stunt button is held in the air, picks the stunt way, as on the PS2.
         // A thumb landing on the stick's ring uses its middle; anywhere else on the left the stick starts under the thumb.
-        const bool analog = rr_gfx::get(rr_gfx::gStick) && !padMode, ring = 0.12f * padS;
+        const bool analog = rr_gfx::get(rr_gfx::gStick) && !padMode; const float ring = 0.12f * padS; // (ring was a bool: a 1 px stick)
         const auto stickMiddle = [&](const Finger &f) { return std::hypot(f.start.x - padX, f.start.y - padY) < ring * 1.5f ? Vector2{padX, padY} : f.start; };
         track([&](Vector2 p) {
             const Button *best = nullptr; float reach = 1.35f;
@@ -672,7 +672,8 @@ namespace android_touch
         {
             press(10);
             float x = stunt ? stunt->now.x - stunt->start.x : padX2 * 0.1f * H, y = stunt ? stunt->now.y - stunt->start.y : padY2 * 0.1f * H;
-            bool fromStick = false; // the analog stick, when it leans, says the way; the stunt button is then only held
+            bool fromStick = false; // PS2 style: the left stick says the way; the stunt button is only held (a slide on it does nothing)
+            if (analog && stunt) { x = 0; y = 0; }
             if (analog && steer && stunt)
                 if (const Vector2 m = stickMiddle(*steer); std::hypot(steer->now.x - m.x, steer->now.y - m.y) > 0.25f * ring)
                     { x = (steer->now.x - m.x) / ring * 0.1f * H; y = (steer->now.y - m.y) / ring * 0.1f * H; fromStick = true; }
@@ -774,6 +775,13 @@ namespace android_touch
             if (steer) { kx = steer->now.x - m.x; ky = steer->now.y - m.y; const float l = std::hypot(kx, ky); if (l > ring) { kx *= ring / l; ky *= ring / l; } }
             icon(iDisc, m.x, m.y, ring * 2.5f, Color{12, 14, 20, 120}); icon(iRing, m.x, m.y, ring * 2.5f, Color{255, 255, 255, 200});
             button(iDisc, m.x + kx, m.y + ky, ring * 1.15f, steer ? 1.0f : 0.0f, 0.5f);
+            if (stunt) // the stunt ways on the stick: left/right roll, up/down flip
+                for (int i = 0; i < 4; ++i)
+                {
+                    static constexpr int sx[4] = {-1, 0, 1, 0}, sy[4] = {0, 1, 0, -1};
+                    const float a = (180 + 90 * i) * DEG2RAD, far = ring * 1.55f; const bool on = roll == sx[i] && flip == sy[i];
+                    turned(iLeft, m.x + std::cos(a) * far, m.y + std::sin(a) * far, ring * (on ? 0.62f : 0.46f), 90.0f * i, on ? Color{255, 212, 0, 255} : Color{255, 255, 255, 210});
+                }
         }
         if (arrowsShown) button(iLeft, padX - 0.115f * padS, padY, 0.20f * padS, std::max(0.0f, -turn), 0.56f);
         if (arrowsShown) button(iLeft, padX + 0.115f * padS, padY, 0.20f * padS, std::max(0.0f, turn), 0.56f, true);
@@ -788,6 +796,7 @@ namespace android_touch
             case kDrift: button(iDrift, x, y, b.size, lit, 0.78f); break;
             case kStunt:
             {
+                if (analog) { button(iStunt, x, y, b.size * 0.42f, stunt ? 1.0f : race.air ? 0.35f : 0.0f, 0.74f); break; } // PS2 style: hold it, lean the left stick
                 if (!race.air) break;
                 const float age = float(t - race.airSince), grow = 1 - std::min(age / 0.16f, 1.0f), size = b.size * (1 - 0.45f * grow * grow);
                 constexpr Color yellow{255, 212, 0, 255};
