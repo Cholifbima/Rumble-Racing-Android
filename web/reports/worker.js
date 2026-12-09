@@ -50,7 +50,11 @@ main{max-width:1000px;margin:auto;padding:20px}h1{font-size:22px;margin:0}a{colo
 .card{display:flex;gap:14px;background:#171a27;border:1px solid #282d40;border-radius:10px;padding:12px;margin-bottom:10px;color:inherit}.card img{width:170px;border-radius:6px;background:#000;align-self:flex-start}.card.done{opacity:.5}
 .muted{color:#98a0b8;font-size:13px}pre{background:#080a11;border:1px solid #282d40;border-radius:8px;padding:12px;overflow:auto;max-height:460px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
 button,input{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid #3a4160;background:#20253a;color:inherit}button{cursor:pointer}.main{background:#ffd83b;color:#111;border:0}form{display:inline}
-.shot{width:100%;border-radius:8px}table{border-collapse:collapse;margin:14px 0}td{padding:3px 16px 3px 0;vertical-align:top}svg{width:100%;height:90px;background:#080a11;border-radius:8px}@media(max-width:600px){.card{flex-direction:column}.card img{width:100%}}`;
+.shot{width:100%;border-radius:8px}table{border-collapse:collapse;margin:14px 0}td{padding:3px 16px 3px 0;vertical-align:top}svg{width:100%;height:90px;background:#080a11;border-radius:8px}nav{display:flex;gap:6px;flex-wrap:wrap;align-items:center}nav a{padding:6px 12px;border-radius:8px;background:#171a27;border:1px solid #282d40;color:#e8eaf2}nav a.on{background:#ffd83b;color:#111;border-color:#ffd83b}
+.wide{overflow-x:auto}table.grid{width:100%;font-size:13px}.grid th{text-align:left;color:#98a0b8;font-weight:600;padding:6px 10px 6px 0;border-bottom:1px solid #282d40;white-space:nowrap}.grid td{padding:6px 10px 6px 0;border-bottom:1px solid #1c2030}
+.good{color:#7ee08a}.warn{color:#ffd83b}.bad{color:#ff7a7a;font-weight:600}.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:9px;background:#262b40;margin:1px 0}
+section{margin:18px 0}h2{font-size:17px;margin:0 0 6px}.line{display:block;padding:6px 10px;border-radius:8px;background:#171a27;margin-bottom:4px;color:inherit}.line.done{opacity:.5}
+@media(max-width:600px){.card{flex-direction:column}.card img{width:100%}}`;
 const page = (title, body) => new Response(`<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>${style}</style><main>${body}</main></html>`,
   { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", 'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff' } });
 const date = s => new Date(s * 1000).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', dateStyle: 'medium', timeStyle: 'short' });
@@ -62,11 +66,99 @@ function fpsChart(samples) {
   return `<h3>FPS, ${a.length} detik terakhir (terendah ${Math.min(...a)})</h3><svg viewBox="0 0 600 90" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="#ffd83b" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
+// The other tabs read a few fields out of each report's JSON in the database (the log stays there).
+const FIELDS = `r.id, r.created, r.version, r.phone, r.android, r.text, r.track, r.done, json_extract(data, '$.auto') auto,
+  json_extract(data, '$.chip') chip, json_extract(data, '$.gpu') gpu, json_extract(data, '$.screen') screen, json_extract(data, '$.cores') cores,
+  json_extract(data, '$.memoryMB') ram, json_extract(data, '$.samples') samples, substr(json_extract(data, '$.ends'), 1, 4000) ends,
+  substr(json_extract(data, '$.settings'), 1, 6000) settings`;
+const ISSUES = [
+  ['crash', 'Crash / tertutup sendiri', r => (r.auto == 1 && !/low memory/i.test(r.text || '')) || /crash|force close|keluar sendiri|tertutup|ketutup|mental/i.test(r.text || '')],
+  ['memory', 'RAM habis (Android menutup game)', r => /LOW_MEMORY/.test(r.ends || '') || /low memory|memori|ram/i.test(r.text || '')],
+  ['perf', 'Performa (lag, fps, panas)', r => /lag|patah|fps|lemot|berat|stutter|drop|panas|lambat|leg\b|nge-?lag/i.test(r.text || '')],
+  ['gfx', 'Grafis / tampilan', r => /grafi|glitch|tekstur|hitam|layar|widescreen|kedip|blank|warna|hilang|transparan|bayang|glow|asap|gambar|tampil|menu|item|jebakan|buff|power/i.test(r.text || '')],
+  ['control', 'Kontrol (tombol, stunt, gyro, gamepad)', r => /tombol|kontrol|stunt|gyro|gamepad|stik|sentuh|touch|freestyle|salto|setir|analog/i.test(r.text || '')],
+  ['sound', 'Suara', r => /suara|audio|musik|bunyi|sound/i.test(r.text || '')],
+  ['data', 'Pasang data / simpan', r => /save|simpan|pasang|install|rrpk|\biso\b|\bbin\b|data/i.test(r.text || '')],
+];
+const issuesOf = r => { const k = ISSUES.filter(([, , t]) => t(r)).map(([k]) => k); return k.length ? k : [String(r.text || '').trim() ? 'other' : 'blank']; };
+const issueName = k => (ISSUES.find(i => i[0] === k) || [k, k === 'blank' ? 'Tanpa deskripsi' : 'Lainnya'])[1];
+function cfg(text) { // "[graphics.cfg]\nkey=value..." -> {key: value} of graphics.cfg
+  const o = {}; let part = '';
+  for (const line of String(text || '').split('\n')) {
+    const h = line.match(/^\[(.+)\]$/); if (h) { part = h[1]; continue; }
+    const m = line.match(/^([a-z_0-9]+)=(.*)$/); if (m && part === 'graphics.cfg') o[m[1]] = m[2].trim();
+  }
+  return o;
+}
+function perf(samples) { // samples: [seconds, fps, worst frame ms, heat C, game RAM MB, 0 menu / 1 race / 2 paused]
+  let a = []; try { a = JSON.parse(samples || '[]'); } catch { }
+  a = (Array.isArray(a) ? a : []).filter(s => Array.isArray(s) && s.length >= 6);
+  const race = a.filter(s => s[5] == 1), use = race.length ? race : a;
+  if (!use.length) return null;
+  const fps = use.map(s => Number(s[1]) || 0).sort((x, y) => x - y);
+  return { n: use.length, racing: race.length > 0, avg: Math.round(fps.reduce((x, y) => x + y, 0) / fps.length), low: fps[Math.floor(fps.length * 0.05)], min: fps[0],
+    worst: Math.max(...use.map(s => Number(s[2]) || 0)), heat: Math.max(...a.map(s => Number(s[3]) || 0)), mem: Math.max(...a.map(s => Number(s[4]) || 0)) };
+}
+const gpuName = g => String(g || '').split(' / ')[0].trim();
+const setting = c => ['resolution', 'detail', 'fps', 'hd_textures', 'glow', 'dust'].filter(k => k in c).map(k => `${k.replace('hd_textures', 'hd').replace('resolution', 'res')}=${c[k]}`).join(' ');
+const fpsCell = v => v == null ? '<td class="muted">-</td>' : `<td class="${v < 30 ? 'bad' : v < 50 ? 'warn' : 'good'}">${v}</td>`;
+async function rows(env) {
+  const { results } = await env.DB.prepare(`SELECT ${FIELDS} FROM reports r ORDER BY r.id DESC LIMIT 300`).all();
+  return results.map(r => ({ ...r, perf: perf(r.samples), cfg: cfg(r.settings), issues: issuesOf(r) }));
+}
+const nav = at => `<nav>${[['/', 'Laporan'], ['/devices', 'Perangkat'], ['/perf', 'Performa'], ['/issues', 'Isu']].map(([h, t]) => `<a class="${at === h ? 'on' : ''}" href="${h}">${t}</a>`).join('')}<form method="post" action="/logout"><button>Keluar</button></form></nav>`;
+const csv = (name, head, data) => new Response([head, ...data].map(r => r.map(v => { const s = String(v ?? ''); return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(',')).join('\n'),
+  { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'no-store' } });
+
+function deviceList(all) {
+  const by = new Map();
+  for (const r of all) {
+    const k = `${r.phone}|${r.chip}`;
+    if (!by.has(k)) by.set(k, { phone: r.phone, chip: r.chip, gpu: gpuName(r.gpu), ram: r.ram, screen: r.screen, android: r.android, cores: r.cores, version: r.version, last: r.created, cfg: r.cfg, ids: [], perf: [], issues: new Set() });
+    const d = by.get(k); for (const [f, v] of [['gpu', gpuName(r.gpu)], ['ram', r.ram], ['screen', r.screen], ['cores', r.cores]]) if (!d[f] && v) d[f] = v;
+    if (!Object.keys(d.cfg).length) d.cfg = r.cfg;
+    d.ids.push(r.id); if (r.perf) d.perf.push(r.perf); r.issues.forEach(i => d.issues.add(i));
+  }
+  return [...by.values()].map(d => {
+    const p = d.perf.filter(x => x.racing).length ? d.perf.filter(x => x.racing) : d.perf;
+    return { ...d, avg: p.length ? Math.round(p.reduce((x, y) => x + y.avg, 0) / p.length) : null, min: p.length ? Math.min(...p.map(x => x.min)) : null,
+      heat: p.length ? Math.max(...d.perf.map(x => x.heat)) || null : null, mem: p.length ? Math.max(...d.perf.map(x => x.mem)) : null };
+  }).sort((a, b) => b.last - a.last);
+}
+async function devices(env, url) {
+  const list = deviceList(await rows(env));
+  if (url.pathname.endsWith('.csv')) return csv('perangkat.csv', ['hp', 'chip', 'gpu', 'ram_mb', 'layar', 'android', 'inti', 'versi_terakhir', 'laporan', 'fps_rata', 'fps_terendah', 'suhu_maks', 'ram_game_maks_mb', 'setelan', 'isu', 'id_laporan'],
+    list.map(d => [d.phone, d.chip, d.gpu, d.ram, d.screen, d.android, d.cores, d.version, d.ids.length, d.avg, d.min, d.heat, d.mem, setting(d.cfg), [...d.issues].map(issueName).join('; '), d.ids.join(' ')]));
+  const body = list.map(d => `<tr><td><b>${esc(d.phone)}</b><div class="muted">${esc(d.chip)}</div></td><td>${esc(d.gpu)}</td><td>${d.ram ? esc(d.ram) + ' MB' : '-'}</td><td>${esc(d.screen)}</td><td>${esc(d.android)}</td>
+<td>${d.ids.map(i => `<a href="/r/${i}">#${i}</a>`).join(' ')}</td>${fpsCell(d.avg)}${fpsCell(d.min)}<td>${d.heat || '-'}</td><td>${d.mem ?? '-'}</td><td class="muted">${esc(setting(d.cfg))}</td><td>${[...d.issues].map(i => `<span class="tag">${esc(issueName(i))}</span>`).join(' ')}</td></tr>`).join('');
+  return page('Perangkat', `<header><h1>Perangkat (${list.length})</h1>${nav('/devices')}</header><p class="muted">Satu baris per HP. FPS dari detik-detik balapan di laporan (rata-rata dan terendah). Suhu dalam °C, RAM game dalam MB. <a href="/devices.csv">Unduh CSV</a></p>
+<div class="wide"><table class="grid"><tr><th>HP / chip</th><th>GPU</th><th>RAM</th><th>Layar</th><th>Android</th><th>Laporan</th><th>FPS rata</th><th>FPS min</th><th>Suhu</th><th>RAM game</th><th>Setelan</th><th>Isu</th></tr>${body}</table></div>`);
+}
+async function perfPage(env, url) {
+  const all = await rows(env);
+  if (url.pathname.endsWith('.csv')) return csv('laporan.csv', ['id', 'waktu', 'versi', 'hp', 'chip', 'gpu', 'ram_mb', 'layar', 'android', 'trek', 'otomatis', 'selesai', 'detik_sampel', 'saat_balapan', 'fps_rata', 'fps_5persen', 'fps_min', 'frame_terburuk_ms', 'suhu_maks', 'ram_game_maks_mb', 'setelan', 'isu', 'teks'],
+    all.map(r => [r.id, new Date(r.created * 1000).toISOString(), r.version, r.phone, r.chip, gpuName(r.gpu), r.ram, r.screen, r.android, r.track, r.auto ? 1 : 0, r.done, r.perf?.n, r.perf?.racing ? 1 : 0, r.perf?.avg, r.perf?.low, r.perf?.min, r.perf?.worst, r.perf?.heat, r.perf?.mem, setting(r.cfg), r.issues.map(issueName).join('; '), r.text]));
+  const body = all.map(r => { const p = r.perf || {}; return `<tr><td><a href="/r/${r.id}">#${r.id}</a></td><td>${esc(r.phone)}<div class="muted">${esc(gpuName(r.gpu))}</div></td><td>v${esc(r.version)}</td><td class="muted">${esc(setting(r.cfg))}</td>
+<td>${p.n ?? '-'}${p.n && !p.racing ? ' <span class="muted">(menu)</span>' : ''}</td>${fpsCell(p.avg)}${fpsCell(p.low)}${fpsCell(p.min)}<td>${p.worst ?? '-'}</td><td>${p.heat || '-'}</td><td>${p.mem ?? '-'}</td><td>${esc(r.track)}</td></tr>`; }).join('');
+  return page('Performa', `<header><h1>Performa</h1>${nav('/perf')}</header><p class="muted">Satu baris per laporan, dari sampel per detik (maks 120 detik terakhir). FPS 5% = 5% detik terburuk. Pemakaian CPU/GPU belum dikirim game. <a href="/reports.csv">Unduh CSV semua laporan</a></p>
+<div class="wide"><table class="grid"><tr><th>#</th><th>HP / GPU</th><th>Versi</th><th>Setelan</th><th>Detik</th><th>FPS rata</th><th>FPS 5%</th><th>FPS min</th><th>Frame terburuk (ms)</th><th>Suhu</th><th>RAM game</th><th>Trek</th></tr>${body}</table></div>`);
+}
+async function issues(env) {
+  const all = await rows(env), keys = [...ISSUES.map(i => i[0]), 'other', 'blank'];
+  const parts = keys.map(k => {
+    const list = all.filter(r => r.issues.includes(k)); if (!list.length) return '';
+    const open = list.filter(r => !r.done).length;
+    return `<section><h2>${esc(issueName(k))} <span class="muted">${list.length} laporan, ${open} belum selesai, ${new Set(list.map(r => r.phone)).size} HP</span></h2>
+${list.map(r => `<a class="line${r.done ? ' done' : ''}" href="/r/${r.id}"><b>#${r.id}</b> ${esc(cut(r.text || 'Tanpa deskripsi', 140))} <span class="muted">${esc(r.phone)} · v${esc(r.version)}</span></a>`).join('')}</section>`;
+  }).join('');
+  return page('Isu', `<header><h1>Isu</h1>${nav('/issues')}</header><p class="muted">Dikelompokkan otomatis dari kata di deskripsi, laporan crash otomatis, dan alasan Android menutup game. Satu laporan bisa masuk beberapa kelompok.</p>${parts || '<p class="muted">Belum ada laporan.</p>'}`);
+}
+
 async function list(env, url) {
   const all = url.searchParams.has('all');
   const { results } = await env.DB.prepare(`SELECT r.id, created, version, phone, android, text, track, done, s.id shot FROM reports r LEFT JOIN shots s ON s.id = r.id ${all ? '' : 'WHERE done = 0'} ORDER BY r.id DESC LIMIT 200`).all();
   const cards = results.map(r => `<a class="card${r.done ? ' done' : ''}" href="/r/${r.id}">${r.shot ? `<img loading="lazy" src="/shot/${r.id}" alt="">` : ''}<div><b>#${r.id} ${esc(r.text || 'Tanpa deskripsi')}</b><div class="muted">${esc(r.phone)} · Android ${esc(r.android)} · v${esc(r.version)}${r.track ? ' · ' + esc(r.track) : ''}</div><div class="muted">${date(r.created)}</div></div></a>`).join('');
-  return page('Laporan bug', `<header><h1>Laporan bug</h1><div><a href="${all ? '/' : '/?all'}">${all ? 'Yang belum selesai' : 'Semua'}</a> &nbsp; <form method="post" action="/logout"><button>Keluar</button></form></div></header>${cards || '<p class="muted">Belum ada laporan.</p>'}`);
+  return page('Laporan bug', `<header><h1>Laporan bug</h1>${nav('/')}</header><p><a href="${all ? '/' : '/?all'}">${all ? 'Yang belum selesai saja' : 'Tampilkan semua (termasuk selesai)'}</a></p>${cards || '<p class="muted">Belum ada laporan.</p>'}`);
 }
 async function one(env, id) {
   const r = await env.DB.prepare('SELECT r.*, s.id shot FROM reports r LEFT JOIN shots s ON s.id = r.id WHERE r.id = ?').bind(id).first();
@@ -103,6 +195,9 @@ export default {
     }
     if (what === 'done' && posting) { await env.DB.prepare('UPDATE reports SET done = 1 - done WHERE id = ?').bind(id).run(); return go('/'); }
     if (what === 'delete' && posting) { await env.DB.batch([env.DB.prepare('DELETE FROM shots WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM reports WHERE id = ?').bind(id)]); return go('/'); }
+    if (path === '/devices' || path === '/devices.csv') return devices(env, url);
+    if (path === '/perf' || path === '/reports.csv') return perfPage(env, url);
+    if (path === '/issues') return issues(env);
     return path === '/' ? list(env, url) : plain('not found', 404);
   }
 };

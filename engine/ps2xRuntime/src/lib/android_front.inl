@@ -107,30 +107,43 @@
     {
         auto &m = rr_touch::menu; const uint32_t list = m.list, count = std::min<uint32_t>(m.count, 12);
         if (!count) return;
-        std::vector<int> rows; // below 0 ours: -1 graphics, -2 saves, -3 codes, -4 language, -5 gamepad
+        std::vector<int> rows; // below 0 ours: -1 graphics, -2 saves, -3 codes, -4 language, -5 gamepad, -6 touch layout
         for (uint32_t i = 0; i < count; ++i)
         {
             if (id == 100 && i == 4) rows.push_back(-4);
             if (id == 100 && i == 5) rows.push_back(-2);
             if (id != 400 || (i != 2 && i != 5)) rows.push_back(int(i)); // without the PS2's memory card and controller pages
         }
-        if (id == 400) { rows.push_back(-3); rows.push_back(-5); rows.push_back(-1); }
+        if (id == 400) { rows.push_back(-3); rows.push_back(-7); rows.push_back(-1); }
         const int n = int(rows.size()), chosen = peek<uint8_t>(fe + 8);
-        const float rowH = std::min(0.094f * H, (id == 100 ? 0.66f : 0.60f) * H / n), top = (id == 100 ? 0.545f : 0.515f) * H - rowH * n / 2, x = 0.155f * W, size = std::min(0.068f * H, rowH * 0.80f);
-        const float px = 0.475f * W, pw = 0.345f * W;
+        // Laid out on the picture as it is shown: the whole width for a wide one, else the 4:3 middle.
+        const Rectangle pic = rr_touch::fresh(rr_touch::wideShown) ? whole : screen; const float L = pic.x, PW = pic.width;
+        const float rowH = std::min(0.094f * H, (id == 100 ? 0.66f : 0.60f) * H / n), top = (id == 100 ? 0.545f : 0.515f) * H - rowH * n / 2, x = L + 0.155f * PW, size = std::min(0.068f * H, rowH * 0.80f);
+        // Labels first: the value boxes start past the widest label beside one, so long names never run under them.
+        std::vector<std::string> labels; float wideName = 0;
+        for (const int i : rows)
+        {
+            labels.push_back(i == -1 ? std::string(indo() ? "Pengaturan Game" : "Game Settings") : i == -2 ? std::string(indo() ? "Muat dan Simpan" : "Load and Save") : i == -3 ? std::string(indo() ? "Kode Cheat" : "Cheat Codes") : i == -4 ? std::string(indo() ? "Bahasa" : "Language") : i == -5 ? std::string("Gamepad") : i == -7 ? std::string(indo() ? "Kontrol" : "Controls") : i == -6 ? std::string(indo() ? "Atur Tata Letak" : "Edit Layout") : spoken(peek<uint32_t>(list + i * 0x20)));
+            const bool beside = i == -4 || (i >= 0 && ((id == 500 && i < 4) || (m.values >> i & 1)));
+            if (beside) wideName = std::max(wideName, wordWidth(labels.back().c_str(), size));
+        }
+        const float right = L + 0.97f * PW, least = 0.42f * H, gapName = 0.05f * H;
+        float px = std::max(L + 0.475f * PW, x + wideName + gapName), nameSize = size;
+        if (px > right - least) { nameSize *= std::max(0.6f, (right - least - gapName - x) / std::max(wideName, 1.0f)); px = std::max(L + 0.475f * PW, std::min(right - least, x + wideName * nameSize / size + gapName)); }
+        const float pw = std::min(0.345f * PW, right - px);
         static int lastPick = -1; static double pickedAt = 0;
         focusPage(10000 + id);
         int want = -1;
         for (int line = 0; line < n; ++line)
         {
             const int i = rows[line]; const float y = top + rowH * (line + 0.5f);
-            const std::string label = i == -1 ? std::string(indo() ? "Pengaturan Game" : "Game Settings") : i == -2 ? std::string(indo() ? "Muat dan Simpan" : "Load and Save") : i == -3 ? std::string(indo() ? "Kode Cheat" : "Cheat Codes") : i == -4 ? std::string(indo() ? "Bahasa" : "Language") : i == -5 ? std::string("Gamepad") : spoken(peek<uint32_t>(list + i * 0x20));
+            const std::string &label = labels[line];
             const bool sound = id == 500 && i >= 0 && i < 4, value = i == -4 || (i >= 0 && !sound && (m.values >> i & 1));
-            const Rectangle name{x - 0.12f * H, y - rowH / 2, (sound || value ? px - 0.02f * H : 0.60f * W) - x + 0.12f * H, rowH}, box{px, y - rowH * 0.40f, pw, rowH * 0.80f}, area{px - 0.02f * H, y - rowH / 2, pw + 0.04f * H, rowH};
+            const Rectangle name{x - 0.12f * H, y - rowH / 2, (sound || value ? px - 0.02f * H : L + 0.60f * PW) - x + 0.12f * H, rowH}, box{px, y - rowH * 0.40f, pw, rowH * 0.80f}, area{px - 0.02f * H, y - rowH / 2, pw + 0.04f * H, rowH};
             if (i == chosen) focusFirst(name);
             const bool on = held(name) || ((sound || value) && fingerOn(area)) || (lastPick == i && GetTime() - pickedAt < 0.3) || (!press.down && !padMode && i == chosen);
             if (on) spark(x - 0.045f * H, y, 0.045f * H);
-            say(label.c_str(), x, y, size, on ? kYellow : WHITE);
+            say(label.c_str(), x, y, sound || value ? nameSize : size, on ? kYellow : WHITE);
             if (sound || value) focusAdd(name, true);
             const int turn = sound || value ? padTurn(name) : 0;
             if (sound)
@@ -161,8 +174,10 @@
             {
                 lastPick = i; pickedAt = GetTime();
                 if (id == 800 && i < 2) { openSaves(i == 1); return; } // the memory card's Load and Save
-                if (i == -1) frontSettings = true;
+                if (i == -1) { openSettings(spRoot); return; }
+                else if (i == -7) { openSettings(spControls); return; }
                 else if (i == -5) { padPage = true; press.armed = false; return; }
+                else if (i == -6) { editing = true; editorSample = true; fingers.clear(); press.armed = false; return; }
                 else if (i == -2) { openSaves(); return; }
                 else if (i == -3) { openCodes(); return; }
                 else if (i == -4) { rr_gfx::value[rr_gfx::gLang] = !rr_gfx::get(rr_gfx::gLang); rr_gfx::save(); }
@@ -170,7 +185,12 @@
             }
         }
         m.slider = want;
-        if (rr_touch::fresh(m.helpTime)) say(spoken(m.helpText.load()).c_str(), 0.54f * W, H - 0.095f * H, 0.044f * H, kYellow, true);
+        if (rr_touch::fresh(m.helpTime))
+        {
+            const std::string help = spoken(m.helpText.load()); float hs = 0.044f * H;
+            if (const float w = wordWidth(help.c_str(), hs), room = PW - 0.50f * H; w > room && room > 0) hs *= room / w; // clear of the Back knob
+            say(help.c_str(), L + 0.54f * PW, H - 0.095f * H, hs, kYellow, true);
+        }
         if (id != 100 && backKnob()) tap(0x10);
     }
     // 190D00: the letters sit in a 9 x 4 grid with Space, Back and End below. +932/+936 hold the cursor, +91D the name.
@@ -248,9 +268,11 @@
             if (sum < least) { least = sum; best = int(i / 192); }
         }
         if (best < 0 || least / 192 > 36) { RUNTIME_LOG("[menu] no wide picture, closest " << best << " error " << least / 192 << std::endl); return false; }
-        char name[16]; std::snprintf(name, sizeof name, "%02d.png", best);
-        const auto file = readFile((menuDir() + name).c_str(), 4u << 20);
-        Image image = file.empty() ? Image{} : LoadImageFromMemory(".png", file.data(), int(file.size()));
+        // JPG (smaller, in the .rrpk), else PNG as tools/widebg.py writes it
+        char name[16]; std::snprintf(name, sizeof name, "%02d.jpg", best);
+        auto file = readFile((menuDir() + name).c_str(), 4u << 20); const char *kind = ".jpg";
+        if (file.empty()) { std::snprintf(name, sizeof name, "%02d.png", best); file = readFile((menuDir() + name).c_str(), 4u << 20); kind = ".png"; }
+        Image image = file.empty() ? Image{} : LoadImageFromMemory(kind, file.data(), int(file.size()));
         if (!image.data) return false;
         ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
         outW = uint32_t(image.width); outH = uint32_t(uint64_t(image.height) * h / 512);
@@ -262,6 +284,7 @@
     }
     static void findMenuPictures()
     {
+        if (rr_gfx::smallRam()) { RUNTIME_LOG("[menu] small RAM: 4:3 menu pictures" << std::endl); return; } // a wide picture is about 6 MB
         menuThumbs = readFile((menuDir() + "index.bin").c_str(), 1u << 16);
         if (menuThumbs.size() >= 192) rr_touch::menuPicture = menuPictureFor;
     }
@@ -301,9 +324,19 @@
         static const char *const about[2][3] = {
             {"This is a fan-made project, just for fun. It is not an official EA product.", "We do not support piracy. Bring your own disc (BYOD): play with your own legal copy of the game.", "Rumble Racing and all of its content belong to Electronic Arts."},
             {"Ini proyek penggemar yang dibuat untuk seru-seruan, bukan produk resmi EA.", "Kami tidak mendukung pembajakan. Gunakan salinan game asli milikmu sendiri (BYOD).", "Rumble Racing dan seluruh isinya adalah milik Electronic Arts."}};
+        // Kept inside the picture as shown (the 4:3 middle unless a wide one is up), shrinking the words until they clear the buttons.
+        // The game's own dark box is about 72% of the 4:3 picture (small phones show no wide one): the words stay inside it.
+        const bool wide = rr_touch::fresh(rr_touch::wideShown); const Rectangle pic = wide ? whole : screen;
+        const float w = 0.52f * H, h = 0.11f * H, gap = 0.06f * H, y = 0.82f * H, room = std::min(1.62f * H, (wide ? 0.84f : 0.66f) * pic.width);
+        if (!wide) { DrawRectangleGradientV(0, int(0.80f * H), int(W), int(0.08f * H) + 1, Color{0, 0, 0, 0}, BLACK); DrawRectangle(0, int(0.88f * H), int(W), int(0.12f * H) + 1, BLACK); } // the game's own button hints under ours
+        float size = 0.044f * H;
+        for (; size > 0.030f * H; size -= 0.002f * H)
+        {
+            float need = 0; for (const char *t : about[indo()]) need += wrap(t, size, room).size() * size * 1.27f + 0.014f * H;
+            if (0.44f * H + need <= y - 0.02f * H) break;
+        }
         float line = 0.44f * H;
-        for (const char *t : about[indo()]) { for (const auto &r : wrap(t, 0.044f * H, 1.62f * H)) { say(r.c_str(), W / 2, line, 0.044f * H, WHITE, true); line += 0.056f * H; } line += 0.014f * H; }
-        const float w = 0.52f * H, h = 0.11f * H, gap = 0.06f * H, y = 0.82f * H;
+        for (const char *t : about[indo()]) { for (const auto &r : wrap(t, size, room)) { say(r.c_str(), W / 2, line, size, WHITE, true); line += size * 1.27f; } line += 0.014f * H; }
         if (pill({W / 2 - w - gap / 2, y, w, h}, "Support", false)) { press.armed = false; OpenURL("https://sociabuzz.com/cholif28"); }
         if (pill({W / 2 + gap / 2, y, w, h}, indo() ? "Lanjut" : "Continue", true)) rr_touch::introGo = true;
         broad = 1; italic = false;
@@ -348,4 +381,114 @@
             if (pill({left, y, w, 0.12f * H}, row == 0 ? "Restart Race" : row == 1 ? "Show Replay" : series ? "Continue" : "Exit Race", row == 2)) ask(5, uint32_t(row), 0x40);
         broad = 1; italic = false;
         return true;
+    }
+    // Our settings over the front menus, laid out as the game's own lists (Game Options): words on the picture, values in
+    // grooves with silver arrows. Pages: the settings (graphics) and the controls, each opening smaller ones; Back goes up.
+    // Steering in three ways: the arrows, the PS2's way (the stunt button held and the stick leant, a tester's wish), or a tilt.
+    static void settingsList()
+    {
+        using namespace rr_gfx;
+        feel(); publish(0);
+        struct Row { std::string label, value; const char *help; int kind; std::function<void(int)> act; }; // kind 0 a page or a screen, 1 a value
+        std::vector<Row> rows;
+        const auto pick = [&](Id id, const char *help) {
+            const auto &o = kOption[id];
+            rows.push_back({spoken(o.label), spoken(o.names[get(id)]), help, 1, [id](int d) { const auto &o = kOption[id]; value[id] = (get(id) + d + o.count) % o.count; save(); }});
+        };
+        const auto page = [&](const char *label, const char *help, SetPage to) { rows.push_back({spoken(label), "", help, 0, [to](int) { setPage = to; press.armed = false; }}); };
+        const char *title = "Game Settings";
+        switch (setPage)
+        {
+        case spRoot:
+        {
+            const int now = preset();
+            rows.push_back({spoken("Preset"), spoken(now < 0 ? "Custom" : kPresetName[now]), "Graphics for your phone, from very low to ultra.", 1,
+                            [now](int d) { usePreset(now < 0 ? (d < 0 ? 0 : 3) : (now + d + kPresets) % kPresets); save(); }});
+            page("Display", "Resolution, screen shape and frame rate.", spDisplay);
+            page("Quality", "World detail and textures.", spQuality);
+            page("Effects", "Shadows, dust, glow and blur.", spEffects);
+            page("Controls", "Layout, steering, stunts and gamepad.", spControls);
+            pick(gLang, "The game's language.");
+            pick(gReport, "Send bug reports and crash logs.");
+            break;
+        }
+        case spDisplay: title = "Display";
+            pick(gRes, "Sharper costs more power."); pick(gScreen, "Wide fills the phone's screen."); pick(gFps, "30 FPS saves battery and heat."); pick(gCounter, "Shows the frame rate in a corner.");
+            break;
+        case spQuality: title = "Quality";
+            pick(gDetail, "How far and how much of the world is drawn."); pick(gHd, "Sharper pictures on the cars and roads."); pick(gAniso, "Keeps the road sharp in the distance.");
+            pick(gFilter, "Smooth or the PS2's square pixels."); pick(gFog, "The game's own haze in the distance.");
+            break;
+        case spEffects: title = "Effects";
+            pick(gShadow, ""); pick(gSkid, ""); pick(gDust, ""); pick(gGlow, ""); pick(gSun, ""); pick(gBlur, "");
+            break;
+        case spControls:
+        {
+            title = "Controls";
+            static constexpr const char *names[3] = {"Buttons", "PS2 style", "Gyro"};
+            const int now = controlPreset();
+            rows.push_back({spoken("Control preset"), spoken(now < 0 ? "Custom" : names[now]), "Buttons: arrows. PS2 style: hold stunt and lean the stick. Gyro: tilt the phone.", 1,
+                            [now](int d) { useControlPreset(now < 0 ? 0 : (now + d + 3) % 3); }});
+            rows.push_back({spoken("Layout"), "", "Move and size the buttons and the race screen.", 0, [](int) { editing = true; editorSample = true; fingers.clear(); press.armed = false; }});
+            page("Gameplay", "Steering, gyro and stunt help.", spGameplay);
+            rows.push_back({spoken("Gamepad"), "", "The buttons of a connected gamepad.", 0, [](int) { padPage = true; press.armed = false; }});
+            break;
+        }
+        case spGameplay: title = "Gameplay";
+            pick(gStick, "Arrows or an analog stick on the screen."); pick(gGyro, "Steer by tilting the phone."); pick(gTilt, "How strongly a tilt steers.");
+            pick(gEasyStunt, "A stunt let go halfway is finished for you."); pick(gStuntAssist, "Stunts done for you in the air.");
+            pick(gAutoSteer, "The car drives and steers itself; stunts and power-ups stay yours.");
+            break;
+        }
+        // Laid out as listMenu does on the picture: the whole width for a wide one, else the 4:3 middle.
+        const Rectangle pic = rr_touch::fresh(rr_touch::wideShown) ? whole : screen; const float L = pic.x, PW = pic.width;
+        const int n = int(rows.size());
+        const float rowH = std::min(0.094f * H, 0.60f * H / std::max(n, 1)), top = 0.545f * H - rowH * n / 2, x = L + 0.155f * PW, size = std::min(0.068f * H, rowH * 0.80f);
+        float wideName = 0; for (const auto &r : rows) if (r.kind == 1) wideName = std::max(wideName, wordWidth(r.label.c_str(), size));
+        const float right = L + 0.97f * PW, least = 0.42f * H, gapName = 0.05f * H;
+        float px = std::max(L + 0.475f * PW, x + wideName + gapName), nameSize = size;
+        if (px > right - least) { nameSize *= std::max(0.6f, (right - least - gapName - x) / std::max(wideName, 1.0f)); px = std::max(L + 0.475f * PW, std::min(right - least, x + wideName * nameSize / size + gapName)); }
+        const float pw = std::min(0.345f * PW, right - px);
+        focusPage(12000 + setPage);
+        static int shown = 0; static SetPage shownOn = spRoot; if (shownOn != setPage) { shownOn = setPage; shown = 0; }
+        say(spoken(title).c_str(), x - 0.02f * H, top - rowH * 0.75f, size * 0.9f, kYellow);
+        for (int line = 0; line < n; ++line)
+        {
+            const auto &r = rows[line]; const float y = top + rowH * (line + 0.5f);
+            const bool value = r.kind == 1;
+            const Rectangle name{x - 0.12f * H, y - rowH / 2, (value ? px - 0.02f * H : L + 0.60f * PW) - x + 0.12f * H, rowH}, box{px, y - rowH * 0.40f, pw, rowH * 0.80f}, area{px - 0.02f * H, y - rowH / 2, pw + 0.04f * H, rowH};
+            if (line == 0) focusFirst(name);
+            const bool on = held(name) || (value && fingerOn(area)) || focused(name);
+            if (on) { spark(x - 0.045f * H, y, 0.045f * H); shown = line; }
+            say(r.label.c_str(), x, y, value ? nameSize : size, on ? kYellow : WHITE);
+            if (value)
+            {
+                focusAdd(name, true);
+                const int turn = padTurn(name);
+                const Rectangle less{area.x, area.y, area.width * 0.4f, rowH}, more{area.x + area.width * 0.4f, area.y, area.width * 0.6f, rowH};
+                groove(box);
+                silverArrow(px + 0.06f * H, y, 0.062f * H, false, fingerOn(less)); silverArrow(px + pw - 0.06f * H, y, 0.062f * H, true, fingerOn(more));
+                float s = size * 0.88f; if (const float w = wordWidth(r.value.c_str(), s), room = pw - 0.22f * H; w > room) s *= room / w;
+                say(r.value.c_str(), px + pw / 2, y, s, on ? kYellow : WHITE, true);
+                if (tapped(less) || turn < 0) { shown = line; r.act(-1); return; }
+                if (tapped(more) || turn > 0 || clicked(name)) { shown = line; r.act(1); return; }
+            }
+            else
+            {
+                arrowhead(L + 0.60f * PW, y, 0.016f * H, true, on ? kYellow : WHITE); // more behind it
+                if (clicked(name)) { shown = line; r.act(0); return; }
+            }
+        }
+        if (shown >= 0 && shown < n && *rows[shown].help)
+        {
+            const std::string help = spoken(rows[shown].help); float hs = 0.044f * H;
+            if (const float w = wordWidth(help.c_str(), hs), room = PW - 0.50f * H; w > room && room > 0) hs *= room / w;
+            say(help.c_str(), L + 0.54f * PW, H - 0.095f * H, hs, kYellow, true);
+        }
+        if (backKnob())
+        {
+            if (setPage == setTop) frontSettings = false;
+            else setPage = setPage == spGameplay ? spControls : spRoot;
+            press.armed = false;
+        }
     }

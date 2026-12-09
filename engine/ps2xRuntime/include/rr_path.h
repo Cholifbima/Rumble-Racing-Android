@@ -17,6 +17,9 @@ namespace rr_path
         const std::string probe = std::string(kNew) + ".probe";
         FILE *f = std::fopen(probe.c_str(), "w"); if (!f) return false;
         std::fclose(f); std::remove(probe.c_str());
+        // Keep the menu pictures and save pictures out of the phone's gallery.
+        const std::string hide = std::string(kNew) + ".nomedia";
+        if (access(hide.c_str(), F_OK) != 0) if (FILE *h = std::fopen(hide.c_str(), "w")) std::fclose(h);
         return true;
     }
     inline bool pick() { visible = canUseVisible(); return visible; }

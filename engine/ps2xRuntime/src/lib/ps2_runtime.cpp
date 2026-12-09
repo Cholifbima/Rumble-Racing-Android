@@ -2876,8 +2876,7 @@ void PS2Runtime::run()
         if (android_display::sharedShown) // The frame's alpha channel is PS2 data, not transparency.
         {
             rlDrawRenderBatchActive(); rlDisableColorBlend(); rlColorMask(true, true, true, false);
-            if (dstWidth < screenWidth - 2 && !rr_hud::racing && rr_gfx::get(rr_gfx::gScreen) == 0) // loading pictures: no black sides
-                DrawTexturePro(frameTex, srcRect, Rectangle{0, 0, screenWidth, screenHeight}, Vector2{0, 0}, 0, Color{70, 70, 70, 255});
+            // A 4:3 frame keeps plain black sides (a dimmed stretched copy behind it read as a double picture).
             DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
             rlDrawRenderBatchActive(); rlColorMask(true, true, true, true); rlEnableColorBlend();
         }

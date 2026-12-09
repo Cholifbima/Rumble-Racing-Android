@@ -22,6 +22,8 @@
 #include <thread>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
+#include <deque>
 #endif
 
 namespace
@@ -67,6 +69,11 @@ namespace
                                              return;
                                          }
                                          char line[1024];
+                                         // local: the last lines are kept in a file (the app's own folder, no permission needed), so that
+                                         // when Android ends the game for memory the next start's automatic report carries them (prevlog.txt).
+                                         const std::string own = rr_path::kOld, last = own + "lastlog.txt";
+                                         std::rename(last.c_str(), (own + "prevlog.txt").c_str());
+                                         std::deque<std::string> kept; size_t keptBytes = 0; auto written = std::chrono::steady_clock::now();
                                          while (fgets(line, sizeof(line), reader))
                                          {
                                              size_t len = std::strlen(line);
@@ -75,6 +82,17 @@ namespace
                                                  line[len - 1] = '\0';
                                              }
                                              __android_log_write(ANDROID_LOG_INFO, "ps2x", line);
+                                             kept.emplace_back(line); keptBytes += kept.back().size() + 1;
+                                             while (keptBytes > 48000) { keptBytes -= kept.front().size() + 1; kept.pop_front(); }
+                                             if (const auto now = std::chrono::steady_clock::now(); now - written > std::chrono::seconds(2) || std::strstr(line, "[mem]"))
+                                             {
+                                                 written = now;
+                                                 if (FILE *f = std::fopen((last + ".new").c_str(), "w"))
+                                                 {
+                                                     for (const auto &k : kept) { std::fputs(k.c_str(), f); std::fputc(10, f); }
+                                                     std::fclose(f); std::rename((last + ".new").c_str(), last.c_str());
+                                                 }
+                                             }
                                          }
                                          fclose(reader);
                                          g_logcatPipeFds[0] = -1;

@@ -31,6 +31,8 @@ icons = {
     'horn': '<ellipse cx="17" cy="50" rx="15" ry="17"/><rect x="30" y="42" width="5" height="16" rx="2"/><path d="M37 44 Q56 43 68 20 Q70 17 73 18 L73 82 Q70 83 68 80 Q56 57 37 56 Z"/><g fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round"><path d="M82 50 L95 50"/><path d="M81 35 L92 27"/><path d="M81 65 L92 73"/></g>',
     'lock': '<path d="M33 48 L33 32 A17 17 0 0 1 67 32 L67 48" fill="none" stroke="#fff" stroke-width="10"/><rect x="22" y="46" width="56" height="44" rx="8"/><path fill="#000" d="M50 59 A6 6 0 0 1 53 70.2 L54.5 78 L45.5 78 L47 70.2 A6 6 0 0 1 50 59 Z"/>',
     'unlock': '<path d="M67 48 L67 30 A15.5 15.5 0 0 1 98 30 L98 34" transform="translate(-8 0)" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"/><g transform="translate(-10 0)"><rect x="22" y="46" width="56" height="44" rx="8"/><path fill="#000" d="M50 59 A6 6 0 0 1 53 70.2 L54.5 78 L45.5 78 L47 70.2 A6 6 0 0 1 50 59 Z"/></g>',
+    # auto steer: a steering wheel with an "A" cut in the hub (the atlas cell is drawn by the same shapes in PIL)
+    'auto': '<circle cx="50" cy="50" r="42"/><circle cx="50" cy="50" r="33" fill="#000"/><rect x="14" y="45.5" width="72" height="9"/><rect x="45.5" y="50" width="9" height="36"/><circle cx="50" cy="50" r="19"/><path fill="#000" d="M50 37 L62 63 L55.5 63 L53 57 L47 57 L44.5 63 L38 63 Z"/><path d="M50 46.5 L52 52 L48 52 Z"/>',
     'back': '<path d="M44 20 L14 47 L44 74 L44 57 Q70 55 84 78 Q80 39 44 37 Z"/>',
 }
 if __name__ == '__main__':

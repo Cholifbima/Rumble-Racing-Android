@@ -1972,9 +1972,9 @@ static void narrowHud(GSPrimitiveBatch &b, float wide)
     if (rr_touch::front.load(std::memory_order_relaxed) && b.vertices[0].z == 0)
     {
         if (rr_touch::menuPicture.load(std::memory_order_relaxed)) return; // replaced by a picture made for wide screens
-        // The picture keeps its shape on a wide screen: as wide as the screen, its top shown, the rest below the edge.
-        const float top = float(c.xyoffset.ofy >> 4);
-        for (int i = 0; i < b.vertexCount; ++i) b.vertices[i].y = top + (b.vertices[i].y - top) * wide;
+        // No picture made for wide screens: the 4:3 one keeps its shape in the middle, black beside it (blackSides), so nothing is cut off.
+        const float mid = float(c.xyoffset.ofx >> 4) + 256;
+        for (int i = 0; i < b.vertexCount; ++i) b.vertices[i].x = mid + (b.vertices[i].x - mid) / wide;
         return;
     }
     if (b.state.prim.type == GS_PRIM_TRIFAN) return; // the sun's glare: one fan over the whole screen
@@ -2006,6 +2006,32 @@ static void narrowHud(GSPrimitiveBatch &b, float wide)
             if (b.state.prim.type != GS_PRIM_SPRITE) return; // the track line: joined triangles, already in place
             fromX = toX = cx; fromY = toY = cy; s = std::clamp(m.s.load(), 0.7f, 1.4f); // a marker on the map: keep its spot
         }
+        // A stunt challenge draws its map at the game's own 4:3 place (box 0.05, 0.62, 0.25 x 0.25) whatever the box at 1EDC04 says
+        // (seen on the phone: the box placed, the map still low on the left): its pieces, line and markers, are moved here instead.
+        // The line's lowest ends reach below 0.88, where they were taken for the laps and carried up beside the times.
+        else if (!text && stuntEvent.load(std::memory_order_relaxed) && cx > 0.03f && cx < 0.32f && cy > 0.60f && cy < 0.95f && x1 - x0 < 140)
+        {
+            fade(m.a); fromX = 0.175f; fromY = 0.745f; toX = m.x; toY = m.y; s = m.s;
+            if (b.state.prim.type == GS_PRIM_SPRITE) // a marker: its spot moves with the map, its size as on a placed map
+                { fromX = cx; fromY = cy; toX = m.x + (cx - 0.175f) * m.s / wide; toY = m.y + (cy - 0.745f) * m.s; s = std::clamp(m.s.load(), 0.7f, 1.4f); }
+        }
+        // A stunt challenge also draws its power-up at the game's own place, whatever 1EDB7C says: the picture (and its flight
+        // there from the middle, about 0.5, 0.3) and the ring of dots around it, about x 0.87 to 0.98, y 0.17 to 0.33. Ours is drawn.
+        else if (!text && b.state.prim.tme && b.state.prim.type == GS_PRIM_SPRITE && stuntEvent.load(std::memory_order_relaxed) && cx > 0.45f && cy > 0.1f && cy < 0.45f)
+        {
+            for (int i = 0; i < b.vertexCount; ++i) b.vertices[i].a = 0;
+            if (!b.state.prim.abe) { b.state.prim.abe = true; b.state.context.alpha = 0x44; }
+            return;
+        }
+        // The red taunts in the middle ("Impressive...Not!") reach into the times' corner when long: their letters stay put.
+        // So do a stunt's blue name and points (102, 102, 255; y 0.16 to 0.26 seen on the phone), split before as "K   EREN".
+        else if (text && ((b.vertices[0].r > b.vertices[0].g * 3 / 2 + 16 && cx > 0.12f && cx < 0.36f)
+                          || (b.vertices[0].b > b.vertices[0].r * 2 && b.vertices[0].b > b.vertices[0].g * 2 && b.vertices[0].b > 128)
+                          || (stuntEvent.load(std::memory_order_relaxed) && cy > 0.12f)
+                          || (cx < 0.36f && cy < 0.3f && y1 - y0 > 11))) // in any race: a stunt's words (and shadows) are 12 to 19 high, the times' letters 8 or 9 // their black shadows too: a stunt challenge's time and score are one line at 0.05
+        {
+            if (static bool once = false; !once) { once = true; std::fprintf(stderr, "[hud] red letter left in place at %.2f %.2f%c", cx, cy, 10); }
+        }
         else if (cx < 0.36f && cy < 0.18f) e = eTimes;
         else if (cx < 0.31f && cy > 0.85f) e = eLaps;
         else if (cx > 0.72f && cy < 0.17f) e = ePosition;
@@ -2020,6 +2046,26 @@ static void narrowHud(GSPrimitiveBatch &b, float wide)
     }
 }
 
+// The bars beside a 4:3 menu picture: the parts of this strip's stretched place outside the middle, drawn black and untextured.
+static int blackSides(const GSPrimitiveBatch &b, float wide, GSPrimitiveBatch out[2])
+{
+    const auto &c = b.state.context;
+    if (c.frame.fbw != 8 || c.scissor.x1 < 500 || b.state.prim.type != GS_PRIM_SPRITE || b.vertexCount != 2 || rr_touch::menuPicture.load(std::memory_order_relaxed)) return 0;
+    const float ox = float(c.xyoffset.ofx >> 4), mid = ox + 256, half = 256 / wide;
+    const float x0 = std::min(b.vertices[0].x, b.vertices[1].x), x1 = std::max(b.vertices[0].x, b.vertices[1].x);
+    const float parts[2][2] = {{std::max(x0, ox), std::min(x1, mid - half)}, {std::max(x0, mid + half), std::min(x1, ox + 512)}};
+    int n = 0;
+    for (const auto &p : parts)
+    {
+        if (p[1] - p[0] < 0.5f) continue;
+        GSPrimitiveBatch &o = out[n++]; o = b;
+        o.state.prim.tme = 0; o.state.prim.abe = 0; o.state.prim.fge = 0;
+        o.vertices[0].x = p[0]; o.vertices[1].x = p[1];
+        for (int i = 0; i < 2; ++i) { o.vertices[i].r = o.vertices[i].g = o.vertices[i].b = 0; o.vertices[i].a = 128; }
+    }
+    return n;
+}
+
 void GS::submitDraw(const GSPrimitiveBatch &original)
 {
     const float wide = rr_touch::hud.load(std::memory_order_relaxed);
@@ -2028,11 +2074,15 @@ void GS::submitDraw(const GSPrimitiveBatch &original)
     if (piece && original.vertices[0].z >= 16777215) return;
     if (wide > 1.01f && original.vertexCount && (piece || original.vertices[0].z >= 16777215))
     {
-        GSPrimitiveBatch moved = original;
-        narrowHud(moved, wide);
-        if (!m_collectDraws) { m_backend->Submit(moved); return; }
-        m_drawBatch[m_drawBatchCount++] = moved;
-        if (m_drawBatchCount == m_drawBatch.size()) flushDrawBatch();
+        GSPrimitiveBatch moved[3]; int n = 0;
+        if (front && original.vertices[0].z == 0) n = blackSides(original, wide, moved);
+        moved[n] = original; narrowHud(moved[n], wide); ++n;
+        for (int i = 0; i < n; ++i)
+        {
+            if (!m_collectDraws) { m_backend->Submit(moved[i]); continue; }
+            m_drawBatch[m_drawBatchCount++] = moved[i];
+            if (m_drawBatchCount == m_drawBatch.size()) flushDrawBatch();
+        }
         return;
     }
     const GSPrimitiveBatch &batch = original;

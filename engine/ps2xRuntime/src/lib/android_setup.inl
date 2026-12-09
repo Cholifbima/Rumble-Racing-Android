@@ -216,6 +216,7 @@ namespace android_setup
         return true;
     }
     // A .rrpk (tools/rrpk.py): an already packed disc folder in one file, copied as it is.
+    // Names starting with '@' go beside the disc folder instead (the wide menu pictures: @menu/..).
     struct Entry { std::string name; uint64_t size; };
     static bool readArchive(FILE *f, std::vector<Entry> &out)
     {
@@ -244,7 +245,7 @@ namespace android_setup
         std::vector<uint8_t> buffer(1 << 20);
         for (const auto &e : all)
         {
-            const auto to = part / e.name; fs::create_directories(to.parent_path(), ec);
+            const auto to = e.name[0] == '@' ? fs::path(files) / e.name.substr(1) : part / e.name; fs::create_directories(to.parent_path(), ec);
             FILE *o = std::fopen(to.c_str(), "wb"); if (!o) { std::fclose(f); return "Cannot write. Is the storage full?"; }
             uint32_t crc = ~0u; bool ok = true;
             for (uint64_t left = e.size; left && ok;)

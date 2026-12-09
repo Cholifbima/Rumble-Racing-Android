@@ -83,6 +83,7 @@ else()
         GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(raylib)
+    target_compile_definitions(raylib PRIVATE SUPPORT_FILEFORMAT_JPG=1) # wide menu pictures ship as JPG
 
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
@@ -254,6 +255,21 @@ option(PS2X_ENABLE_FFMPEG "Enable FFmpeg-backed MPEG video decoding" ${PS2X_ENAB
 if(NOT PS2X_ENABLE_FFMPEG)
     message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
     add_library(ffmpeg INTERFACE)
+elseif(PS2X_IS_ANDROID)
+    # A small FFmpeg (mpeg2video and ipu decoders, swscale) built with the NDK as shared libraries; the APK carries them.
+    set(PS2X_FFMPEG_ANDROID_ROOT "" CACHE PATH "FFmpeg for Android: include/ and lib/ with libavcodec.so, libavutil.so, libswscale.so")
+    if(NOT EXISTS "${PS2X_FFMPEG_ANDROID_ROOT}/lib/libavcodec.so")
+        message(FATAL_ERROR "PS2X_FFMPEG_ANDROID_ROOT has no lib/libavcodec.so")
+    endif()
+    add_library(ffmpeg INTERFACE)
+    foreach(component IN ITEMS avcodec avutil swscale)
+        add_library(ffmpeg_${component} SHARED IMPORTED GLOBAL)
+        set_target_properties(ffmpeg_${component} PROPERTIES
+            IMPORTED_LOCATION "${PS2X_FFMPEG_ANDROID_ROOT}/lib/lib${component}.so"
+            IMPORTED_NO_SONAME FALSE
+            INTERFACE_INCLUDE_DIRECTORIES "${PS2X_FFMPEG_ANDROID_ROOT}/include")
+        target_link_libraries(ffmpeg INTERFACE ffmpeg_${component})
+    endforeach()
 elseif(WIN32)
     include(ExternalProject)
 

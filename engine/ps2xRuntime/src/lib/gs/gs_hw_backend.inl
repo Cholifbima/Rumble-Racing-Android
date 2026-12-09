@@ -17,6 +17,8 @@
 #include <condition_variable>
 #include <thread>
 #include <cstdio>
+#include <unistd.h>
+#include <algorithm>
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include "hw_share.inl"
@@ -112,7 +114,7 @@ class GSHwBackend final : public GSRasterBackend
     {
         RefCntAutoPtr<ITexture> tex;
         std::array<RefCntAutoPtr<IShaderResourceBinding>, 8> srb;
-        uint64_t used = 0;
+        uint64_t used = 0, bytes = 0;
         uint8_t amin = 0, amax = 255;
         bool wide = false; // a menu picture made for wide screens
     };
@@ -212,6 +214,17 @@ class GSHwBackend final : public GSRasterBackend
     uint32_t gpuCount = 0;
 #endif
     RefCntAutoPtr<IFence> fence;
+    // At most a few frames queued for the GPU: a weak one (PowerVR GE8320) fell behind the game without limit, each queued frame
+    // holding its upload memory, until Android ended the game (0.4 report: Vulkan host memory 4 MB per 65 ms up to 712 MB).
+    RefCntAutoPtr<IFence> paced; uint64_t paceSerial = 0, behindMost = 0, paceWaits = 0;
+    void Pace()
+    {
+        if (!paced) return;
+        static const uint64_t ahead = [] { const char *e = std::getenv("PS2_GPU_AHEAD"); return uint64_t(e && *e ? std::max(1, std::atoi(e)) : 2); }();
+        const uint64_t behind = paceSerial - std::min(paceSerial, paced->GetCompletedValue());
+        behindMost = std::max(behindMost, behind);
+        if (behind > ahead) { paced->Wait(paceSerial - ahead); ++paceWaits; }
+    }
     uint64_t serial = 0, lastShown = 0, lastDrawn = 0;
     uint32_t lastFbp = ~0u;
     std::vector<uint8_t> spare;
@@ -249,6 +262,13 @@ class GSHwBackend final : public GSRasterBackend
             sharing = !(share && *share == '0');
             ci.Features.DurationQueries = DEVICE_FEATURE_STATE_OPTIONAL;
             ci.Features.TimestampQueries = DEVICE_FEATURE_STATE_OPTIONAL;
+            if (rr_gfx::smallRam())
+            {
+                // Diligent keeps up to 256 MB of each memory kind after use; small phones get it back sooner.
+                ci.DeviceLocalMemoryPageSize = ci.HostVisibleMemoryPageSize = 4u << 20;
+                ci.DeviceLocalMemoryReserveSize = ci.HostVisibleMemoryReserveSize = 32u << 20;
+                __android_log_print(ANDROID_LOG_INFO, "ps2x", "[mem] small RAM: Vulkan pages 4 MB, kept 32 MB");
+            }
             static const char *const extensions[] = {"VK_EXT_queue_family_foreign", "VK_ANDROID_external_memory_android_hardware_buffer"};
             if (sharing) { ci.ppDeviceExtensionNames = extensions; ci.DeviceExtensionCount = 2; }
             factory->CreateDeviceAndContextsVk(ci, &device, &ctx);
@@ -289,6 +309,7 @@ class GSHwBackend final : public GSRasterBackend
         MakeSamplers();
         FenceDesc fd; fd.Name = "HW GS frames";
         device->CreateFence(fd, &fence);
+        fd.Name = "HW GS pacing"; device->CreateFence(fd, &paced);
 #if defined(__ANDROID__)
         hw_share::setDone([this] { return fence->GetCompletedValue(); });
 #endif
@@ -377,6 +398,7 @@ class GSHwBackend final : public GSRasterBackend
             levels.push_back(std::move(dst)); mw = nw; mh = nh;
         }
         d.MipLevels = uint32_t(levels.size());
+        t.bytes = 0; for (auto &l : levels) t.bytes += l.size() * 4;
         std::vector<TextureSubResData> sub;
         uint32_t row = w;
         for (auto &l : levels) { sub.push_back({l.data(), uint64_t(row) * 4}); row = std::max(row / 2, 1u); }
@@ -804,10 +826,45 @@ class GSHwBackend final : public GSRasterBackend
         keepAlive.push_back(e.image);
         return e.image.get();
     }
+    // Phones with little memory keep fewer pictures: Android closes the game when it grows past about a third of the RAM.
+    static uint64_t TextureBudget()
+    {
+        const uint64_t ram = uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE)) >> 20; // MB
+        return ram && ram < 3600 ? 64ull << 20 : ram && ram < 4600 ? 128ull << 20 : ram && ram < 6600 ? 256ull << 20 : 0;
+    }
+    const uint64_t budget = TextureBudget();
     void DropOldTextures()
     {
-        std::erase_if(textures, [&](auto &e) { return !e.second.image || e.second.used + 600 < presents; });
-        std::erase_if(images, [&](auto &i) { return !i.second || (i.second.use_count() == 1 && i.second->used + 180 < presents); });
+        const uint64_t keep = budget ? 120 : 600, keepImage = budget ? 60 : 180;
+        std::erase_if(textures, [&](auto &e) { return !e.second.image || e.second.used + keep < presents; });
+        std::erase_if(images, [&](auto &i) { return !i.second || (i.second.use_count() == 1 && i.second->used + keepImage < presents); });
+        uint64_t total = 0;
+        for (auto &[k, i] : images) total += i->bytes;
+        if (budget && total > budget)
+        {
+            // Oldest first, none drawn in the last half second.
+            std::vector<std::pair<uint64_t, decltype(textures)::iterator>> old;
+            for (auto it = textures.begin(); it != textures.end(); ++it) if (it->second.used + 30 <= presents) old.emplace_back(it->second.used, it);
+            std::sort(old.begin(), old.end(), [](auto &a, auto &b) { return a.first < b.first; });
+            uint64_t freed = 0;
+            for (auto &[used, it] : old)
+            {
+                if (total - freed <= budget * 3 / 4) break;
+                if (it->second.image.use_count() == 2) freed += it->second.image->bytes; // only this entry and the image list hold it
+                textures.erase(it);
+            }
+            std::erase_if(images, [&](auto &i) { return i.second.use_count() == 1 && i.second->used + 30 <= presents; });
+            total = 0; for (auto &[k, i] : images) total += i->bytes;
+        }
+        if (presents % (rr_gfx::smallRam() ? 300 : 600) == 0) // (called every 300 presents) more often on a small phone: Android may end the game within seconds
+        {
+            long pages = 0, resident = 0;
+            if (FILE *f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0; std::fclose(f); }
+            std::fprintf(stderr, "[mem] rss %ld MB, pictures %zu (%llu MB, limit %llu MB), targets %zu, depths %zu, gpu behind %llu (waits %llu)%c", resident * long(sysconf(_SC_PAGESIZE)) >> 20,
+                images.size(), (unsigned long long)(total >> 20), (unsigned long long)(budget >> 20), targets.size(), depths.size(),
+                (unsigned long long)behindMost, (unsigned long long)paceWaits, 10);
+            behindMost = 0; paceWaits = 0;
+        }
     }
 
     // ---- command building --------------------------------------------
@@ -1442,10 +1499,12 @@ public:
                 break;
             }
         EndGpuTimer();
+        if (paced) ctx->EnqueueSignal(paced, ++paceSerial);
         ctx->Flush();
         ctx->FinishFrame();
         BeginGpuTimer();
         device->ReleaseStaleResources();
+        Pace();
         if (presents % 300 == 0)
             DropOldTextures();
         if (sent) hw_share::submit(sent->frame, sent->serial);
@@ -1530,9 +1589,11 @@ public:
                     lastDrawn = t->drawn; lastFbp = f.fbp;
                     break;
                 }
+        if (paced) ctx->EnqueueSignal(paced, ++paceSerial);
         ctx->Flush();
         ctx->FinishFrame();
         device->ReleaseStaleResources();
+        Pace();
         if (presents % 300 == 0)
             DropOldTextures();
         const uint64_t done = fence->GetCompletedValue();

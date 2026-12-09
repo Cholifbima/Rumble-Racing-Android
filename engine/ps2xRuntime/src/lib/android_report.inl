@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "0.3";
+    static constexpr const char *kVersion = "0.4";
     static constexpr const char *kReportServer = "https://rumble-reports.potatorecomp.workers.dev"; // https address of web/reports; empty: reports stay in files/reports
     static bool reportPage = false, reportWanted = false; static double reportSince = 0; static std::string reportText, reportTrack;
     static Texture2D reportPicture{};
@@ -141,7 +141,10 @@
                 + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")") + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform"))
                 + ",\"ends\":" + jsonText(j.text(j.call(x, "toString", "()Ljava/lang/String;"))) + ",\"crash\":" + jsonText(trace.empty() ? output("logcat -b crash -d -v time 2>/dev/null", 30000) : trace);
             std::string settings; for (const char *f : {"graphics.cfg", "rumble.cfg"}) settings += std::string("[") + f + "]\n" + fileText(f) + "\n";
-            s += ",\"settings\":" + jsonText(settings) + "}";
+            s += ",\"settings\":" + jsonText(settings);
+            // The game's last lines before this end (kept by main.cpp's log reader): only for the newest end, the one just before this start.
+            if (static bool given = false; !given && i == 0) { given = true; const auto d = readFile((std::string(rr_path::kOld) + "prevlog.txt").c_str(), 60000); s += ",\"log\":" + jsonText({d.begin(), d.end()}); }
+            s += "}";
             std::vector<uint8_t> body{'R', 'R', 'B', '1'}; const auto size = uint32_t(s.size()); for (int b = 0; b < 4; ++b) body.push_back(uint8_t(size >> 8 * b));
             body.insert(body.end(), s.begin(), s.end());
             writeFile(dir + std::to_string(when / 1000) + "-auto.rpt", body.data(), body.size());

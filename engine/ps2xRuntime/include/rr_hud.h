@@ -3,7 +3,7 @@
 #include <atomic>
 namespace rr_hud
 {
-    enum Element { eTimes, eLaps, ePosition, eGap, eGauge, eMap, eSteer, eDrift, eBrake, eStunt, eSkill1, eSkill2, ePause, eGas, eRear, eEffects, eReset, eCamera, eHorn, eCount };
+    enum Element { eTimes, eLaps, ePosition, eGap, eGauge, eMap, eSteer, eDrift, eBrake, eStunt, eSkill1, eSkill2, ePause, eGas, eRear, eEffects, eReset, eCamera, eHorn, eAuto, eCount };
     struct Base { const char *name; float x, y, s; float w, h; }; // default centre (part of the screen), scale; size in screen heights
     // The owner's own layout (open test 0.3), opacity 0.82.
     inline constexpr Base kBase[eCount] = {
@@ -13,12 +13,13 @@ namespace rr_hud
         {"Stunt", 0.7146f, 0.4982f, 0.80f, 0.36f, 0.36f}, {"Skill 1", 0.9268f, 0.2994f, 1, 0.17f, 0.17f}, {"Skill 2", 0.8163f, 0.2975f, 1, 0.17f, 0.17f},
         {"Pause", 0.9538f, 0.0894f, 1, 0.11f, 0.11f}, {"Gas", 0.9172f, 0.8389f, 1, 0.28f, 0.28f}, {"Rear view", 0.0968f, 0.4268f, 1, 0.13f, 0.13f},
         {"Active effects", 0.7751f, 0.1126f, 1, 0.12f, 0.12f}, {"Reset car", 0.4630f, 0.8100f, 1, 0.12f, 0.12f}, {"Change camera", 0.5370f, 0.8100f, 1, 0.12f, 0.12f},
-        {"Horn", 0.9553f, 0.5212f, 1, 0.14f, 0.14f}};
+        {"Horn", 0.9553f, 0.5212f, 1, 0.14f, 0.14f}, {"Auto steer", 0.0968f, 0.5750f, 1, 0.13f, 0.13f}};
     struct Place { std::atomic<float> x{0}, y{0}, s{1}, a{1}; }; // a = opacity
     inline Place place[eCount];
     inline void reset(int e) { place[e].x = kBase[e].x; place[e].y = kBase[e].y; place[e].s = kBase[e].s; place[e].a = 0.82f; }
     inline const bool ready = [] { for (int e = 0; e < eCount; ++e) reset(e); return true; }();
     inline std::atomic<bool> racing{false};
+    inline std::atomic<bool> stuntEvent{false}; // a stunt challenge: its map ignores the box at 1EDC04 and sits at the 4:3 default
     // Original middle of each flat piece, in parts of the 4:3 frame.
     struct Middle { float x, y; };
     inline constexpr Middle kMiddle[5] = {{0.172f, 0.112f}, {0.082f, 0.908f}, {0.918f, 0.094f}, {0.5f, 0.910f}, {0.850f, 0.810f}};

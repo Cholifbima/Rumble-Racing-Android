@@ -9,9 +9,11 @@
 #if defined(__ANDROID__)
 #include "rr_path.h"
 #endif
+#include <unistd.h>
+#include <cstdint>
 namespace rr_gfx
 {
-    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gCount };
+    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gEasyStunt, gStuntAssist, gStick, gAutoSteer, gCount };
     struct Option { const char *key, *label; int count, first; const char *names[6]; };
     // Defaults: the owner's own settings for the open test (gyro and bug reports stay off until the player turns them on).
     inline constexpr Option kOption[gCount] = {
@@ -34,7 +36,11 @@ namespace rr_gfx
         {"gyro", "Gyro steering", 2, 0, {"Off", "On"}},
         {"gyro_sensitivity", "Gyro sensitivity", 5, 2, {"Very low", "Low", "Medium", "High", "Very high"}},
         {"bug_reports", "Bug reports", 2, 0, {"Off", "On"}},
-        {"bug_reports_asked", "", 2, 0, {"No", "Yes"}}};
+        {"bug_reports_asked", "", 2, 0, {"No", "Yes"}},
+        {"easy_stunts", "Easy stunts", 2, 0, {"Off", "On"}},
+        {"stunt_assist", "Stunt assist", 2, 0, {"Off", "On"}},
+        {"steer_stick", "Steering", 2, 0, {"Arrows", "Analog stick"}},
+        {"auto_steer", "Auto steer", 2, 0, {"Off", "On"}}};
     struct Scale { unsigned x, y; };
     inline constexpr Scale kScale[6] = {{1, 1}, {2, 2}, {3, 2}, {3, 3}, {4, 3}, {5, 4}};
     // Everything a preset decides; the screen shape, the fps limit and the counter stay the player's.
@@ -53,6 +59,12 @@ namespace rr_gfx
 #define RR_GFX_FILE kFile
 #endif
     inline std::atomic<int> value[gCount];
+    // Under about 4.6 GB the game runs lean: Vulkan gives memory back sooner, fewer pictures stay, no wide menu pictures.
+    inline bool smallRam()
+    {
+        static const bool small = [] { if (const char *e = std::getenv("PS2_SMALL_RAM")) return *e == '1'; const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE); return pages > 0 && size > 0 && (uint64_t(pages) * uint64_t(size) >> 20) < 4600; }();
+        return small;
+    }
     inline std::atomic<bool> fresh{false}; // no settings file yet: the first start picks them from the phone
     inline void load()
     {

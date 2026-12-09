@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <ctime>
 #include <map>
+#include <random>
+#include <vector>
 #include <jni.h>
 #include <android/sensor.h>
 #include <sys/system_properties.h>
@@ -264,7 +266,7 @@ namespace android_touch
         }
     }
     // ---- our own race buttons
-    enum Icon { iDrift, iBrake, iStunt, iGas, iPause, iLeft, iBack, iDisc, iRing, iRear, iLock, iUnlock, iReset, iCamera, iHorn };
+    enum Icon { iDrift, iBrake, iStunt, iGas, iPause, iLeft, iBack, iDisc, iRing, iRear, iLock, iUnlock, iReset, iCamera, iHorn, iAuto };
     static Texture2D icons{};
     static void icon(Icon i, float cx, float cy, float size, Color c, bool mirror = false)
     {
@@ -283,15 +285,27 @@ namespace android_touch
     }
     static void button(Icon i, float cx, float cy, float size, float lit, float part = 0.70f, bool mirror = false)
     {
-        constexpr Color yellow{255, 212, 0, 255}; // the game's own menu highlight
-        icon(iDisc, cx, cy, size, Color{12, 14, 20, 120});
-        if (lit > 0) icon(iDisc, cx, cy, size, Color{yellow.r, yellow.g, yellow.b, uint8_t(255 * std::min(lit, 1.0f))});
-        icon(iRing, cx, cy, size, lit > 0.5f ? yellow : Color{255, 255, 255, 190});
-        icon(i, cx, cy, size * part, lit > 0.5f ? Color{16, 16, 16, 255} : Color{255, 255, 255, 235}, mirror);
+        // Pressed: it glows (a tester's wish, like racing games' HUDs) instead of filling yellow.
+        const float l = std::clamp(lit, 0.0f, 1.0f); const uint8_t k = uint8_t(255 * l);
+        if (l > 0)
+        {
+            BeginBlendMode(BLEND_ADDITIVE);
+            DrawCircleGradient(int(cx), int(cy), size * 0.66f, dim(Color{90, 170, 255, uint8_t(170 * l)}), Color{0, 0, 0, 0});
+            EndBlendMode();
+        }
+        icon(iDisc, cx, cy, size, Color{12, 14, 20, uint8_t(120 + 50 * l)});
+        icon(iRing, cx, cy, size, l > 0 ? Color{uint8_t(255 - 55 * l), 235, 255, uint8_t(190 + 65 * l)} : Color{255, 255, 255, 190});
+        icon(i, cx, cy, size * part, Color{255, 255, 255, uint8_t(235 + 20 * l)}, mirror);
+        if (l > 0)
+        {
+            BeginBlendMode(BLEND_ADDITIVE);
+            icon(iRing, cx, cy, size * 1.05f, Color{80, 160, 255, k}); icon(i, cx, cy, size * part * 1.04f, Color{90, 170, 255, uint8_t(150 * l)}, mirror);
+            EndBlendMode();
+        }
     }
 
     // ---- what the game is doing ---------------------------------------------
-    struct Game { bool racing = false, paused = false; uint32_t clock = 0; uint8_t held[2]{0xff, 0xff}; float left[2]{}; struct { uint8_t kind; float left; } work[4]{}; int works = 0; float speed = 0, airTime = 0, height = 0, airLeft = 0; bool wheels = true; uint32_t masks[13]{}; };
+    struct Game { bool racing = false, paused = false; uint32_t clock = 0; uint8_t held[2]{0xff, 0xff}; float left[2]{}; struct { uint8_t kind; float left; int count; } work[4]{}; int works = 0; float speed = 0, airTime = 0, height = 0, airLeft = 0; bool wheels = true; uint32_t masks[13]{}; };
     static uint8_t *ram = nullptr;
     template <typename T> static T peek(uint32_t at)
     {
@@ -316,7 +330,13 @@ namespace android_touch
             if (g.held[i] <= 11) g.left[i] = std::clamp(float(peek<int32_t>(car + 0x124 + i * 4)) / float(std::max(1, peek<int32_t>(0x1eb7e4 + g.held[i] * 12))), 0.0f, 1.0f);
         for (int i = 0; g.racing && i < std::min<int>(peek<uint8_t>(car + 0x136), 4); ++i)
             if (const uint8_t kind = peek<uint8_t>(car + 0x138 + i * 8); kind <= 11)
-                g.work[g.works++] = {kind, std::clamp(float(peek<int32_t>(car + 0x13c + i * 8)) / float(std::max(1, peek<int32_t>(0x1eb7e0 + kind * 12))), 0.0f, 1.0f)};
+            {
+                // More than one whole time left: the same power-up stacked (a stunt can give 2 boosts). Shown as 2x, 3x beside the
+                // icon (the PS2 writes the number), the ring timing the one at work.
+                const float whole = float(peek<int32_t>(car + 0x13c + i * 8)) / float(std::max(1, peek<int32_t>(0x1eb7e0 + kind * 12)));
+                const int count = std::max(1, int(std::ceil(whole - 0.1f))); // a stunt adds part of one (seen: 1.4, 1.7, 2.0, 2.2); 1.08 is still one
+                g.work[g.works++] = {kind, std::clamp(whole - float(count - 1), 0.0f, 1.0f), count};
+            }
         return g;
     }
     static const Picture *skillPicture(uint8_t kind)
@@ -328,7 +348,7 @@ namespace android_touch
     }
 
     // ---- fingers -------------------------------------------------------------
-    enum Role { kNone, kDead, kSteer, kDrift, kBrake, kStunt, kGas, kSkill1, kSkill2, kPause, kRear, kLook, kReset, kCamera, kHorn, kRoles };
+    enum Role { kNone, kDead, kSteer, kDrift, kBrake, kStunt, kGas, kSkill1, kSkill2, kPause, kRear, kLook, kReset, kCamera, kHorn, kAuto, kRoles };
     struct Finger { int id; Role role; Vector2 start, now; double since; bool seen; int kind = -1; };
     static std::vector<Finger> fingers;
     static float H = 1080, W = 2400;
@@ -358,8 +378,56 @@ namespace android_touch
         const char *r = reinterpret_cast<const char *>(glGetString(GL_RENDERER)); const std::string gpu = r ? r : "";
         const long memory = long(sysconf(_SC_PHYS_PAGES) / 256);
         const int tier = phoneTier(gpu, memory);
+        if (tier <= 0) rr_gfx::value[rr_gfx::gFps] = 1; // the weakest (a PowerVR GE8320 with 3 GB) start at 30 FPS: half the GPU work and memory
         rr_gfx::choose(tier);
         RUNTIME_LOG("[gfx] first start: " << gpu << ", " << memory << " MB -> tier " << tier << std::endl);
+    }
+    // Auto steer (option): the car follows the game's own racing line, the path its drivers use (from an AI driver's brain,
+    // car+158, path at +10: nodes of 32 bytes, x y z at +4, the next node in the low half of +14, the count in the high half
+    // of the first word; seen on the phone, True Grits: 425 nodes). It aims a little way ahead along the line; stunts,
+    // power-ups and the brake stay the player's, and a steering hand takes over until it has been still for 1.5 s.
+    struct AutoSteer { uint32_t path = 0, node = ~0u; float x = 0, z = 0, speed = 0; double handsOn = -10; bool engaged = true; }; // engaged: the HUD button's on/off
+    static AutoSteer autoSteer;
+    static bool autoSteerAim(float &out, double t)
+    {
+        auto &s = autoSteer;
+        const auto inRam = [](uint32_t a) { return a >= 0x100000 && a < 0x1fff000; };
+        const uint32_t me = peek<uint32_t>(0x1f22a0), ai = peek<uint32_t>(0x1f2868);
+        if (!inRam(me) || !inRam(ai)) return false;
+        const uint32_t brain = peek<uint32_t>(ai + 0x158); if (!inRam(brain)) return false;
+        const uint32_t path = peek<uint32_t>(brain + 0x10); if (!inRam(path)) return false;
+        const uint32_t count = peek<uint32_t>(path) >> 16; if (count < 8 || count > 4000) return false;
+        const auto nx = [&](uint32_t i) { return peek<float>(path + i * 32 + 4); };
+        const auto nz = [&](uint32_t i) { return peek<float>(path + i * 32 + 12); };
+        const auto next = [&](uint32_t i) { const uint32_t n = peek<uint16_t>(path + i * 32 + 0x14); return n < count ? n : (i + 1) % count; };
+        const float x = peek<float>(me + 0x40), z = peek<float>(me + 0x48);
+        const auto far = [&](uint32_t i) { const float dx = nx(i) - x, dz = nz(i) - z; return dx * dx + dz * dz; };
+        const float vx = x - s.x, vz = z - s.z; s.x = x; s.z = z;
+        const float step = std::sqrt(vx * vx + vz * vz);
+        if (step > 20) { s.node = ~0u; return false; } // a reset or a new race: the car jumped
+        s.speed += (step * 60 - s.speed) * 0.1f;
+        if (path != s.path || s.node >= count || far(s.node) > 45 * 45)
+        {
+            s.path = path; s.node = 0;
+            for (uint32_t i = 1; i < count; ++i) if (far(i) < far(s.node)) s.node = i;
+        }
+        for (int k = 0; k < 12; ++k) { const uint32_t n = next(s.node); if (far(n) < far(s.node)) s.node = n; else break; }
+        // The point ahead: further at speed (units a second; a race car does about 60).
+        float look = 9 + s.speed * 0.35f, gone = 0; uint32_t i = s.node, j = next(i);
+        for (int k = 0; k < 40 && gone < look; ++k) { gone += std::hypot(nx(j) - nx(i), nz(j) - nz(i)); i = j; j = next(j); }
+        const float tx = nx(i) - x, tz = nz(i) - z;
+        // The car's heading: where it is moving, or while slow the orientation (1F1CA8, the same matrix the stunt assist reads).
+        float hx = vx, hz = vz;
+        if (step < 0.05f)
+        {
+            const uint32_t o = peek<uint32_t>(0x1f1ca8); if (!inRam(o)) return false;
+            hx = peek<float>(o + 2 * 16 + 0); hz = peek<float>(o + 2 * 16 + 8);
+        }
+        float err = std::atan2(tx, tz) - std::atan2(hx, hz);
+        while (err > PI) err -= 2 * PI; while (err < -PI) err += 2 * PI;
+        static const float sign = [] { const char *e = std::getenv("PS2_AUTOSTEER_SIGN"); return e && *e == '+' ? 1.0f : -1.0f; }(); // the game's x runs the other way: seen on the phone, a right turn grew the error
+        out = std::clamp(sign * err * 2.2f, -1.0f, 1.0f);
+        return true;
     }
     static bool invertX = false; // free camera
     static bool autoGas = false; // layout.cfg auto_gas=1: gas by itself; brake to a stop = parked, double tap gas = go again
@@ -414,23 +482,35 @@ namespace android_touch
     {
         const double t = GetTime();
         // The stunt pad is there only in the air. The game itself wants 0.1 s and 0.25 of height.
-        if (race.air ? g.wheels || g.height < 0.25f : !g.wheels && g.airTime > 0.2f && g.height > 0.4f)
+        // A real jump shows itself at takeoff: the time left in the air (from the climb speed) is long,
+        // so the pad comes out at once; a bump has little left and waits for the plain rule.
+        const bool easy = rr_gfx::get(rr_gfx::gEasyStunt);
+        const bool jump = g.airTime > 0.03f && g.airLeft > (easy ? 0.45f : 0.6f);
+        if (race.air ? g.wheels || (g.height < 0.25f && g.airLeft < 0.2f)
+                     : !g.wheels && (jump || (g.airTime > (easy ? 0.1f : 0.2f) && g.height > (easy ? 0.25f : 0.4f))))
         {
             race.air = !race.air; race.airSince = t; race.both = false;
+            if (std::getenv("PS2_TOUCH_LOG"))
+                RUNTIME_LOG("[touch] stunt pad " << (race.air ? "out" : "in") << " time=" << g.airTime << " left=" << g.airLeft << " height=" << g.height << " jump=" << jump << std::endl);
         }
         const Button buttons[] = {
             at(kDrift, rr_hud::eDrift, true), at(kGas, rr_hud::eGas, !autoGas || race.parked), at(kRear, rr_hud::eRear, true), at(kBrake, rr_hud::eBrake, true), at(kStunt, rr_hud::eStunt, true),
             at(kSkill1, rr_hud::eSkill1, g.held[0] != 0xff), at(kSkill2, rr_hud::eSkill2, g.held[1] != 0xff), at(kPause, rr_hud::ePause, true),
-            at(kReset, rr_hud::eReset, true), at(kCamera, rr_hud::eCamera, true), at(kHorn, rr_hud::eHorn, true)};
+            at(kReset, rr_hud::eReset, true), at(kCamera, rr_hud::eCamera, true), at(kHorn, rr_hud::eHorn, true), at(kAuto, rr_hud::eAuto, rr_gfx::get(rr_gfx::gAutoSteer) != 0)};
         const auto &pad = rr_hud::place[rr_hud::eSteer]; const float padX = pad.x * W, padY = pad.y * H, padS = pad.s * H;
+        // Analog stick (option): one thumb steers and, while the stunt button is held in the air, picks the stunt way, as on the PS2.
+        // A thumb landing on the stick's ring uses its middle; anywhere else on the left the stick starts under the thumb.
+        const bool analog = rr_gfx::get(rr_gfx::gStick) && !padMode, ring = 0.12f * padS;
+        const auto stickMiddle = [&](const Finger &f) { return std::hypot(f.start.x - padX, f.start.y - padY) < ring * 1.5f ? Vector2{padX, padY} : f.start; };
         track([&](Vector2 p) {
             const Button *best = nullptr; float reach = 1.35f;
             for (const auto &b : buttons)
                 if (b.on)
-                    if (const float d = std::hypot(p.x - b.x, p.y - b.y) / (b.size * 0.5f); d < reach && (b.role != kStunt || d < 1.1f)) { reach = d; best = &b; }
+                    if (const float d = std::hypot(p.x - b.x, p.y - b.y) / (b.size * 0.5f); d < reach && (b.role != kStunt || d < (easy ? 1.9f : 1.1f))) { reach = d; best = &b; }
             Role role = best ? best->role : std::abs(p.x - padX) < 0.25f * padS && std::abs(p.y - padY) < 0.16f * padS ? kSteer : p.x < W * 0.42f && p.y > H * 0.22f ? kSteer : kLook;
             if (role == kPause || role == kReset || role == kCamera) race.pulse[role] = t + 0.12;
             if (role == kRear) race.rear = !race.rear;
+            if (role == kAuto) { autoSteer.engaged = !autoSteer.engaged; autoSteer.handsOn = -10; }
             if (role == kGas) race.gasLock = false; // any touch unlocks; the finger itself still gives gas
             if (role == kGas) { if (t - race.lastGas < 0.4) race.parked = false; race.lastGas = t; }
             return role;
@@ -439,7 +519,9 @@ namespace android_touch
         // keeps its place for the next jump. In the air a steering or camera finger that slides onto it joins too.
         if (race.air)
             for (auto &f : fingers)
-                if (const Button b = at(kStunt, rr_hud::eStunt, true); f.seen && (f.role == kLook || f.role == kSteer || f.role == kDead) && std::hypot(f.now.x - b.x, f.now.y - b.y) < b.size * 0.5f)
+                if (const Button b = at(kStunt, rr_hud::eStunt, true); f.seen && (f.role == kLook || (f.role == kSteer && !analog) || f.role == kDead) &&
+                    (std::hypot(f.now.x - b.x, f.now.y - b.y) < b.size * (easy ? 0.95f : 0.5f) ||
+                     (f.role == kLook && f.since >= race.airSince && std::hypot(f.start.x - b.x, f.start.y - b.y) < b.size * 1.6f))) // landed beside it: not the camera
                     { f.role = kStunt; f.kind = -1; }
         for (auto &f : fingers) // which side of the pad's middle
             if (f.role == kStunt && f.kind < 0)
@@ -502,11 +584,23 @@ namespace android_touch
         {
             const bool arrows = std::abs(steer->start.x - padX) < 0.27f * padS && std::abs(steer->start.y - padY) < 0.20f * padS;
 // An arrow is a full turn, like the d-pad; the drag is analog.
-            if (arrows) { const float d = (steer->now.x - padX) / padS; lx = std::abs(d) < 0.015f ? 0.0f : d < 0 ? -1.0f : 1.0f; }
+            if (analog)
+            {
+                const Vector2 m = stickMiddle(*steer); const float d = (steer->now.x - m.x) / ring;
+                lx = std::abs(d) < 0.08f ? 0.0f : std::clamp(d, -1.0f, 1.0f);
+            }
+            else if (arrows) { const float d = (steer->now.x - padX) / padS; lx = std::abs(d) < 0.015f ? 0.0f : d < 0 ? -1.0f : 1.0f; }
             else lx = std::clamp((steer->now.x - steer->start.x) / (0.11f * padS), -1.0f, 1.0f);
         }
-        else if (!padStunt) { lx = padX2; if (lx == 0) lx = gyro::steer(); }
+        else if (!padStunt) { lx = padX2; if (lx == 0 && !stunt) lx = gyro::steer(padMode); } // the tilt does not fight the stunt
+        const bool autoOn = rr_gfx::get(rr_gfx::gAutoSteer) && autoSteer.engaged && rr_hud::racing;
+        if (autoOn)
+        {
+            if (std::abs(lx) > 0.12f || stunt || padStunt) autoSteer.handsOn = t; // the player steers: hands off for now
+            if (float a; !race.air && t - autoSteer.handsOn > 1.5 && autoSteerAim(a, t)) lx = a;
+        }
         if (down[kBrake]) press(5);
+        else if (autoOn && g.clock >= 3600) press(3); // after the countdown
         else if (!autoGas || race.parked ? down[kGas] || (race.gasLock && !down[kDrift]) : g.clock >= 3600) press(3);
         if (down[kDrift]) press(4);
         bool aiming = false, backward = false;
@@ -523,18 +617,121 @@ namespace android_touch
         if (race.air && g.airTime + g.airLeft > 2.2f && g.airLeft > 1.6f) race.both = true;
         else if (!stunt && !padStunt) race.both = false;
         int roll = 0, flip = 0;
+        // Stunt assist (off by default): on a jump long enough it spins the car one way, one whole turn at a time.
+        // One axis only: a roll changed into a flip before the roll is round turns the car across its path (wrong way).
+        // Measured on the phone (60 and 30 FPS alike): a roll turns about 360 degrees a second; a forward flip starts slow
+        // and needs 1.25 to 1.4 s for a whole turn. Let go, the car keeps the angle it has, so the button is held until the
+        // car's own orientation (1F1CA8) has truly gone round, and a turn starts only if it can end before the wheels touch.
+        struct Assist { bool done = false; double start = 0; int turns = 0, want = 0; int8_t roll = 0, flip = 0; float len = 0, spun = 0, last[9]{}; };
+        static Assist helper; bool assisting = false;
+        static constexpr float kSettle = 0.35f; // free air left after the last turn
+        const auto facing = [](float m[9]) {
+            const uint32_t o = peek<uint32_t>(0x1f1ca8); if (o < 0x100000 || o >= 0x1fff000) return false;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) m[r * 3 + c] = peek<float>(o + r * 16 + c * 4);
+            return true;
+        };
+        if (!race.air) helper = {};
+        else if (stunt || padStunt)
+        {
+            if (helper.want && !helper.done) RUNTIME_LOG("[touch] stunt assist: the player took over" << std::endl);
+            helper.done = true;
+        }
+        else if (rr_gfx::get(rr_gfx::gStuntAssist) && !helper.done && !helper.want && g.airTime > 0.1f && g.height > 0.25f)
+        {
+            static std::mt19937 dice{std::random_device{}()};
+            const float room = g.airLeft - kSettle;
+            const int rolls = std::min(3, int(room / 1.05f)), flips = std::min(2, int(room / 1.4f));
+            if (rolls < 1 || !facing(helper.last)) helper.done = true;
+            else
+            {
+                const bool flipIt = flips >= 1 && dice() % 3 == 0; // a forward flip now and then, a roll most times
+                helper.roll = flipIt ? 0 : (dice() & 1 ? 1 : -1); helper.flip = flipIt ? -1 : 0; helper.len = flipIt ? 1.4f : 1.05f;
+                const int most = flipIt ? flips : rolls; helper.want = 1 + int(dice() % most); if (helper.want < most && dice() & 1) helper.want = most;
+                helper.start = t; helper.turns = 0; helper.spun = 0;
+                RUNTIME_LOG("[touch] stunt assist: " << helper.want << (flipIt ? " flip" : " roll") << " side " << int(helper.roll) << ", air left " << g.airLeft << std::endl);
+            }
+        }
+        if (helper.want && !helper.done)
+        {
+            if (float m[9]; facing(m))
+            {
+                float trace = 0; for (int i = 0; i < 9; ++i) trace += helper.last[i] * m[i];
+                helper.spun += std::acos(std::clamp((trace - 1) * 0.5f, -1.0f, 1.0f)) * RAD2DEG; std::copy(m, m + 9, helper.last);
+            }
+            const int turn = int((helper.spun + 8) / 360); // a whole turn, give or take a few degrees
+            if (turn > helper.turns)
+            {
+                helper.turns = turn;
+                if (turn >= helper.want || g.airLeft < helper.len + kSettle) { helper.done = true; RUNTIME_LOG("[touch] stunt assist: done after " << turn << " in " << float(t - helper.start) << " s, air left " << g.airLeft << std::endl); }
+            }
+            else if (t - helper.start > helper.len * (helper.turns + 1) * 1.6f) { helper.done = true; RUNTIME_LOG("[touch] stunt assist: stuck, let go" << std::endl); }
+            if (!helper.done) { roll = helper.roll; flip = helper.flip; assisting = true; press(10); }
+        }
+        static int keptRoll = 0, keptFlip = 0; // the stunt way being held
         if (stunt || padStunt)
         {
             press(10);
-            const float x = stunt ? stunt->now.x - stunt->start.x : padX2 * 0.1f * H, y = stunt ? stunt->now.y - stunt->start.y : padY2 * 0.1f * H;
-            const float edge = race.both ? 0.42f : 1.0f;
-            if (std::hypot(x, y) > 0.04f * H) // sideways rolls, up and down flip
+            float x = stunt ? stunt->now.x - stunt->start.x : padX2 * 0.1f * H, y = stunt ? stunt->now.y - stunt->start.y : padY2 * 0.1f * H;
+            bool fromStick = false; // the analog stick, when it leans, says the way; the stunt button is then only held
+            if (analog && steer && stunt)
+                if (const Vector2 m = stickMiddle(*steer); std::hypot(steer->now.x - m.x, steer->now.y - m.y) > 0.25f * ring)
+                    { x = (steer->now.x - m.x) / ring * 0.1f * H; y = (steer->now.y - m.y) / ring * 0.1f * H; fromStick = true; }
+            // Sideways rolls, up and down flip. A slant counts as a flip (thumbs drift sideways on the way up or down),
+            // and once chosen a way holds while the thumb stays down, even back near the middle: a flip only ends round if held.
+            const float edge = race.both && !easy ? 0.42f : 1.0f, reach = std::hypot(x, y), dead = (easy ? 0.025f : 0.04f) * H;
+            if (reach > dead)
             {
-                if (std::abs(x) > edge * std::abs(y)) roll = x < 0 ? -1 : 1;
-                if (std::abs(y) > edge * std::abs(x)) flip = y < 0 ? 1 : -1;
+                int r = 0, f = 0;
+                if (std::abs(y) > 0.6f * edge * std::abs(x)) f = y < 0 ? 1 : -1;
+                if (std::abs(x) > (race.both && !easy ? edge : 1.66f) * std::abs(y)) r = x < 0 ? -1 : 1;
+                // a held way changes only on a clear move elsewhere, not on a wobble
+                const bool clear = fromStick || reach > 1.6f * dead || (!keptRoll && !keptFlip);
+                if (clear || (r == keptRoll && f == keptFlip)) { keptRoll = r; keptFlip = f; }
+            }
+            else if (!stunt || analog) keptRoll = keptFlip = 0; // a stick back in the middle lets go, as on the PS2
+            roll = keptRoll; flip = keptFlip;
+        }
+        else keptRoll = keptFlip = 0; // forgotten when the thumb lifts or the car lands
+        // Easy stunts: a thumb let go in the middle of a turn has the turn finished for it, if the air left allows
+        // (a roll goes 360 degrees a second, a flip is past its slow start by then: about 300).
+        struct Finish { bool on = false; int8_t roll = 0, flip = 0; float spun = 0, target = 0, last[9]{}; bool seen = false; };
+        static Finish finish;
+        if (!race.air || !easy) finish = {};
+        else if (stunt || padStunt)
+        {
+            finish.on = false;
+            if (roll && flip) finish.seen = false; // both together: the game's own sideways trick, left alone
+            else if (roll || flip)
+            {
+                if (roll != finish.roll || flip != finish.flip) { finish.roll = int8_t(roll); finish.flip = int8_t(flip); finish.spun = 0; finish.seen = facing(finish.last); }
+                else if (float m[9]; finish.seen && facing(m))
+                {
+                    float trace = 0; for (int i = 0; i < 9; ++i) trace += finish.last[i] * m[i];
+                    finish.spun += std::acos(std::clamp((trace - 1) * 0.5f, -1.0f, 1.0f)) * RAD2DEG; std::copy(m, m + 9, finish.last);
+                }
             }
         }
-        rr_touch::stunt = stunt || padStunt ? 0x100u | uint32_t(roll + 1) << 4 | uint32_t(flip + 1) : 0u;
+        else if (!finish.on && finish.seen && (finish.roll || finish.flip))
+        {
+            const float part = std::fmod(finish.spun, 360.0f), left = 360 - part, rate = finish.roll ? 360.0f : 300.0f;
+            if (part > 40 && left > 15 && left / rate + 0.25f < g.airLeft)
+            {
+                finish.on = true; finish.target = finish.spun + left - 8;
+                RUNTIME_LOG("[touch] stunt finish: " << int(left) << " degrees to go, air left " << g.airLeft << std::endl);
+            }
+            finish.seen = false;
+        }
+        if (finish.on && !stunt && !padStunt && !assisting)
+        {
+            if (float m[9]; facing(m))
+            {
+                float trace = 0; for (int i = 0; i < 9; ++i) trace += finish.last[i] * m[i];
+                finish.spun += std::acos(std::clamp((trace - 1) * 0.5f, -1.0f, 1.0f)) * RAD2DEG; std::copy(m, m + 9, finish.last);
+            }
+            if (finish.spun >= finish.target || g.airLeft < 0.12f) finish.on = false;
+            else { roll = finish.roll; flip = finish.flip; assisting = true; press(10); }
+        }
+        rr_touch::stunt = stunt || padStunt || assisting ? 0x100u | uint32_t(roll + 1) << 4 | uint32_t(flip + 1) : 0u;
         publish(mask, lx, ly);
 
         float yaw = rr_touch::lookYaw, pitch = rr_touch::lookPitch;
@@ -565,10 +762,19 @@ namespace android_touch
         {
             const auto &at = rr_hud::place[rr_hud::eEffects]; const float size = rr_hud::kBase[rr_hud::eEffects].w * at.s * H, x = at.x * W - i * size * 1.1f;
             timer(x, at.y * H, size, g.work[i].left); show(skillPicture(g.work[i].kind), {}, x, at.y * H, size * 0.82f, 0, 255);
+            if (g.work[i].count > 1) { char n[8]; std::snprintf(n, sizeof n, "%dx", g.work[i].count); word(n, x + size * 0.34f, at.y * H + size * 0.40f, size * 0.44f, Color{255, 220, 40, 255}); }
         }
         const float turn = stunt ? 0 : lx;
         fade = pad.a;
-        const bool arrowsShown = !padMode && (!gyro::wanted || steer);
+        const bool arrowsShown = !padMode && !analog && (!gyro::wanted || steer);
+        if (analog && (!gyro::wanted || steer))
+        {
+            const Vector2 m = steer ? stickMiddle(*steer) : Vector2{padX, padY};
+            float kx = 0, ky = 0;
+            if (steer) { kx = steer->now.x - m.x; ky = steer->now.y - m.y; const float l = std::hypot(kx, ky); if (l > ring) { kx *= ring / l; ky *= ring / l; } }
+            icon(iDisc, m.x, m.y, ring * 2.5f, Color{12, 14, 20, 120}); icon(iRing, m.x, m.y, ring * 2.5f, Color{255, 255, 255, 200});
+            button(iDisc, m.x + kx, m.y + ky, ring * 1.15f, steer ? 1.0f : 0.0f, 0.5f);
+        }
         if (arrowsShown) button(iLeft, padX - 0.115f * padS, padY, 0.20f * padS, std::max(0.0f, -turn), 0.56f);
         if (arrowsShown) button(iLeft, padX + 0.115f * padS, padY, 0.20f * padS, std::max(0.0f, turn), 0.56f, true);
         for (const auto &b : buttons)
@@ -590,10 +796,14 @@ namespace android_touch
                 for (int i = 0; i < 8; ++i)
                 {
                     static constexpr int sx[8] = {-1, -1, 0, 1, 1, 1, 0, -1}, sy[8] = {0, 1, 1, 1, 0, -1, -1, -1}; // from the left, clockwise; up = 1
-                    const float a = (180 + 45 * i) * DEG2RAD, far = size * 0.39f; const bool on = roll == sx[i] && flip == sy[i];
-                    if ((i & 1) && !race.both) continue;
+                    const float a = (180 + 45 * i) * DEG2RAD, far = size * (easy ? 0.62f : 0.39f); const bool on = roll == sx[i] && flip == sy[i];
+                    if ((i & 1) && (!race.both || easy)) continue;
                     if (i & 1) icon(iDisc, x + std::cos(a) * far, y + std::sin(a) * far, size * (on ? 0.085f : 0.045f), on ? yellow : Color{255, 255, 255, 170});
-                    else turned(iLeft, x + std::cos(a) * far, y + std::sin(a) * far, size * (on ? 0.19f : 0.14f), 45.0f * i, on ? yellow : Color{255, 255, 255, 230});
+                    else
+                    {
+                        if (easy) icon(iDisc, x + std::cos(a) * far, y + std::sin(a) * far, size * 0.34f, on ? Color{255, 212, 0, 200} : Color{12, 14, 20, 150});
+                        turned(iLeft, x + std::cos(a) * far, y + std::sin(a) * far, size * (easy ? 0.24f : on ? 0.19f : 0.14f), 45.0f * i, on ? (easy ? Color{20, 20, 20, 255} : yellow) : Color{255, 255, 255, 230});
+                    }
                 }
                 float kx = x, ky = y;
                 if (stunt) { const float dx = stunt->now.x - stunt->start.x, dy = stunt->now.y - stunt->start.y, l = std::max(1.0f, std::hypot(dx, dy) / (size * 0.22f)); kx += dx / l; ky += dy / l; }
@@ -618,6 +828,7 @@ namespace android_touch
             case kReset: button(iReset, x, y, b.size, lit, 0.72f); break;
             case kCamera: button(iCamera, x, y, b.size, lit, 0.60f); break;
             case kHorn: button(iHorn, x, y, b.size, lit, 0.62f); break;
+            case kAuto: button(iAuto, x, y, b.size, autoSteer.engaged ? 1.0f : 0.0f, 0.66f); break; // glows while it drives
             case kPause: button(iPause, x, y, b.size, lit, 0.60f); break;
             default: break;
             }
@@ -668,6 +879,10 @@ namespace android_touch
         return best;
     }
     static bool frontSettings = false;
+    // The settings' pages over the front menus (settingsList in android_front.inl); setTop: the page it was opened at, where Back closes it.
+    enum SetPage { spRoot, spDisplay, spQuality, spEffects, spControls, spGameplay };
+    static SetPage setPage = spRoot, setTop = spRoot;
+    static void openSettings(SetPage at) { frontSettings = true; setPage = setTop = at; }
     static void gear(float x, float y, float size)
     {
         icon(iDisc, x, y, size, Color{12, 14, 20, 120}); icon(iRing, x, y, size, Color{255, 255, 255, 190});
@@ -683,7 +898,7 @@ namespace android_touch
         static double until = 0; static uint32_t held = 0;
         const float bx = 0.13f * H, by = H - 0.15f * H;
         track([&](Vector2 p) {
-            if (list && std::hypot(p.x - (W - bx), p.y - by) < 0.12f * H) { frontSettings = true; return kPause; }
+            if (list && std::hypot(p.x - (W - bx), p.y - by) < 0.12f * H) { openSettings(spRoot); return kPause; }
             if (std::hypot(p.x - bx, p.y - by) < 0.12f * H) { held = 0x10; until = t + 0.1; return kPause; }
             if (list && id == 500)
             {
@@ -767,7 +982,38 @@ namespace android_touch
         for (int e = 0; e < rr_hud::eCount; ++e) std::fprintf(f, "%d %.4f %.4f %.3f %.2f\n", e, rr_hud::place[e].x.load(), rr_hud::place[e].y.load(), rr_hud::place[e].s.load(), rr_hud::place[e].a.load());
         std::fclose(f);
     }
-    static bool editing = false;
+    static bool editing = false, editorSample = false; // sample: opened from the menus, no race behind to show the HUD
+    // Stand-ins for the game's HUD pieces while no race is drawn behind the editor: only a picture of where each one goes.
+    static void sampleHud(int e, float cx, float cy, float w, float h, float a)
+    {
+        using namespace rr_hud;
+        const auto tone = [&](Color c) { c.a = uint8_t(c.a * a); return c; };
+        const Color white = tone(WHITE), gold = tone(Color{255, 212, 0, 255}), dim = tone(Color{0, 0, 0, 110});
+        const float k = h; italic = true;
+        if (e != eMap && e != eGauge) DrawRectangleRounded(Rectangle{cx - w / 2, cy - h / 2, w, h}, 0.3f, 6, dim);
+        if (e == eTimes) { word("TIME  0:42.18", cx - w * 0.44f, cy - k * 0.22f, k * 0.34f, white, false); word("LAP   0:13.52", cx - w * 0.44f, cy + k * 0.20f, k * 0.30f, gold, false); }
+        else if (e == eLaps) word("2/3", cx, cy, k * 0.62f, white);
+        else if (e == ePosition) { word("2", cx - w * 0.18f, cy, k * 0.80f, gold); word("/6", cx + w * 0.18f, cy + k * 0.08f, k * 0.46f, white); }
+        else if (e == eGap) word("+0.84", cx, cy, k * 0.62f, white);
+        else if (e == eGauge)
+        {
+            const float r = std::min(w, h * 1.6f) * 0.46f; const Vector2 o{cx, cy + h * 0.28f};
+            DrawCircleSector(o, r, 180, 360, 32, dim); DrawRing(o, r * 0.86f, r, 180, 360, 32, tone(Color{255, 255, 255, 150}));
+            DrawRing(o, r * 0.86f, r, 180, 290, 32, gold);
+            const float t = 290 * DEG2RAD; DrawLineEx(o, Vector2{o.x + std::cos(t) * r * 0.8f, o.y + std::sin(t) * r * 0.8f}, std::max(2.0f, r * 0.05f), tone(Color{255, 80, 40, 255}));
+            word("142", cx, o.y - r * 0.28f, r * 0.42f, white);
+        }
+        else if (e == eMap)
+        {
+            DrawRectangleRounded(Rectangle{cx - w / 2, cy - h / 2, w, h}, 0.2f, 6, dim);
+            const Rectangle loop{cx - w * 0.38f, cy - h * 0.32f, w * 0.76f, h * 0.64f};
+            DrawRectangleRoundedLinesEx(loop, 0.9f, 12, std::max(2.0f, h * 0.035f), tone(Color{255, 255, 255, 200}));
+            DrawCircleV(Vector2{loop.x + loop.width * 0.70f, loop.y}, h * 0.055f, gold);
+            DrawCircleV(Vector2{loop.x + loop.width, loop.y + loop.height * 0.55f}, h * 0.045f, tone(Color{255, 70, 60, 255}));
+            DrawCircleV(Vector2{loop.x + loop.width * 0.25f, loop.y + loop.height}, h * 0.045f, tone(Color{80, 160, 255, 255}));
+        }
+        italic = false;
+    }
     // The layout editor, over the pause screen: everything is dragged and pinched in place; a bar at the top, which folds away, has the rest.
     static bool editPress(Rectangle r, bool pressed, Vector2 p) { return pressed && CheckCollisionPointRec(p, r); }
     static void editSlider(const char *label, float x0, float x1, float y, float low, float high, float value, bool on)
@@ -809,6 +1055,7 @@ namespace android_touch
                 chosen = -1;
                 for (int e = 0; e < eCount; ++e)
                 {
+                    if (e == eAuto && !rr_gfx::get(rr_gfx::gAutoSteer)) continue;
                     const float d = std::max(std::abs(p.x - left0(e) - place[e].x * span(e)) / (kBase[e].w * place[e].s * H / 2), std::abs(p.y - place[e].y * H) / (kBase[e].h * place[e].s * H / 2));
                     if (d < best) { best = d; chosen = e; grab = gPiece; }
                 }
@@ -835,13 +1082,16 @@ namespace android_touch
 
         for (int e = 0; e < eCount; ++e)
         {
+            if (e == eAuto && !rr_gfx::get(rr_gfx::gAutoSteer)) continue; // shown only with the option
             const float w = kBase[e].w * place[e].s * H, h = kBase[e].h * place[e].s * H, cx = left0(e) + place[e].x * span(e), cy = place[e].y * H;
             const Color c = e == chosen ? Color{255, 212, 0, 255} : Color{255, 255, 255, 190};
-            static constexpr int pictures[eCount] = {-1, -1, -1, -1, -1, -1, iLeft, iDrift, iBrake, iStunt, -1, -1, iPause, iGas, iRear, -1, iReset, iCamera, iHorn};
+            static constexpr int pictures[eCount] = {-1, -1, -1, -1, -1, -1, iLeft, iDrift, iBrake, iStunt, -1, -1, iPause, iGas, iRear, -1, iReset, iCamera, iHorn, iAuto};
             fade = place[e].a;
-            if (e == eSteer) { const float k = place[e].s * H; button(iLeft, cx - 0.115f * k, cy, 0.20f * k, 0, 0.56f); button(iLeft, cx + 0.115f * k, cy, 0.20f * k, 0, 0.56f, true); }
+            if (e == eSteer && rr_gfx::get(rr_gfx::gStick)) { const float r = 0.12f * place[e].s * H; icon(iDisc, cx, cy, r * 2.5f, Color{12, 14, 20, 120}); icon(iRing, cx, cy, r * 2.5f, Color{255, 255, 255, 200}); button(iDisc, cx, cy, r * 1.15f, 0, 0.5f); }
+            else if (e == eSteer) { const float k = place[e].s * H; button(iLeft, cx - 0.115f * k, cy, 0.20f * k, 0, 0.56f); button(iLeft, cx + 0.115f * k, cy, 0.20f * k, 0, 0.56f, true); }
             else if (pictures[e] >= 0) button(Icon(pictures[e]), cx, cy, w, 0);
             else if (e == eSkill1 || e == eSkill2 || e == eEffects) show(find(e == eSkill1 ? 70 : 68), {}, cx, cy, w, 0, 255);
+            else if (editorSample) sampleHud(e, cx, cy, w, h, place[e].a);
             fade = 1;
             DrawRectangleLinesEx(Rectangle{cx - w / 2, cy - h / 2, w, h}, e == chosen ? 5 : 2, c);
         }
@@ -915,7 +1165,8 @@ namespace android_touch
         }
         if (mode == 1 || (mode == 0 && !peek<uint32_t>(0x1f28fc))) padPage = padWizard = false;
         if (mode != 0) frontSettings = false;
-        if (mode != 2 && !frontSettings) { editing = false; pausePage = pMain; }
+        if (mode == 1) editing = false; // the layout editor opens from the pause menu, the settings or the front menus
+        if (mode != 2 && !frontSettings) pausePage = pMain;
         if (g.racing || rr_touch::fresh(rr_touch::menu.listTime)) rr_lang::loading = 0;
         if (static int shown = -1; shown != rr_gfx::get(rr_gfx::gCounter)) android_overlay::mode = shown = rr_gfx::get(rr_gfx::gCounter);
         if (mode != 1) rr_touch::stunt = 0;
@@ -926,7 +1177,7 @@ namespace android_touch
         else if (editing) editor();
         else if (padPage) padScreen();
         else if (mode == 2) { broad = 1.16f; pauseMenu(); broad = 1; } // the game's pixels are wider than high
-        else if (frontSettings) { broad = 1.16f; pauseMenu(true); broad = 1; }
+        else if (frontSettings) { broad = 1.10f; italic = true; settingsList(); broad = 1; italic = false; }
         else if (introMenu() || reportQuestion() || frontMenu() || resultMenu()) {}
         else
         {

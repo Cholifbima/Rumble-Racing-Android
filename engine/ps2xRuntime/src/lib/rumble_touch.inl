@@ -149,6 +149,10 @@
         const uint32_t body = word(ram, car + 0xec);
         if (body < 0x100000 || body >= 0x1fff000) return;
         ram[body + 0xa14] = uint8_t(int((want >> 4) & 3) - 1); ram[body + 0xa15] = uint8_t(int(want & 3) - 1); ram[body + 0xa16] = 0; ram[body + 0xa17] = 1;
+        // 173F60 has already counted +A18, the time the stunt is held with no way, from the pad's centred stick: that count
+        // brakes the car's spin in 1378D0 (12 to 24 times 55.6 against the turn), the PS2's way to hold a car steady in the air.
+        // With a way held the PS2 clears it, as here, or a flip held slows to a crawl (seen on the phone: 2.2 rad/s, not 4.5).
+        if (ram[body + 0xa14] || ram[body + 0xa15]) if (!ram[body + 0x6b0]) put(ram, body + 0xa18, 0);
     }
     void onPowerUp(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -254,6 +258,34 @@
     PS2Runtime::RecompiledFunction frame;
     void onFrame(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // The map box (1EDC04) is kept placed on every frame, menus too: a stunt challenge takes its map's place from the box
+        // before the first camera update below writes it (seen on the phone: the map stayed at the 4:3 default, low left).
+        if (ctx->pc == 0x166480)
+        {
+            if (const float wide = rr_touch::hud; wide > 1.01f) placeMap(ram, wide);
+            else { const float box[4] = {0.05f, 0.62f, 0.25f, 0.25f}; std::memcpy(ram + 0x1edc04, box, 16); }
+        }
+        // Debug (PS2_STUNT_WORDS=1 in rumble.cfg): the words after a stunt, shown in turn every 2.5 s without a stunt. 1AFC70 draws
+        // them from the player's pad (car +158): +1C the time shown, +24 the grade (-1 to 3), +26 which of four, +20 the points;
+        // the words come from the table at 1ECF40 (grade + 1) * 16 + which * 4.
+        if (static const bool words = [] { const char *v = std::getenv("PS2_STUNT_WORDS"); return v && *v == '1'; }(); words && ctx->pc == 0x166480)
+            if (const uint32_t car = word(ram, 0x1f22a0); car >= 0x100000 && car < 0x1fff000)
+                if (const uint32_t pad = word(ram, car + 0x158); pad >= 0x100000 && pad < 0x1fff000)
+                {
+                    static int frame = 0, n = -1;
+                    if (frame++ % 150 == 0)
+                    {
+                        n = (n + 1) % 20;
+                        const int16_t grade = int16_t(n / 4 - 1), which = int16_t(n % 4);
+                        std::memcpy(ram + pad + 0x24, &grade, 2); std::memcpy(ram + pad + 0x26, &which, 2);
+                        put(ram, pad + 0x20, uint32_t(500 * (n + 1)));
+                        const uint32_t text = word(ram, 0x1ecf40 + (grade + 1) * 16 + which * 4);
+                        RUNTIME_LOG("[stuntwords] " << n + 1 << "/20 grade " << grade << " which " << which << ": " << (text >= 0x80000 && text < 0x1fff000 ? reinterpret_cast<const char *>(ram + text) : "?") << std::endl);
+                    }
+                    put(ram, pad + 0x1c, uint32_t((frame % 150) * 20)); // the game's own count, 1200 a second
+                }
+        if (ctx->pc == 0x166480) // a stunt challenge (the event's +28 is 1, as on the results) draws its map at a fixed 4:3 place
+            if (const uint32_t race = word(ram, 0x1f21c0); race >= 0x100000 && race < 0x1fff000) rr_hud::stuntEvent = word(ram, race + 0x28) == 1;
         if (const int detail = rr_gfx::get(rr_gfx::gDetail); ctx->pc == 0x166480 && detail != 2)
         {
             const float less = detail == 0 ? 1.0f : detail == 1 ? 0.4f : 0.0f;

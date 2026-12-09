@@ -5,13 +5,19 @@ $r = Split-Path $PSScriptRoot -Parent; $sdk = 'D:\AndroidSDK\SDK'; $bt = "$sdk\b
 $env:JAVA_HOME = 'D:\Android JDK'; $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 New-Item -ItemType Directory -Force "$o\lib\arm64-v8a" | Out-Null
 & "$n\llvm-strip.exe" --strip-unneeded -o "$o\lib\arm64-v8a\libps2EntryRunner.so" "$r\toolchain\b-android\ps2xRuntime\libps2EntryRunner.so"
+foreach ($f in 'avcodec', 'avutil', 'swscale') { & "$n\llvm-strip.exe" --strip-unneeded -o "$o\lib\arm64-v8a\lib$f.so" "$r\toolchain\ffmpeg-android\lib\lib$f.so" } # small FFmpeg for the films (LGPL, see docs/LICENSES.md)
 & "$bt\aapt2.exe" compile --dir "$PSScriptRoot\res" -o "$o\res.zip"; if ($LASTEXITCODE) { exit 1 }
 & "$bt\aapt2.exe" compile --dir "$r\toolchain\icon" -o "$o\icon.zip" # made by tools/icon.py
 if ($LASTEXITCODE) { exit 1 }
 & "$bt\aapt2.exe" link -o "$o\raw.apk" "$o\res.zip" "$o\icon.zip" --manifest "$PSScriptRoot\AndroidManifest.xml" $(if ($debug) { '--debug-mode' }) -I "$sdk\platforms\android-34\android.jar"
 if ($LASTEXITCODE) { exit 1 }
+# The one Java class (the gamepad's motion sensor), as classes.dex
+Remove-Item -Recurse -Force "$o\java", "$o\dex" -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$o\java", "$o\dex" | Out-Null
+& "$env:JAVA_HOME\bin\javac.exe" --release 11 -cp "$sdk\platforms\android-34\android.jar" -d "$o\java" (Get-ChildItem -Recurse "$PSScriptRoot\java" -Filter *.java).FullName; if ($LASTEXITCODE) { exit 1 }
+& "$bt\d8.bat" --release --min-api 29 --lib "$sdk\platforms\android-34\android.jar" --output "$o\dex" (Get-ChildItem -Recurse "$o\java" -Filter *.class).FullName; if ($LASTEXITCODE) { exit 1 }
+Copy-Item "$o\dex\classes.dex" "$o\classes.dex" -Force
 Push-Location $o
-& "$env:JAVA_HOME\bin\jar.exe" u0f raw.apk lib/arm64-v8a/libps2EntryRunner.so
+& "$env:JAVA_HOME\bin\jar.exe" u0f raw.apk lib/arm64-v8a/libps2EntryRunner.so lib/arm64-v8a/libavcodec.so lib/arm64-v8a/libavutil.so lib/arm64-v8a/libswscale.so classes.dex
 Pop-Location
 & "$bt\zipalign.exe" -f -p 4 "$o\raw.apk" "$o\aligned.apk"
 & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android --out "$o\rumble.apk" "$o\aligned.apk"

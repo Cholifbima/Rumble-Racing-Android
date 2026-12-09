@@ -30,8 +30,57 @@
                     }
             }
         }
+        // The gamepad's own motion sensor (android/java/com/rumble/port/PadSensor.java, Android 12+): its tilt like a wheel.
+        static std::atomic<bool> padWorks{false};
+        static std::atomic<float> padAngle{0};
+        static void padPoll()
+        {
+            android_app *app = GetAndroidApp(); JNIEnv *env = nullptr; JavaVM *vm = app->activity->vm; const bool attached = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK;
+            if (!attached && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+            static jclass cls = nullptr; static jfieldID fx, fy, fz, fn; static jmethodID start; static bool tried = false;
+            env->PushLocalFrame(8);
+            if (!cls && !tried)
+            {
+                tried = true; // the app's own class loader: a native thread's finds only the system's classes
+                jobject a = app->activity->clazz;
+                jobject loader = env->CallObjectMethod(a, env->GetMethodID(env->GetObjectClass(a), "getClassLoader", "()Ljava/lang/ClassLoader;"));
+                jstring name = env->NewStringUTF("com.rumble.port.PadSensor");
+                jobject c = loader ? env->CallObjectMethod(loader, env->GetMethodID(env->FindClass("java/lang/ClassLoader"), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), name) : nullptr;
+                if (env->ExceptionCheck()) { env->ExceptionClear(); c = nullptr; }
+                if (c)
+                {
+                    cls = static_cast<jclass>(env->NewGlobalRef(c));
+                    fx = env->GetStaticFieldID(cls, "x", "F"); fy = env->GetStaticFieldID(cls, "y", "F"); fz = env->GetStaticFieldID(cls, "z", "F"); fn = env->GetStaticFieldID(cls, "count", "I");
+                    start = env->GetStaticMethodID(cls, "start", "()Ljava/lang/String;");
+                }
+                else RUNTIME_ERROR("[gyro] no PadSensor class" << std::endl);
+            }
+            if (cls)
+            {
+                static double next = 0; static int lastCount = -1; static std::string lastName;
+                if (GetTime() > next) // a gamepad may come or go
+                {
+                    next = GetTime() + 2;
+                    jstring n = static_cast<jstring>(env->CallStaticObjectMethod(cls, start));
+                    if (env->ExceptionCheck()) { env->ExceptionClear(); n = nullptr; }
+                    std::string name; if (n) { const char *c = env->GetStringUTFChars(n, nullptr); name = c; env->ReleaseStringUTFChars(n, c); }
+                    if (name != lastName) { lastName = name; RUNTIME_LOG("[gyro] gamepad motion sensor: " << (name.empty() ? "none" : name) << std::endl); }
+                    if (name.empty()) padWorks = false;
+                }
+                const int count = env->GetStaticIntField(cls, fn);
+                if (count != lastCount)
+                {
+                    lastCount = count; padWorks = true;
+                    const float x = env->GetStaticFloatField(cls, fx), y = env->GetStaticFloatField(cls, fy), z = env->GetStaticFloatField(cls, fz);
+                    const float a = -std::atan2(x, std::hypot(y, z)) * RAD2DEG; // held flat, tilted like a wheel; right down = right
+                    padAngle = padAngle + (a - padAngle) * 0.5f;
+                }
+            }
+            env->PopLocalFrame(nullptr); if (!attached) vm->DetachCurrentThread();
+        }
         static void tick(bool want)
         {
+            if (want) padPoll(); else padWorks = false;
             if (want) if (static bool started = false; !started) { started = true; std::thread(run).detach(); }
             wanted = want;
             if (static double next = 0; want && GetTime() > next) // which way up the phone is held
@@ -49,11 +98,12 @@
                 turned = r;
             }
         }
-        static float steer() // -1 .. 1
+        static float steer(bool gamepad = false) // -1 .. 1; with a gamepad in use its own sensor, when it has one
         {
-            if (!wanted || !works) return 0;
+            const bool pad = gamepad && padWorks;
+            if (!wanted || (!works && !pad)) return 0;
             static constexpr float full[] = {50, 40, 30, 22, 15}; // degrees for a full turn
-            const float a = turned == 3 ? -angle : float(angle), most = full[std::clamp(rr_gfx::get(rr_gfx::gTilt), 0, 4)], dead = 1.5f;
+            const float a = pad ? float(padAngle) : turned == 3 ? -angle : float(angle), most = full[std::clamp(rr_gfx::get(rr_gfx::gTilt), 0, 4)], dead = 1.5f;
             return std::abs(a) < dead ? 0.0f : std::copysign(std::min((std::abs(a) - dead) / (most - dead), 1.0f), a);
         }
     }
