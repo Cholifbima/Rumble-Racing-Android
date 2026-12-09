@@ -83,9 +83,9 @@ namespace android_touch
         }
         out.insert(out.end(), o.begin(), o.end());
     }
-    static std::vector<uint8_t> findResource(const char *tag, uint32_t index)
+    static std::vector<uint8_t> findResource(const char *tag, uint32_t index, const std::string &file = discFile(), size_t limit = 8u << 20)
     {
-        const auto d = readFile(discFile().c_str(), 8u << 20);
+        const auto d = readFile(file.c_str(), limit);
         std::vector<uint8_t> out; size_t want = 0; bool mine = false;
         for (size_t p = 0; p + 40 <= d.size();)
         {
@@ -109,7 +109,8 @@ namespace android_touch
     // The menus' 20 pixel font, four times as large with clean edges. x/y in the sheet are kept in u/v.
     static void decodeSlanted()
     {
-        const auto f = readFile((menuDir() + "font.sfn").c_str(), 1u << 18);
+        auto f = readFile((menuDir() + "font.sfn").c_str(), 1u << 18);
+        if (f.size() < 64) f = findResource(" nfs", 3, rr_path::file("disc/DATA/FEND/FE2.TRK"), 4u << 20); // the same font, from the disc itself
         if (f.size() < 64) return;
         const uint32_t n = le(f, 10, 2), o = le(f, 0x1c), w = le(f, o + 4, 2), h = le(f, o + 6, 2);
         constexpr int S = 1024, K = 4, P = 4;

@@ -31,6 +31,7 @@ namespace rr_touch
     // The player's wide versions of the menu pictures (files/menu, made by tools/widebg.py): finds the one for a decoded texture.
     using MenuPicture = bool (*)(const std::vector<uint32_t> &pixels, uint32_t w, uint32_t h, std::vector<uint32_t> &out, uint32_t &outW, uint32_t &outH);
     inline std::atomic<MenuPicture> menuPicture{nullptr};
+    inline std::atomic<bool> menuFiles{false}; // the wide pictures come from files (their painted words taken out)
     inline std::atomic<uint32_t> introTime{0}; inline std::atomic<bool> introGo{false}; // the opening screen: on now; left by the player
     inline std::atomic<uint32_t> wideShown{0}; // when one was last drawn
     inline std::atomic<uint32_t> busy{0}; // the player did something, or one of our own pages is open: no demo race now

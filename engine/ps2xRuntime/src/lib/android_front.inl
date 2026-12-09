@@ -282,11 +282,97 @@
         UnloadImage(image);
         return true;
     }
+    // No wide pictures beside the disc (installed from the player's own ISO): made here from the 4:3 one, as tools/wideload.py
+    // does without its retouching. The middle stays the picture itself (menus keep their places); outside it the picture's
+    // edge is pulled out to the screen's sides, softer and darker towards them. Kept for the last few pictures.
+    namespace widen
+    {
+        static void box(std::vector<float> &s, std::vector<float> &t, int w, int h, int r, bool across)
+        {
+            const float k = 1.0f / float(2 * r + 1); const int n = across ? w : h, lines = across ? h : w;
+            for (int l = 0; l < lines; ++l)
+                for (int c = 0; c < 3; ++c)
+                {
+                    const auto at = [&](int i) { i = std::clamp(i, 0, n - 1); return size_t(across ? l * w + i : i * w + l) * 3 + c; };
+                    float sum = 0; for (int i = -r; i <= r; ++i) sum += s[at(i)];
+                    for (int i = 0; i < n; ++i) { t[at(i)] = sum * k; sum += s[at(i + r + 1)] - s[at(i - r)]; }
+                }
+            s.swap(t);
+        }
+        static void gauss(std::vector<float> &s, int w, int h, float sigma) // three boxes
+        {
+            std::vector<float> t(s.size());
+            const float ideal = std::sqrt(12 * sigma * sigma / 3 + 1); int lo = int(ideal); if (!(lo & 1)) --lo;
+            const int m = int(std::lround((12 * sigma * sigma - 3 * lo * lo - 12 * lo - 9) / (-4.0f * lo - 4)));
+            for (int i = 0; i < 3; ++i) { const int r = ((i < m ? lo : lo + 2) - 1) / 2; box(s, t, w, h, r, true); box(s, t, w, h, r, false); }
+        }
+    }
+    static bool menuMade(const std::vector<uint32_t> &pixels, uint32_t w, uint32_t h, std::vector<uint32_t> &out, uint32_t &outW, uint32_t &outH)
+    {
+        if (rr_hud::racing || w != 512 || h < 448) return false;
+        struct Made { uint64_t key; uint32_t h, outH; std::vector<uint32_t> pixels; };
+        static std::vector<Made> kept; static std::vector<double> fresh; static double quietUntil = 0;
+        uint64_t key = 1469598103934665603ull; for (size_t i = 0; i < pixels.size(); i += 97) key = (key ^ pixels[i]) * 1099511628211ull;
+        for (const auto &m : kept) if (m.key == key && m.h == h) { out = m.pixels; outW = 1600; outH = m.outH; return true; }
+        // New pictures coming fast are a film (the EA logo, the intro): left 4:3, as with wide pictures from files.
+        const double now = GetTime();
+        fresh.push_back(now); fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [&](double t) { return now - t > 0.5; }), fresh.end());
+        if (fresh.size() >= 3) quietUntil = now + 1.5;
+        if (now < quietUntil) return false;
+
+        constexpr int W = 1600, H = 720, C = 480, Q = 4, QW = W / Q, QH = H / Q; constexpr float c = 0.86f;
+        float kx[W], sx[W];
+        for (int X = 0; X < W; ++X)
+        {
+            const float t = std::abs(X + 0.5f - W / 2.0f), rem = W / 2.0f - C * c, k = std::clamp((t - C * c) / rem, 0.0f, 1.0f), pw = rem / (C * (1 - c));
+            const float s = (t <= C * c ? t / C : c + (1 - c) * (1 - std::pow(1 - k, pw))) * (X + 0.5f < W / 2.0f ? -1 : 1);
+            kx[X] = k; sx[X] = (s + 1) / 2 * 511;
+        }
+        const auto sample = [&](float x, float y, float *rgb) { // bilinear in the 4:3 picture
+            x = std::clamp(x, 0.0f, 511.0f); y = std::clamp(y, 0.0f, float(h - 1));
+            const int x0 = int(x), y0 = int(y), x1 = std::min(x0 + 1, 511), y1 = std::min(y0 + 1, int(h) - 1); const float fx = x - x0, fy = y - y0;
+            const uint32_t a = pixels[y0 * w + x0], b = pixels[y0 * w + x1], d = pixels[y1 * w + x0], e = pixels[y1 * w + x1];
+            for (int ch = 0; ch < 3; ++ch) { const auto v = [&](uint32_t p) { return float(p >> (8 * ch) & 255); }; rgb[ch] = (v(a) * (1 - fx) + v(b) * fx) * (1 - fy) + (v(d) * (1 - fx) + v(e) * fx) * fy; }
+        };
+        // The soft sides at a quarter of the size (they are blurred anyway): three blurs, each over more of the edge.
+        std::vector<float> small(size_t(QW) * QH * 3), soft[3];
+        for (int r = 0; r < QH; ++r) for (int X = 0; X < QW; ++X) sample(sx[X * Q + Q / 2], (r * Q + Q / 2) * 447.0f / (H - 1), &small[(size_t(r) * QW + X) * 3]);
+        static constexpr float sigmas[3] = {6, 18, 40}, from[3] = {0, 0.2f, 0.45f};
+        for (int i = 0; i < 3; ++i) { soft[i] = small; widen::gauss(soft[i], QW, QH, sigmas[i] / Q); }
+        const auto softAt = [&](const std::vector<float> &s, float X, float r, int ch) { // bilinear from the quarter picture
+            X = std::clamp(X / Q - 0.5f, 0.0f, float(QW - 1)); r = std::clamp(r / Q - 0.5f, 0.0f, float(QH - 1));
+            const int x0 = int(X), y0 = int(r), x1 = std::min(x0 + 1, QW - 1), y1 = std::min(y0 + 1, QH - 1); const float fx = X - x0, fy = r - y0;
+            const auto v = [&](int x, int y) { return s[(size_t(y) * QW + x) * 3 + ch]; };
+            return (v(x0, y0) * (1 - fx) + v(x1, y0) * fx) * (1 - fy) + (v(x0, y1) * (1 - fx) + v(x1, y1) * fx) * fy;
+        };
+        outW = W; outH = uint32_t(823u * h / 512); out.assign(size_t(W) * outH, 0);
+        for (int r = 0; r < H; ++r)
+        {
+            const float sy = r * 447.0f / (H - 1);
+            for (int X = 0; X < W; ++X)
+            {
+                float rgb[3]; sample(sx[X], sy, rgb);
+                const float k = kx[X];
+                if (k > 0)
+                    for (int i = 0; i < 3; ++i)
+                        if (const float a = std::clamp((k - from[i]) / 0.25f, 0.0f, 1.0f); a > 0)
+                            for (int ch = 0; ch < 3; ++ch) rgb[ch] = rgb[ch] * (1 - a) + softAt(soft[i], X + 0.5f, r + 0.5f, ch) * a;
+                const float dark = 1 - 0.55f * std::pow(k, 1.5f);
+                uint32_t v = 0x80000000u; for (int ch = 0; ch < 3; ++ch) v |= uint32_t(std::clamp(rgb[ch] * dark + 0.5f, 0.0f, 255.0f)) << (8 * ch);
+                out[size_t(r) * W + X] = v;
+            }
+        }
+        for (uint32_t r = H; r < outH; ++r) std::copy_n(&out[size_t(H - 1) * W], W, &out[size_t(r) * W]);
+        kept.push_back({key, h, outH, out}); if (kept.size() > 4) kept.erase(kept.begin());
+        RUNTIME_LOG("[menu] wide picture made here in " << int((GetTime() - now) * 1000) << " ms" << std::endl);
+        return true;
+    }
     static void findMenuPictures()
     {
         if (rr_gfx::smallRam()) { RUNTIME_LOG("[menu] small RAM: 4:3 menu pictures" << std::endl); return; } // a wide picture is about 6 MB
         menuThumbs = readFile((menuDir() + "index.bin").c_str(), 1u << 16);
-        if (menuThumbs.size() >= 192) rr_touch::menuPicture = menuPictureFor;
+        if (menuThumbs.size() >= 192) { rr_touch::menuFiles = true; rr_touch::menuPicture = menuPictureFor; }
+        else { RUNTIME_LOG("[menu] no wide pictures beside the disc: made from the 4:3 ones" << std::endl); rr_touch::menuPicture = menuMade; }
     }
     static int frontLast = 0; static double frontShown = 0;
     static bool frontMenu()
@@ -326,7 +412,8 @@
             {"Ini proyek penggemar yang dibuat untuk seru-seruan, bukan produk resmi EA.", "Kami tidak mendukung pembajakan. Gunakan salinan game asli milikmu sendiri (BYOD).", "Rumble Racing dan seluruh isinya adalah milik Electronic Arts."}};
         // Kept inside the picture as shown (the 4:3 middle unless a wide one is up), shrinking the words until they clear the buttons.
         // The game's own dark box is about 72% of the 4:3 picture (small phones show no wide one): the words stay inside it.
-        const bool wide = rr_touch::fresh(rr_touch::wideShown); const Rectangle pic = wide ? whole : screen;
+        // Only a picture from files has its box stretched; one made on the phone keeps the 4:3 box in the middle.
+        const bool wide = rr_touch::fresh(rr_touch::wideShown) && rr_touch::menuFiles; const Rectangle pic = wide ? whole : screen;
         const float w = 0.52f * H, h = 0.11f * H, gap = 0.06f * H, y = 0.82f * H, room = std::min(1.62f * H, (wide ? 0.84f : 0.66f) * pic.width);
         if (!wide) { DrawRectangleGradientV(0, int(0.80f * H), int(W), int(0.08f * H) + 1, Color{0, 0, 0, 0}, BLACK); DrawRectangle(0, int(0.88f * H), int(W), int(0.12f * H) + 1, BLACK); } // the game's own button hints under ours
         float size = 0.044f * H;

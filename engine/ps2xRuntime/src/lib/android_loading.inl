@@ -3,7 +3,7 @@
     static void loadingWords()
     {
         const int which = rr_lang::loading;
-        if (!which || !rr_touch::menuPicture.load()) return;
+        if (!which || !rr_touch::menuFiles.load()) return; // pictures made on the phone keep their own words
         static const std::vector<Hint> all[13] = {{},
             {{0, "Kiri: tombol panah untuk setir", "Left: the arrows steer"}, {0, "Kanan: gas, rem, drift, klakson, spion", "Right: gas, brake, drift, horn, mirror"}, {0, "Ketuk ikon Power-Up untuk memakainya,|geser ke bawah untuk melempar ke belakang", "Tap a Power-Up to use it,|slide it down to throw it behind you"},
              {-1, "Tip: Letak semua tombol bisa diubah lewat menu jeda.", "Tip: The pause menu lets you move every button."}}, {}, {},
