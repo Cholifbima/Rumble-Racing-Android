@@ -209,5 +209,8 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
                 if (const uint8_t v = uint8_t(touch >> (16 + i * 8)); v != 0x80) data[slots[i]] = v;
         }
     }
+    // PS2_TEST_PAD=index=hex[,index=hex]: hold pad bytes (port 0), to see what the game does with them (5=00: right stick up).
+    if (static const char *test = std::getenv("PS2_TEST_PAD"); test && port == 0)
+        for (const char *c = test; *c;) { char *e; const long at = std::strtol(c, &e, 10); if (*e != '=') break; const long v = std::strtol(e + 1, &e, 16); if (at >= 2 && at < 8) data[at] = uint8_t(v); c = *e == ',' ? e + 1 : e; if (e == c && !*c) break; }
     return true;
 }

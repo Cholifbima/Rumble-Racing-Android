@@ -1,5 +1,5 @@
 # Package the built library as an APK (no Gradle) and install it. Release by default; -debug allows run-as (needed by toolchain/hprun.sh).
-param([switch]$debug)
+param([switch]$debug, [switch]$noinstall) # -noinstall: only make the APK
 $ErrorActionPreference = 'Stop'
 $r = Split-Path $PSScriptRoot -Parent; $sdk = 'D:\AndroidSDK\SDK'; $bt = "$sdk\build-tools\34.0.0"; $o = "$r\toolchain\apk"; $n = "$sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin"
 $env:JAVA_HOME = 'D:\Android JDK'; $env:Path = "$env:JAVA_HOME\bin;$env:Path"
@@ -22,5 +22,6 @@ Pop-Location
 & "$bt\zipalign.exe" -f -p 4 "$o\raw.apk" "$o\aligned.apk"
 & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android --out "$o\rumble.apk" "$o\aligned.apk"
 "APK $([math]::Round((Get-Item "$o\rumble.apk").Length/1MB,1)) MB"
+if ($noinstall) { exit 0 }
 adb shell am force-stop com.rumble.port # otherwise Android relaunches the game after the update and it starts twice
 adb install -r "$o\rumble.apk"

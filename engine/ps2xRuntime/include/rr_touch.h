@@ -5,8 +5,21 @@
 #include <chrono>
 #include <cstdint>
 #include <vector>
+#include <deque>
+#include <mutex>
+#include <string>
 namespace rr_touch
 {
+    // The renderer's own lines ([gs] [gpu] [mem] [pso]), kept for bug reports: on some phones (MediaTek, report #96/#99)
+    // system lines push them out of logcat before the report is sent.
+    inline std::mutex gameLogMutex;
+    inline std::deque<std::string> gameLog;
+    inline void keepGameLine(const char *line)
+    {
+        for (const char *tag : {"[gs]", "[gpu]", "[mem]", "[pso]", "[race]", "[watch]", "[pad]"})
+            if (std::strstr(line, tag)) { std::lock_guard lock(gameLogMutex); gameLog.emplace_back(line); if (gameLog.size() > 160) gameLog.pop_front(); return; }
+    }
+    inline std::string gameLines() { std::lock_guard lock(gameLogMutex); std::string s; for (const auto &l : gameLog) { s += l; s += char(10); } return s; }
     // bits 0-15 pressed (the game's masks: d-pad/start/select in the high byte), 16-23 lx, 24-31 ly, 32-39 rx, 40-47 ry
     constexpr uint64_t kIdle = 0x808080800000ull;
     inline std::atomic<uint64_t> state{kIdle}, second{kIdle}; // second: player 2's gamepad
@@ -27,6 +40,15 @@ namespace rr_touch
         std::atomic<int32_t> slider{-1};                            // row << 8 | wanted value
     };
     inline Menu menu;
+    // Fun cheats (pause menu, Cheat tab; PS2_TEST_CHEAT=bits on the PC): see rumble_dev.cpp cheatUpdate. used: one was on in a race.
+    enum Cheat : uint32_t { cNitro = 1, cPowerUps = 2, cSpeed = 4, cStunt = 8, cInvincible = 16, cGrip = 32 };
+    inline std::atomic<uint32_t> cheats{0}; inline std::atomic<bool> cheatUsed{false}; inline std::atomic<int> nitroTaps{0}; // taps of the Nitro button
+    // Endless Power-Ups cheat: power-ups picked up are kept past the game's two slots, in pick-up order (the first is the next used).
+    // Count in bits 0-3, then 4 bits a kind (0-11); at most 15. kept: written by the game thread; keptUse: 1 + the place to use (touch).
+    inline std::atomic<uint64_t> kept{0}; inline std::atomic<int> keptUse{0};
+    inline int keptCount(uint64_t v) { return int(v & 15); }
+    inline uint8_t keptAt(uint64_t v, int i) { return uint8_t(v >> (4 + 4 * i) & 15); }
+    inline std::atomic<int> nitros{0}; inline std::atomic<bool> nitroSlot{false}; // Nitros kept in the Nitro slot (picked up); the slot shown (touch controls)
     inline std::atomic<int> front{0}; // the menus: 0 none, 1 shown over the whole screen, 2 and drawn by us
     // The player's wide versions of the menu pictures (files/menu, made by tools/widebg.py): finds the one for a decoded texture.
     using MenuPicture = bool (*)(const std::vector<uint32_t> &pixels, uint32_t w, uint32_t h, std::vector<uint32_t> &out, uint32_t &outW, uint32_t &outH);
@@ -35,7 +57,20 @@ namespace rr_touch
     inline std::atomic<uint32_t> introTime{0}; inline std::atomic<bool> introGo{false}; // the opening screen: on now; left by the player
     inline std::atomic<uint32_t> wideShown{0}; // when one was last drawn
     inline std::atomic<uint32_t> busy{0}; // the player did something, or one of our own pages is open: no demo race now
+    inline std::atomic<uint32_t> gameShown{0}; // now() when the GPU last gave a new game picture
+    inline std::atomic<uint64_t> gpuDone{0}, gpuSent{0}; // the picture fence: reached, asked for
+    // Pictures handed to GL through a shared buffer: on, or turned off after the GPU stalled (gpuSafe: 1 off for this run and the
+    // next ones, 2 stalled for good: the player is asked to start the game again). The choice is kept in gpu.cfg.
+    inline std::atomic<bool> sharedOn{false};
+    inline std::atomic<int> raceFrames{0}, raceSteps{0}; // race frames the game ran and their steps (1200 a second), for bug reports
+    inline std::atomic<int> gpuSafe{0};
+    inline const char *kGpuFile = "gpu.cfg";
+    // Guest vsyncs a second: 60, or 90/120 while racing with that frame rate chosen (Interrupt.cpp WaitVSyncTick, EeScheduler).
+    // The game measures its steps from the guest clock (164D80, 10..40 in 1/1200 s), so 120 a second is its shortest step, 10.
+    inline std::atomic<int> vsyncHz{60};
     inline std::atomic<bool> away{false}; // the app is not on the screen: everything stands still
+    inline std::atomic<uint32_t> backAt{0}; // now() when the app last came back on the screen
+    inline bool settling() { return away || (backAt && now() - backAt < 20000); } // pictures may stand still for a while
     inline std::atomic<float> wide{1}; // picture width compared with 4:3, for the race camera
     inline std::atomic<float> hud{1};  // while a race fills the screen: how much wider than 4:3 its picture is, so the flat HUD can be narrowed
     inline std::atomic<float> lookYaw{0}, lookPitch{0}; // free camera, radians

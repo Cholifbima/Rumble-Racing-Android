@@ -753,6 +753,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastPreferred = usedPreferredDisplaySource;
     s_lastWidth = width;
     s_lastHeight = height;
+#if defined(__ANDROID__)
+    ++android_display::shownFrames; ++android_display::newPictures; // the copied path counts too (shared pictures off: the FPS counter said 0)
+#endif
 
     // local: frames larger than the PS2 size (hardware renderer) get their own texture.
     if (width > FB_WIDTH || height > FB_HEIGHT)

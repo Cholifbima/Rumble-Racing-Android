@@ -3,6 +3,7 @@
 #if defined(__ANDROID__)
 #include "runtime/gs/hw_share.h"
 #include "pace_log.h"
+#include "rr_gfx.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
@@ -23,6 +24,7 @@ namespace android_display
     static bool sharedShown = false;
     static int shownSlot = -1;
     static std::atomic<int> shownFrames{0}; // new pictures since the overlay last looked
+    static std::atomic<int> newPictures{0}; // the same, for bug reports
     static bool sharedTexture(Texture2D &out)
     {
         hw_share::Frame f;
@@ -57,21 +59,28 @@ namespace android_display
             e.generation = f.generation;
         }
         int &lastSlot = shownSlot;
-        if (f.slot != lastSlot) { lastSlot = f.slot; ++shownFrames; }
+        if (f.slot != lastSlot) { lastSlot = f.slot; ++shownFrames; ++newPictures; }
         out = e.tex;
         return true;
     }
 
-    // Panel rate: the game never shows more than 60 pictures per second.
+    // Panel rate: 60, or 90/120 with that frame rate chosen (a phone without such a panel keeps its own; the game then shows
+    // as many pictures as the panel does).
     static void requestRate()
     {
-        static ANativeWindow *asked = nullptr;
+        static ANativeWindow *asked = nullptr; static float askedRate = 0;
         ANativeWindow *window = GetAndroidApp() ? GetAndroidApp()->window : nullptr;
-        if (!window || window == asked) return;
-        asked = window;
+        const int fps = rr_gfx::get(rr_gfx::gFps); const float rate = fps == 2 ? 90.0f : fps == 3 ? 120.0f : 60.0f;
+        if (!window || (window == asked && rate == askedRate)) return;
+        asked = window; askedRate = rate;
         using Set = int32_t (*)(ANativeWindow *, float, int8_t);
         static const auto set = reinterpret_cast<Set>(dlsym(dlopen("libnativewindow.so", RTLD_NOW), "ANativeWindow_setFrameRate"));
-        if (set) set(window, 60.0f, 1);
+        if (set) set(window, rate, 1);
+        // 60: the panel's vsync paces the loop (80 only as a ceiling). 90/120: the loop no longer waits for the panel and keeps its own
+        // pace, so a panel held at 60 Hz still gets the touches read and the pictures made 90/120 times a second (the extra ones are
+        // dropped by the compositor), as games with a frame rate above the screen's do: less delay from a touch to the car.
+        if (const EGLDisplay d = eglGetCurrentDisplay(); d != EGL_NO_DISPLAY) eglSwapInterval(d, rate > 60 ? 0 : 1);
+        SetTargetFPS(rate > 60 ? int(rate) : 80);
     }
 
     // ADPF: tell the scheduler which threads make a frame and how long they were busy,

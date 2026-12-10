@@ -2,12 +2,16 @@
     // becomes one of our buttons (by Android's names, or as the player calibrated it), and a button does what the player chose for it.
     enum PadButton { bA, bB, bX, bY, bL1, bR1, bL2, bR2, bL3, bR3, bSelect, bStart, bUp, bDown, bLeft, bRight, bButtons, bLX = bButtons, bLY, bRX, bRY, bAll };
     enum PadAction { aNone, aGas, aBrake, aDrift, aSkill1, aSkill2, aStunt, aRear, aCamera, aHorn, aReset, aPause, aTurnLeft, aTurnRight, aActions };
-    static constexpr uint8_t kPadFirst[bButtons] = {aGas, aDrift, aBrake, aStunt, aSkill2, aSkill1, aBrake, aGas, aHorn, aRear, aReset, aPause, aCamera, aRear, aTurnLeft, aTurnRight};
+    // As on the PS2 (the game's first button layout, 1EB910: up horn, X gas, O drift, square brake, select reset, L1/L2 power-ups,
+    // R1 look back, R2 stunt, triangle camera, start pause), by place: A = cross, B = circle, X = square, Y = triangle.
+    // L3, R3 and down do nothing on the PS2. Up and down still pick the flip with the stunt button held (padY2).
+    static constexpr uint8_t kPadFirst[bButtons] = {aGas, aDrift, aBrake, aCamera, aSkill1, aRear, aSkill2, aStunt, aNone, aNone, aReset, aPause, aHorn, aNone, aTurnLeft, aTurnRight};
+    static constexpr int kPadVersion = 2; // gamepad.cfg from before (other buttons by default): its button jobs start again from these
     static std::string padFile() { return rr_path::file("gamepad.cfg"); }
     // A raw input: 1.. a key code; 1000 + 2 * axis (+ 1: its negative side); 2000 + axis: a trigger that rests at -1.
     struct Pad
     {
-        int id = 0, vendor = 0; std::string name; bool key[400]{}, brief[400]{}, silent[48]{}; float axis[48]{}; // brief: pressed since the last picture, however shortly
+        int id = 0, vendor = 0; std::string name; bool key[400]{}, brief[400]{}, told[400]{}, silent[48]{}, toldAxis[48]{}; float axis[48]{}; // brief: pressed since the last picture, however shortly
          std::vector<int> raw[bAll];
         float read(int r) const
         {
@@ -24,6 +28,12 @@
     };
     static std::vector<Pad> pads;
     static std::map<std::string, std::map<int, int>> padCalibration; // by the pad's name
+    // The right stick's four ways can do a job too (a tester: gas with the right stick pushed forward). Nothing by default: then it
+    // turns the camera; once any way has a job, the camera stays put (the stick would do both).
+    enum StickWay { sUp, sDown, sLeft, sRight, sWays };
+    static uint8_t padStickMap[sWays]{};
+    static float padStickValue(const float *v, int way) { const float x = v[bRX], y = v[bRY]; return way == sUp ? -y : way == sDown ? y : way == sLeft ? -x : x; }
+    static bool padStickJobs() { for (int w = 0; w < sWays; ++w) if (padStickMap[w]) return true; return false; }
     static uint8_t padMap[bButtons]; static int padStyle = 0;        // 0 by itself, 1 Xbox, 2 PlayStation, 3 Nintendo
     static bool padMode = false, padPage = false;                    // a pad is being used; its settings are open
     static float padNow[bAll]{}; static bool padDown[bButtons]{}, padHit[bButtons]{}; static bool padStep[4]{}; // up, down, left, right, repeating
@@ -34,24 +44,29 @@
     {
         FILE *f = std::fopen(padFile().c_str(), "w");
         if (!f) return;
-        std::fprintf(f, "style=%d\n", padStyle);
+        std::fprintf(f, "version=%d\nstyle=%d\n", kPadVersion, padStyle);
         for (int b = 0; b < bButtons; ++b) std::fprintf(f, "map %d %d\n", b, padMap[b]);
+        for (int w = 0; w < sWays; ++w) std::fprintf(f, "stick %d %d\n", w, padStickMap[w]);
         for (const auto &[name, all] : padCalibration) for (const auto &[b, r] : all) std::fprintf(f, "raw %d %d %s\n", b, r, name.c_str());
         std::fclose(f);
     }
     static void padLoad()
     {
-        std::copy(std::begin(kPadFirst), std::end(kPadFirst), padMap);
+        std::copy(std::begin(kPadFirst), std::end(kPadFirst), padMap); std::fill(std::begin(padStickMap), std::end(padStickMap), uint8_t(aNone));
         FILE *f = std::fopen(padFile().c_str(), "r");
         if (!f) return;
-        char row[256], name[160]; int a, b;
+        char row[256], name[160]; int a, b, version = 1; uint8_t mapped[bButtons]; std::copy(std::begin(padMap), std::end(padMap), mapped);
         while (std::fgets(row, sizeof row, f))
         {
-            if (std::sscanf(row, "style=%d", &a) == 1) padStyle = std::clamp(a, 0, 3);
-            else if (std::sscanf(row, "map %d %d", &a, &b) == 2) { if (a >= 0 && a < bButtons && b >= 0 && b < aActions) padMap[a] = uint8_t(b); }
+            if (std::sscanf(row, "version=%d", &a) == 1) version = a;
+            else if (std::sscanf(row, "style=%d", &a) == 1) padStyle = std::clamp(a, 0, 3);
+            else if (std::sscanf(row, "map %d %d", &a, &b) == 2) { if (a >= 0 && a < bButtons && b >= 0 && b < aActions) mapped[a] = uint8_t(b); }
+            else if (std::sscanf(row, "stick %d %d", &a, &b) == 2) { if (a >= 0 && a < sWays && b >= 0 && b < aActions) padStickMap[a] = uint8_t(b); }
             else if (std::sscanf(row, "raw %d %d %159[^\n]", &a, &b, name) == 3 && a >= 0 && a < bAll && b > 0 && b < 2048) padCalibration[name][a] = b;
         }
         std::fclose(f);
+        if (version >= kPadVersion) std::copy(std::begin(mapped), std::end(mapped), padMap);
+        else RUNTIME_LOG("[pad] gamepad.cfg version " << version << ": button jobs back to the PS2 ones" << std::endl);
     }
     static void padInputs(Pad &p, const bool *has, const float *low)
     {
@@ -59,8 +74,13 @@
             {106, 198}, {107, 199}, {109, 196, 4}, {108, 197, 66, 82}, {19, 1001 + 16 * 2}, {20, 1000 + 16 * 2}, {21, 1001 + 15 * 2}, {22, 1000 + 15 * 2}};
         for (int b = 0; b < bButtons; ++b) p.raw[b] = first[b];
         const bool z = has[11] && has[14], r = has[12] && has[13];
-        p.raw[bLX] = {1000}; p.raw[bLY] = {1002}; p.raw[bRX] = {1000 + (z || !r ? 11 : 12) * 2}; p.raw[bRY] = {1000 + (z || !r ? 14 : 13) * 2};
-        if (z && r && !has[17] && !has[18] && !has[22] && !has[23]) // older PlayStation pads: the triggers are RX and RY
+        // A stick goes from -1 to 1; an axis that starts at 0 is a trigger (report #77, OPPO CPH1823: "pressing gas spins",
+        // seen as the camera turning when the triggers are Z/RZ and the right stick RX/RY). Then RX/RY are the stick.
+        const bool zTriggers = z && r && low[11] > -0.5f && low[14] > -0.5f;
+        const bool zStick = z && !zTriggers;
+        p.raw[bLX] = {1000}; p.raw[bLY] = {1002}; p.raw[bRX] = {1000 + (zStick || !r ? 11 : 12) * 2}; p.raw[bRY] = {1000 + (zStick || !r ? 14 : 13) * 2};
+        if (zTriggers) { p.raw[bL2].push_back(1000 + 11 * 2); p.raw[bR2].push_back(1000 + 14 * 2); }
+        if (zStick && r && !has[17] && !has[18] && !has[22] && !has[23]) // older PlayStation pads: the triggers are RX and RY
             for (int i = 0; i < 2; ++i) { const int a = 12 + i; if (low[a] < -0.5f) { p.axis[a] = -1; p.silent[a] = true; } p.raw[bL2 + i].push_back(low[a] < -0.5f ? 2000 + a : 1000 + a * 2); }
         if (const auto c = padCalibration.find(p.name); c != padCalibration.end())
             for (const auto &[b, raw] : c->second) { p.raw[b] = {raw}; if (raw >= 2000 && raw < 2048) { p.axis[raw - 2000] = -1; p.silent[raw - 2000] = true; } }
@@ -107,7 +127,8 @@
         }
         if (p.name.empty()) p.name = "Gamepad";
         padInputs(p, has, low);
-        RUNTIME_LOG("[pad] " << p.name << " vendor " << p.vendor << std::endl);
+        std::string ranges; for (int a = 0; a < 48; ++a) if (has[a]) ranges += " " + std::to_string(a) + ":" + std::to_string(int(low[a]));
+        RUNTIME_LOG("[pad] " << p.name << " vendor " << p.vendor << ", axes (lowest)" << ranges << ", right stick " << (p.raw[bRX][0] - 1000) / 2 << "/" << (p.raw[bRY][0] - 1000) / 2 << std::endl);
         if (pads.size() >= 8) pads.erase(pads.begin());
         pads.push_back(std::move(p));
         return pads.back();
@@ -124,6 +145,7 @@
                 const float v = std::clamp(AMotionEvent_getAxisValue(e, a, 0), -1.0f, 1.0f);
                 if (v != 0) p.silent[a] = false;
                 if (!p.silent[a]) p.axis[a] = v; // silent: a trigger resting at -1 that has not been heard from yet
+                if (std::abs(v) > 0.6f && !p.toldAxis[a]) { p.toldAxis[a] = true; RUNTIME_LOG("[pad] " << p.name << ": axis " << a << (v < 0 ? " -" : " +") << std::endl); } // for reports: which axis a stick moves
             }
             return 1;
         }
@@ -134,6 +156,7 @@
             if (!system && (named || from(AINPUT_SOURCE_GAMEPAD) || from(AINPUT_SOURCE_JOYSTICK) || (from(AINPUT_SOURCE_DPAD) && code >= 19 && code <= 23)))
             {
                 Pad &p = padFind(app, id); p.key[code] = AKeyEvent_getAction(e) != AKEY_EVENT_ACTION_UP; if (p.key[code]) p.brief[code] = true;
+                if (p.key[code] && !p.told[code]) { p.told[code] = true; RUNTIME_LOG("[pad] " << p.name << ": key " << code << std::endl); } // for reports (L3/R3 that do nothing)
                 return 1;
             }
         }
@@ -144,7 +167,7 @@
     static void appEvent(android_app *app, int32_t what)
     {
         if (what == APP_CMD_PAUSE) { rr_touch::away = true; if (IsAudioDeviceReady()) SetMasterVolume(0); }
-        if (what == APP_CMD_RESUME) { cameBack = rr_touch::away.load(); rr_touch::away = false; if (IsAudioDeviceReady()) SetMasterVolume(1); }
+        if (what == APP_CMD_RESUME) { cameBack = rr_touch::away.load(); rr_touch::backAt = rr_touch::now(); rr_touch::away = false; if (IsAudioDeviceReady()) SetMasterVolume(1); }
         if (what == APP_CMD_DESTROY) rr_touch::away = false;
         if (appNext) appNext(app, what);
     }
@@ -153,7 +176,12 @@
     {
         for (int b = 0; b < bAll; ++b) if (const float x = b >= bButtons ? padStick(p.value(b)) : p.value(b); std::abs(x) > std::abs(v[b])) v[b] = x;
     }
-    static bool padDoes(const float *v, int action) { for (int b = 0; b < bButtons; ++b) if (padMap[b] == action && v[b] > 0.35f) return true; return false; }
+    static bool padDoes(const float *v, int action)
+    {
+        for (int b = 0; b < bButtons; ++b) if (padMap[b] == action && v[b] > 0.35f) return true;
+        for (int w = 0; w < sWays; ++w) if (padStickMap[w] == action && padStickValue(v, w) > 0.5f) return true;
+        return false;
+    }
     static float padSteer(const float *v) { return padDoes(v, aTurnLeft) ? -1.0f : padDoes(v, aTurnRight) ? 1.0f : v[bLX]; }
     static void padTick(const Game &g)
     {
@@ -172,7 +200,7 @@
             static constexpr struct { int action, slot; } jobs[] = {{aGas, 3}, {aDrift, 4}, {aBrake, 5}, {aReset, 6}, {aSkill1, 7}, {aSkill2, 8}, {aRear, 9}, {aStunt, 10}, {aCamera, 11}, {aHorn, 0}};
             for (const auto &j : jobs) if (padDoes(v, j.action)) mask |= g.masks[j.slot];
             if (padDoes(v, aPause)) mask |= 0x800;
-            second = uint64_t(mask & 0xffff) | uint64_t(wheel(padSteer(v))) << 16 | uint64_t(axis(v[bLY])) << 24 | 0x808000000000ull;
+            second = uint64_t(mask & 0xffff) | uint64_t(wheel(padSteer(v))) << 16 | uint64_t(axis(v[bLY])) << 24 | 0x80ull << 32 | uint64_t(padStickJobs() || v[bRY] == 0 ? 0x80 : axis(v[bRY])) << 40;
         }
         rr_touch::second = second;
         bool used = false; static int lastDir = -1; static double nextStep = 0;

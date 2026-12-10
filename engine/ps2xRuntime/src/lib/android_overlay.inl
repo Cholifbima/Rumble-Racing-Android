@@ -72,6 +72,7 @@ namespace android_overlay
         if (clock > 0) { std::snprintf(text, sizeof(text), "CPU clock %.2f GHz", clock / 1e6); lines.push_back(text); }
         if (const uint32_t us = hw_share::gpuMicros.load()) std::snprintf(text, sizeof(text), "GPU %.1f ms  (%.0f%%)", us / 1000.0, std::min(100.0, us / 166.67));
         else std::snprintf(text, sizeof(text), "GPU --");
+        if (const int step = hw_share::gpuStep.load(); step >= 0) { const size_t n = std::strlen(text); std::snprintf(text + n, sizeof(text) - n, "  step %d", step); }
         lines.push_back(text);
 
         long pages = 0, resident = 0, total = 0, available = 0;

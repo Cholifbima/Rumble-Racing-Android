@@ -4,6 +4,9 @@
     enum FrontPage { fpNone, fpSave, fpCode };
     static FrontPage frontPage = fpNone;
     static bool indo() { return rr_lang::indonesian(); }
+    struct Mark { bool cheat = false, outside = false; }; // see "marks" below
+    static Mark playing;
+    static void writeMark(const std::string &id, Mark m);
     static bool writeFile(const std::string &path, const void *data, size_t size)
     {
         const std::string fresh = path + ".new"; FILE *f = std::fopen(fresh.c_str(), "wb");
@@ -59,6 +62,7 @@
             if (const auto old = readFile(savePath("auto", ".sav").c_str(), 1u << 16); rr_save::good(d) && old != d)
             {
                 if (!writeFile(savePath("auto", ".sav"), d.data(), d.size())) RUNTIME_ERROR("[save] cannot write auto.sav" << std::endl);
+                writeMark("auto", playing);
                 if (shotNew) { writeShot("auto"); shotNew = false; }
             }
         }
@@ -97,10 +101,57 @@
             if (d[at] == 8 && d[at + 1] == 0 && d[at + 0x18] < 2) { std::vector<uint8_t> one(d.begin() + long(at), d.begin() + long(at + rr_save::kSize)); if (rr_save::good(one)) return one; }
         return {};
     }
+    // ---- marks: saves/<id>.mark says whether a save ever met a cheat (fun cheats, or a cheat code taken) or came from outside
+    // (a file the player put in the folder). The game in play carries its own (auto.mark) into every save made from it.
+    static Mark readMark(const std::string &id)
+    {
+        const auto d = readFile(savePath(id, ".mark").c_str(), 256); const std::string t(d.begin(), d.end());
+        return {t.find("cheat") != t.npos, t.find("outside") != t.npos};
+    }
+    static void writeMark(const std::string &id, Mark m)
+    {
+        const std::string t = std::string(m.cheat ? "cheat\n" : "") + (m.outside ? "outside\n" : "") + (!m.cheat && !m.outside ? "own\n" : "");
+        writeFile(savePath(id, ".mark"), t.data(), t.size());
+    }
+    static void markTick() // every picture: a cheat used now marks the game in play
+    {
+        if (rr_touch::cheatUsed && !playing.cheat) { playing.cheat = true; writeMark("auto", playing); }
+    }
+    static void markTag(float right, float y, Mark m) // red tags, right-aligned at right
+    {
+        for (int k = 0; k < 2; ++k)
+        {
+            if (!(k ? m.outside : m.cheat)) continue;
+            const char *t = k ? (indo() ? "Save luar" : "Outside save") : "Cheated"; const float size = 0.034f * H, w = wordWidth(t, size) + 0.03f * H;
+            right -= w; DrawRectangleRounded({right, y, w, 0.052f * H}, 0.4f, 6, k ? Color{40, 120, 220, 255} : Color{210, 40, 40, 255}); word(t, right + w / 2, y + 0.026f * H, size, WHITE, true);
+            right -= 0.01f * H;
+        }
+    }
     // ---- the list
     static bool saveOnly = false; // choosing where to save
-    struct Slot { std::string id, when; std::vector<uint8_t> data; rr_save::Summary sum; time_t time = 0; Texture2D picture{}; };
+    struct Slot { std::string id, when; std::vector<uint8_t> data; rr_save::Summary sum; time_t time = 0; Texture2D picture{}; Mark mark; };
     static std::vector<Slot> slots;
+    // The slot the game in play came from (loaded) or went to (saved): saves/current.txt. The autosave is always the game in play.
+    static std::string currentId;
+    static void setCurrent(const std::string &id) { currentId = id; writeFile(savesDir() + "current.txt", id.data(), id.size()); }
+    // Names: the player's name is the first of two 11-byte records at 2 (8 letters and a 0, as the game's name entry writes them);
+    // the record tables (0x180-0x1900) and the championship results (0x1918 + 100 each) hold the name of whoever set them,
+    // in fields of at least 9 bytes (seen in a PS2 save: 68 record and 13 result fields with the player's name).
+    static bool nameChar(char c) { return std::isalnum(uint8_t(c)) || c == ' '; }
+    static void renamePlayer(std::vector<uint8_t> &d, const std::string &name)
+    {
+        std::string old; for (int i = 2; i < 11 && d[i]; ++i) old += char(d[i]);
+        const auto put = [&](size_t at) { for (size_t i = 0; i < 9; ++i) d[at + i] = i < name.size() ? uint8_t(name[i]) : 0; };
+        if (old.size() >= 2)
+            for (size_t at = 0x180; at + 9 < 0x1900; ++at)
+                if (!d[at - 1] && !std::memcmp(&d[at], old.data(), old.size()) && !d[at + old.size()]) put(at);
+        if (old.size() >= 2) // the championship results: 13 of 100 bytes from 0x1910 (place, time, then the name at +8)
+            for (size_t at = 0x1918; at < 0x1918 + 13 * 100; at += 100)
+                if (!std::memcmp(&d[at], old.data(), old.size()) && !d[at + old.size()]) put(at);
+        put(2);
+        const uint32_t sum = rr_save::sum(d.data()); std::memcpy(d.data() + 0x2540, &sum, 4);
+    }
+    static int editWhat = 0; static std::string editText, editId; // 1 a save's name, 2 the player's name
     static int slotOpen = -1, slotSure = 0; static float slotScroll = 0; static std::string slotNote; static double slotNoteAt = -10;
     static void scanSaves()
     {
@@ -112,11 +163,16 @@
         for (const auto &f : std::vector<std::string>(files)) // unpack what the player put here
         {
             const size_t dot = f.rfind('.');
-            if (f[0] == '.' || (dot != f.npos && (f.substr(dot) == ".sav" || f.substr(dot) == ".png" || f.substr(dot) == ".new"))) continue;
+            if (f[0] == '.' || (dot != f.npos && (f.substr(dot) == ".sav" || f.substr(dot) == ".png" || f.substr(dot) == ".new" || f.substr(dot) == ".mark"))) continue;
             const std::string id = dot == f.npos ? f : f.substr(0, dot);
             if (has(id + ".sav")) continue;
-            if (const auto d = foreign(readFile((savesDir() + f).c_str(), 16u << 20)); !d.empty() && writeFile(savePath(id, ".sav"), d.data(), d.size())) files.push_back(id + ".sav");
+            if (const auto d = foreign(readFile((savesDir() + f).c_str(), 16u << 20)); !d.empty() && writeFile(savePath(id, ".sav"), d.data(), d.size())) { files.push_back(id + ".sav"); writeMark(id, {false, true}); files.push_back(id + ".mark"); }
         }
+        // A .sav with no mark: from outside, once marks exist (saves/.marks); before that every save was made here.
+        const bool marking = has(".marks");
+        for (const auto &f : std::vector<std::string>(files))
+            if (f.size() > 4 && f.substr(f.size() - 4) == ".sav" && !has(f.substr(0, f.size() - 4) + ".mark")) writeMark(f.substr(0, f.size() - 4), {false, marking});
+        if (!marking) writeFile(savesDir() + ".marks", "1", 1);
         for (const auto &f : files)
         {
             if (f.size() < 5 || f.substr(f.size() - 4) != ".sav") continue;
@@ -124,11 +180,13 @@
             if (!rr_save::good(s.data)) continue;
             s.sum = rr_save::look(s.data);
             struct stat st{}; if (!stat(savePath(s.id, ".sav").c_str(), &st)) s.time = st.st_mtime;
+            s.mark = readMark(s.id);
             char t[40]; std::strftime(t, sizeof t, "%d-%m-%Y  %H:%M", std::localtime(&s.time)); s.when = t;
             if (const auto p = readFile(savePath(s.id, ".png").c_str(), 4u << 20); !p.empty())
                 if (Image im = LoadImageFromMemory(".png", p.data(), int(p.size())); im.data) { s.picture = LoadTextureFromImage(im); UnloadImage(im); GenTextureMipmaps(&s.picture); SetTextureFilter(s.picture, TEXTURE_FILTER_TRILINEAR); }
             slots.push_back(std::move(s));
         }
+        { const auto c = readFile((savesDir() + "current.txt").c_str(), 256); currentId.assign(c.begin(), c.end()); }
         if (saveOnly) std::erase_if(slots, [](const Slot &s) { return s.id == "auto" || s.id == "auto-before"; });
         std::sort(slots.begin(), slots.end(), [](const Slot &a, const Slot &b) { if ((a.id == "auto") != (b.id == "auto")) return a.id == "auto"; return a.time > b.time; });
     }
@@ -152,6 +210,11 @@
             say("RUMBLE RACING", r.x + r.width / 2, r.y + r.height / 2, r.height * 0.18f, Color{255, 255, 255, 150}, true);
         }
     }
+    static void inUse(float x, float y) // the mark on the slot in play
+    {
+        const char *t = indo() ? "Dipakai" : "In use"; const float size = 0.034f * H, w = wordWidth(t, size) + 0.03f * H;
+        DrawRectangleRounded({x, y, w, 0.052f * H}, 0.4f, 6, kYellow); word(t, x + w / 2, y + 0.026f * H, size, BLACK, true);
+    }
     static void bar(Rectangle r, int percent)
     {
         DrawRectangleRounded(r, 1, 6, Color{255, 255, 255, 50});
@@ -165,9 +228,30 @@
     {
         const auto d = nowState();
         if (!rr_save::good(d) || !writeFile(savePath(id, ".sav"), d.data(), d.size())) { note("Gagal menyimpan.", "Could not save."); return false; }
+        setCurrent(id); writeMark(id, playing);
         if (lastShot.data) writeShot(id); else copyFile(savePath("auto", ".png"), savePath(id, ".png"));
         note("Tersimpan.", "Saved.");
         return true;
+    }
+    static void nameEditor(const Slot &s);
+    static void eggList(const Slot &s) // the easter eggs of a save: the car each one gives, found or not
+    {
+        focusPage(4003);
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 170});
+        const Rectangle box{W / 2 - 0.86f * H, 0.10f * H, 1.72f * H, 0.80f * H};
+        DrawRectangleRec(box, Color{6, 6, 22, 240}); silver(box);
+        char t[96]; std::snprintf(t, sizeof t, "%s  %d/%d", indo() ? "Easter Egg" : "Easter Eggs", s.sum.eggs, rr_save::kEggs);
+        say(t, W / 2, box.y + 0.065f * H, 0.056f * H, kYellow, true);
+        say(indo() ? "Tiap telur tersembunyi di trek membuka satu mobil." : "Each egg hidden on a track opens one car.", W / 2, box.y + 0.120f * H, 0.034f * H, Color{200, 200, 220, 255}, true);
+        for (int i = 0; i < rr_save::kEggs; ++i)
+        {
+            const bool got = s.sum.eggMask >> i & 1; const float x = box.x + 0.12f * H + float(i / 7) * 0.80f * H, y = box.y + 0.20f * H + float(i % 7) * 0.068f * H;
+            if (got) DrawCircleV({x, y}, 0.016f * H, kYellow); else DrawRing({x, y}, 0.012f * H, 0.017f * H, 0, 360, 24, Color{150, 156, 170, 220});
+            const std::string car = guestText(peek<uint32_t>(0x1eac80 + uint32_t(rr_save::kFirstEggCar + i) * 28));
+            say(car.c_str(), x + 0.04f * H, y, 0.040f * H, got ? WHITE : Color{140, 146, 160, 255});
+            say(got ? (indo() ? "sudah" : "found") : (indo() ? "belum" : "not yet"), x + 0.58f * H, y, 0.032f * H, got ? kYellow : Color{140, 146, 160, 255}, true);
+        }
+        if (pill({W / 2 - 0.18f * H, box.y + box.height - 0.12f * H, 0.36f * H, 0.085f * H}, "Back", true) || padBack() || IsKeyPressed(KEY_BACK)) { editWhat = 0; press.armed = false; }
     }
     static void saveMenu()
     {
@@ -202,13 +286,18 @@
             {
                 const Slot &s = slots[size_t(i - 1)]; const float x = r.x + 0.025f * H, y = r.y + ph; char t[80];
                 slotPicture(s, {r.x, r.y, cw, ph});
-                say(slotTitle(s.id).c_str(), x, y + 0.033f * H, 0.044f * H, on || s.id == "auto" ? kYellow : WHITE);
-                std::snprintf(t, sizeof t, "%d%%", s.sum.percent); say(t, r.x + cw - 0.025f * H - wordWidth(t, 0.046f * H), y + 0.033f * H, 0.046f * H, kYellow);
+                std::snprintf(t, sizeof t, "%d%%", s.sum.percent); const float pw = wordWidth(t, 0.046f * H);
+                sayFit(slotTitle(s.id), x, y + 0.033f * H, 0.044f * H, cw - 0.05f * H - pw - 0.03f * H, on || s.id == "auto" ? kYellow : WHITE);
+                say(t, r.x + cw - 0.025f * H - pw, y + 0.033f * H, 0.046f * H, kYellow);
+                if (s.id == currentId) inUse(r.x + 0.015f * H, r.y + 0.015f * H);
+                markTag(r.x + cw - 0.015f * H, r.y + 0.015f * H, s.mark);
                 bar({x, y + 0.063f * H, cw - 0.05f * H, 0.010f * H}, s.sum.percent);
-                std::snprintf(t, sizeof t, "%s   %s %d/13", playerOf(s).c_str(), indo() ? "Piala" : "Cups", s.sum.cups); say(t, x, y + 0.098f * H, 0.036f * H, kText);
+                std::snprintf(t, sizeof t, "%s   %s %d/13   %s %d/%d", playerOf(s).c_str(), indo() ? "Piala" : "Cups", s.sum.cups, indo() ? "Telur" : "Eggs", s.sum.eggs, rr_save::kEggs);
+                sayFit(t, x, y + 0.098f * H, 0.036f * H, cw - 0.05f * H, kText);
                 say(s.when.c_str(), x, y + 0.138f * H, 0.034f * H, Color{170, 175, 230, 255});
             }
-            DrawRectangleLinesEx(r, on ? 4 : 2, on ? kYellow : Color{170, 178, 190, 220});
+            const bool used = i > 0 && slots[size_t(i - 1)].id == currentId;
+            DrawRectangleLinesEx(r, on || used ? 4 : 2, on || used ? kYellow : Color{170, 178, 190, 220});
             if (slotOpen < 0 && !slid && clicked(r) && (padMode || (press.now.y > top && press.now.y < H - 0.15f * H))) pickedCard = i;
         }
         EndScissorMode();
@@ -227,27 +316,42 @@
             return;
         }
         const Slot s = slots[size_t(slotOpen)];
+        if (editWhat == 3) { eggList(s); return; }
+        if (editWhat) { nameEditor(s); return; }
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 150});
-        const Rectangle box{W / 2 - 0.86f * H, 0.14f * H, 1.72f * H, 0.72f * H};
+        // Picture and facts on top, the career bar, a row for names and eggs, then the main buttons.
+        const Rectangle box{W / 2 - 0.86f * H, 0.07f * H, 1.72f * H, 0.86f * H};
         DrawRectangleRec(box, Color{6, 6, 22, 240}); silver(box);
         const Rectangle pic{box.x + 0.05f * H, box.y + 0.06f * H, 0.80f * H, 0.80f * H * 0.45f}; slotPicture(s, pic); DrawRectangleLinesEx(pic, 2, Color{170, 178, 190, 220});
-        const float x = pic.x + pic.width + 0.05f * H; float y = pic.y + 0.03f * H; char t[96];
-        const auto row = [&](const char *a, const char *v) { say(a, x, y, 0.042f * H, Color{170, 175, 230, 255}); say(v, x + 0.24f * H, y, 0.042f * H, WHITE); y += 0.060f * H; };
-        say(slotTitle(s.id).c_str(), x, y, 0.056f * H, kYellow); y += 0.075f * H;
-        row(indo() ? "Pemain" : "Player", playerOf(s).c_str());
+        const float x = pic.x + pic.width + 0.05f * H, vx = x + 0.22f * H, room = box.x + box.width - 0.05f * H - vx; float y = pic.y + 0.10f * H; char t[96];
+        const auto row = [&](const char *a, const std::string &v) { say(a, x, y, 0.040f * H, Color{170, 175, 230, 255}); sayFit(v, vx, y, 0.040f * H, room, WHITE); y += 0.052f * H; };
+        const bool mine = s.id != "auto" && s.id != "auto-before";
+        sayFit(slotTitle(s.id), x, pic.y + 0.03f * H, 0.056f * H, box.x + box.width - 0.05f * H - x, kYellow);
+        row(indo() ? "Pemain" : "Player", playerOf(s));
         std::snprintf(t, sizeof t, "%d/13 (%d %s)", s.sum.cups, s.sum.gold, indo() ? "emas" : "gold"); row(indo() ? "Piala" : "Cups", t);
         std::snprintf(t, sizeof t, "%d/36", s.sum.cars); row(indo() ? "Mobil" : "Cars", t);
         std::snprintf(t, sizeof t, "%d/15", std::min(s.sum.tracks, 15)); row(indo() ? "Trek" : "Tracks", t);
-        row(indo() ? "Tanggal" : "Date", s.when.c_str());
-        std::snprintf(t, sizeof t, "%s %d%%", indo() ? "Karier" : "Career", s.sum.percent); say(t, pic.x, pic.y + pic.height + 0.055f * H, 0.048f * H, kYellow);
-        bar({pic.x + 0.36f * H, pic.y + pic.height + 0.048f * H, box.x + box.width - pic.x - 0.42f * H, 0.016f * H}, s.sum.percent);
-        const bool mine = s.id != "auto" && s.id != "auto-before"; const int n = saveOnly ? 3 : mine ? 4 : 2; const float bw = 0.36f * H, bg = 0.045f * H, by = box.y + box.height - 0.145f * H; float bx = W / 2 - (bw * n + bg * (n - 1)) / 2;
+        std::snprintf(t, sizeof t, "%d/%d", s.sum.eggs, rr_save::kEggs); row(indo() ? "Telur" : "Eggs", t);
+        row(indo() ? "Tanggal" : "Date", s.when);
+        if (s.id == currentId) inUse(pic.x + 0.015f * H, pic.y + 0.015f * H);
+        markTag(pic.x + pic.width - 0.015f * H, pic.y + 0.015f * H, s.mark);
+        const float careerY = pic.y + pic.height + 0.060f * H;
+        std::snprintf(t, sizeof t, "%s %d%%", indo() ? "Karier" : "Career", s.sum.percent); say(t, pic.x, careerY, 0.048f * H, kYellow);
+        bar({pic.x + 0.36f * H, careerY - 0.008f * H, box.x + box.width - pic.x - 0.42f * H, 0.016f * H}, s.sum.percent);
+        { // names and eggs
+            const int k = mine ? 3 : 2; const float w = 0.46f * H, g = 0.045f * H, sy = careerY + 0.065f * H; float sx = W / 2 - (w * k + g * (k - 1)) / 2;
+            const auto small = [&](const char *label) { const Rectangle r{sx, sy, w, 0.080f * H}; sx += w + g; return pill(r, label, false); };
+            if (mine && small(indo() ? "Ganti Nama Save" : "Rename Save")) { editWhat = 1; editId = s.id; editText = s.id.rfind("slot-", 0) == 0 ? "" : s.id; ime::show(editText); press.armed = false; }
+            if (small(indo() ? "Ganti Nama Pemain" : "Rename Player")) { editWhat = 2; editId = s.id; editText = s.sum.name; ime::show(editText); press.armed = false; }
+            if (small(indo() ? "Lihat Telur" : "See Eggs")) { editWhat = 3; press.armed = false; }
+        }
+        const int n = saveOnly ? 3 : mine ? 4 : 2; const float bw = 0.36f * H, bg = 0.045f * H, by = box.y + box.height - 0.135f * H; float bx = W / 2 - (bw * n + bg * (n - 1)) / 2;
         const auto button = [&](const char *label, bool bright) { const Rectangle r{bx, by, bw, 0.090f * H}; bx += bw + bg; return pill(r, label, bright); };
         if (button("Back", false) || padBack() || IsKeyPressed(KEY_BACK)) { slotOpen = -1; press.armed = false; return; }
         if (mine && button(slotSure == 1 ? (indo() ? "Yakin hapus?" : "Really?") : indo() ? "Hapus" : "Delete", slotSure == 1))
         {
             if (slotSure != 1) slotSure = 1;
-            else { std::remove(savePath(s.id, ".sav").c_str()); std::remove(savePath(s.id, ".png").c_str()); note("Dihapus.", "Deleted."); scanSaves(); return; }
+            else { std::remove(savePath(s.id, ".sav").c_str()); std::remove(savePath(s.id, ".png").c_str()); std::remove(savePath(s.id, ".mark").c_str()); note("Dihapus.", "Deleted."); scanSaves(); return; }
         }
         if (mine && button(slotSure == 2 ? (indo() ? "Yakin timpa?" : "Really?") : indo() ? "Timpa" : "Overwrite", saveOnly || slotSure == 2))
         {
@@ -258,13 +362,68 @@
         {
             if (s.id != "auto") // what was being played stays available
             {
-                if (s.id != "auto-before") { copyFile(savePath("auto", ".sav"), savePath("auto-before", ".sav")); copyFile(savePath("auto", ".png"), savePath("auto-before", ".png")); }
+                if (s.id != "auto-before") { copyFile(savePath("auto", ".sav"), savePath("auto-before", ".sav")); copyFile(savePath("auto", ".png"), savePath("auto-before", ".png")); copyFile(savePath("auto", ".mark"), savePath("auto-before", ".mark")); }
                 copyFile(savePath(s.id, ".png"), savePath("auto", ".png"));
             }
             if (lastShot.data) { UnloadImage(lastShot); lastShot = {}; }
-            shotNew = false;
+            shotNew = false; if (s.id != "auto") setCurrent(s.id);
             { std::lock_guard lock(rr_save::mutex); rr_save::load = s.data; }
+            playing = s.mark; rr_touch::cheatUsed = false; writeMark("auto", playing); // the cheats still on mark it again in the next race
             note("Berhasil dimuat.", "Loaded."); slotOpen = -1; press.armed = false;
+        }
+    }
+    // Typing a new name with the phone's keyboard (it covers the lower half, so everything sits at the top).
+    static void nameEditor(const Slot &s)
+    {
+        focusPage(4002);
+        const bool player = editWhat == 2; const size_t most = player ? 8 : 24;
+        if (!ime::open) ime::show(editText);
+        if (std::string t = ime::current(); t != editText)
+            { editText.clear(); for (const char c : t) if ((player ? nameChar(c) : nameChar(c) || c == '-' || c == '_' || c == '(' || c == ')') && editText.size() < most) editText += c; }
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 200});
+        say(player ? (indo() ? "Nama Pemain" : "Player Name") : (indo() ? "Nama Save" : "Save Name"), W / 2, 0.075f * H, 0.060f * H, kYellow, true);
+        const Rectangle field{W / 2 - 0.75f * H, 0.135f * H, 1.5f * H, 0.115f * H};
+        DrawRectangleRec(field, Color{6, 6, 30, 240}); DrawRectangleLinesEx(field, 3, kYellow);
+        const std::string shown = editText + (std::fmod(GetTime(), 1.0) < 0.5 ? "_" : " ");
+        say(shown.c_str(), field.x + 0.03f * H, field.y + field.height / 2, 0.060f * H, WHITE);
+        char t[96]; std::snprintf(t, sizeof t, indo() ? "Huruf, angka, spasi; paling banyak %zu" : "Letters, digits, spaces; at most %zu", most);
+        say(t, W / 2, field.y + field.height + 0.045f * H, 0.034f * H, Color{200, 200, 220, 255}, true);
+        if (clicked(field)) ime::show(editText);
+        std::string name = editText; while (!name.empty() && name.back() == ' ') name.pop_back(); while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+        const float bw = 0.36f * H, bh = 0.085f * H;
+        const bool leave = pill({0.04f * H, 0.02f * H, bw, bh}, indo() ? "Batal" : "Cancel", false) || padBack() || IsKeyPressed(KEY_BACK);
+        const bool ok = pill({W - 0.04f * H - bw, 0.02f * H, bw, bh}, indo() ? "Simpan" : "Save", !name.empty());
+        if (ok && !name.empty())
+        {
+            if (!player)
+            {
+                if (name == s.id) {}
+                else if (FileExists(savePath(name, ".sav").c_str()) || name == "auto" || name == "auto-before" || name == "current") { note("Nama itu sudah dipakai.", "That name is taken."); return; }
+                else
+                {
+                    std::rename(savePath(s.id, ".sav").c_str(), savePath(name, ".sav").c_str()); std::rename(savePath(s.id, ".png").c_str(), savePath(name, ".png").c_str()); std::rename(savePath(s.id, ".mark").c_str(), savePath(name, ".mark").c_str());
+                    if (currentId == s.id) setCurrent(name);
+                    note("Nama diganti.", "Renamed.");
+                }
+            }
+            else
+            {
+                // The autosave is the game in play: its name goes into the game too, and from there into every save after.
+                std::vector<uint8_t> d = s.id == "auto" ? nowState() : s.data;
+                if (rr_save::good(d))
+                {
+                    renamePlayer(d, name);
+                    if (s.id == "auto") { std::lock_guard lock(rr_save::mutex); rr_save::load = d; }
+                    writeFile(savePath(s.id, ".sav"), d.data(), d.size());
+                    note("Nama pemain diganti.", "Player renamed.");
+                }
+            }
+        }
+        if (ok || leave)
+        {
+            editWhat = 0; ime::hide(); press.armed = false;
+            const std::string keep = !player && ok && !name.empty() && !FileExists(savePath(s.id, ".sav").c_str()) ? name : s.id;
+            scanSaves(); for (size_t i = 0; i < slots.size(); ++i) if (slots[i].id == keep) slotOpen = int(i);
         }
     }
     static void startSaves()
@@ -272,6 +431,7 @@
         mkdir(savesDir().c_str(), 0770);
         auto d = readFile(savePath("auto", ".sav").c_str(), 1u << 16);
         if (rr_save::good(d)) { std::lock_guard lock(rr_save::mutex); rr_save::load = std::move(d); }
+        playing = readMark("auto");
         rr_save::boot = true;
     }
     // ---- codes (the PS2's password screen)
@@ -294,7 +454,7 @@
         else if (got == 2) note("Semua mobil, trek, dan cup terbuka!", "All cars, tracks and cups unlocked!");
         else if (got >= 200) { slotNote = (indo() ? "Mobil terbuka: " : "Car unlocked: ") + guestText(peek<uint32_t>(0x1eac80 + uint32_t(got - 200) * 28)); slotNoteAt = GetTime(); }
         else if (got >= 100) note("Kejuaraan terbuka!", "Championship unlocked!");
-        if (got > 1) codeText.clear();
+        if (got > 1) { codeText.clear(); rr_touch::cheatUsed = true; } // a code taken: the game in play is marked Cheated
         if (GetTime() - slotNoteAt < 4) say(slotNote.c_str(), W / 2, 0.315f * H, 0.048f * H, kYellow, true);
         static const char *rows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
         const float k = 0.150f * H, h = 0.116f * H;

@@ -138,7 +138,7 @@
         int chosen = padWizard && wizardStep < bButtons ? order[wizardStep] : edit;
         const float u = 0.86f * H, cx = W / 2, cy = 0.485f * H;
         static constexpr int columns[2][8] = {{bL2, bL1, bL3, bSelect, bUp, bLeft, bRight, bDown}, {bR2, bR1, bStart, bY, bX, bB, bA, bR3}};
-        const float ch = 0.080f * H, step = 0.090f * H, cw = std::max(0.30f * H, W / 2 - 0.47f * H - 0.05f * W);
+        const float ch = 0.080f * H, step = 0.085f * H, cw = std::max(0.30f * H, W / 2 - 0.47f * H - 0.05f * W);
         Rectangle chips[bButtons]{};
         for (int s = 0; s < 2; ++s) for (int i = 0; i < 8; ++i)
         {
@@ -165,7 +165,10 @@
         }
         if (!padWizard && edit < 0)
         {
-            say(indo() ? "Stik kiri: belok     Stik kanan: kamera" : "Left stick: steer     Right stick: camera", W / 2, 0.850f * H, 0.036f * H, Color{200, 204, 225, 255}, true);
+            { // the right stick's ways: tap the right stick of the picture (no row of its own: it crowded the page)
+                const Vector2 rs{cx + 0.14f * u, cy + 0.10f * u}; // where padPicture draws it
+                if (clicked({rs.x - 0.09f * u, rs.y - 0.09f * u, 0.18f * u, 0.18f * u})) { edit = 99; press.armed = false; }
+            }
             const float w = 0.34f * H, h = 0.072f * H, y = 0.893f * H, gap = 0.04f * H; float x = W / 2 - (w * 4 + gap * 3) / 2;
             const auto key = [&](const char *t) { const Rectangle r{x, y, w, h}; x += w + gap; return pill(r, t, false); };
             static constexpr const char *looks[4] = {"Auto", "Xbox", "PlayStation", "Nintendo"}; char t[40]; std::snprintf(t, sizeof t, indo() ? "Tipe: %s" : "Type: %s", looks[padStyle]);
@@ -177,25 +180,44 @@
             }
             if (key(indo() ? "Kembalikan Awal" : "Defaults"))
             {
-                std::copy(std::begin(kPadFirst), std::end(kPadFirst), padMap);
+                std::copy(std::begin(kPadFirst), std::end(kPadFirst), padMap); std::fill(std::begin(padStickMap), std::end(padStickMap), uint8_t(aNone));
                 if (!pads.empty()) { padCalibration.erase(pads.back().name); pads.clear(); } // found again, as new, at the next press
                 padSave();
             }
             if (leave) { padPage = false; press.armed = false; }
         }
         else if (padWizard) padWizardRun(look);
+        else if (edit == 99) // the four ways of the right stick, each with a job (none: the stick turns the camera)
+        {
+            static constexpr const char *ways[2][sWays] = {{"Right stick up", "Right stick down", "Right stick left", "Right stick right"}, {"Stik kanan atas", "Stik kanan bawah", "Stik kanan kiri", "Stik kanan kanan"}};
+            const float rowH = 0.095f * H; const Rectangle box{W / 2 - 0.62f * H, 0.16f * H, 1.24f * H, 0.125f * H + rowH * sWays + 0.03f * H};
+            DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 140}); DrawRectangleRec(box, Color{6, 6, 22, 250}); silver(box);
+            say(indo() ? "Stik kanan" : "Right stick", W / 2, box.y + 0.058f * H, 0.056f * H, kYellow, true);
+            bool done = padBack() || IsKeyPressed(KEY_BACK);
+            if (!done && press.released && press.armed && !CheckCollisionPointRec(press.start, box) && !CheckCollisionPointRec(press.now, box)) done = true;
+            for (int w = 0; w < sWays && !done; ++w)
+            {
+                const Rectangle r{box.x + 0.03f * H, box.y + 0.125f * H + rowH * w, box.width - 0.06f * H, rowH - 6};
+                const std::string t = std::string(ways[indo()][w]) + ": " + (padStickMap[w] || padStickJobs() ? rr_lang::tr(padActionName(padStickMap[w])) : w == sUp ? (indo() ? "gas (PS2)" : "gas (PS2)") : w == sDown ? (indo() ? "rem (PS2)" : "brake (PS2)") : indo() ? "kamera" : "camera"); // no jobs: as on the PS2
+                if (padStickValue(padNow, w) > 0.5f) DrawRectangleRec(r, Color{90, 80, 10, 170});
+                if (strip(r, t.c_str())) { edit = 100 + w; press.armed = false; break; }
+            }
+            if (done) { edit = -1; press.armed = false; }
+        }
         else
         {
             const float rowH = 0.080f * H; const Rectangle box{W / 2 - 0.60f * H, 0.13f * H, 1.20f * H, 0.125f * H + rowH * 7 + 0.03f * H};
             DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 140}); DrawRectangleRec(box, Color{6, 6, 22, 250}); silver(box);
-            padSign(edit, look, box.x + 0.08f * H, box.y + 0.058f * H, 0.075f * H, kYellow); say(indo() ? "Pilih fungsi tombol" : "What should it do?", W / 2, box.y + 0.058f * H, 0.056f * H, kYellow, true);
+            uint8_t &slot = edit >= 100 ? padStickMap[edit - 100] : padMap[edit]; // a button, or a way of the right stick
+            if (edit < 100) padSign(edit, look, box.x + 0.08f * H, box.y + 0.058f * H, 0.075f * H, kYellow);
+            say(indo() ? "Pilih fungsi tombol" : "What should it do?", W / 2, box.y + 0.058f * H, 0.056f * H, kYellow, true);
             bool done = padBack() || IsKeyPressed(KEY_BACK);
             if (!done && press.released && press.armed && !CheckCollisionPointRec(press.start, box) && !CheckCollisionPointRec(press.now, box)) done = true;
             for (int i = 0; i < aActions; ++i)
             {
                 const int a = (i + 1) % aActions; const Rectangle r{box.x + 0.03f * H + (i / 7) * 0.58f * H, box.y + 0.125f * H + rowH * (i % 7), 0.56f * H, rowH - 6};
-                if (a == padMap[edit]) { focusFirst(r); DrawRectangleRec(r, Color{90, 80, 10, 170}); }
-                if (strip(r, padActionName(a))) { padMap[edit] = uint8_t(a); padSave(); done = true; }
+                if (a == slot) { focusFirst(r); DrawRectangleRec(r, Color{90, 80, 10, 170}); }
+                if (strip(r, padActionName(a))) { slot = uint8_t(a); padSave(); done = true; }
                 if (done) break;
             }
             if (done) { edit = -1; press.armed = false; }

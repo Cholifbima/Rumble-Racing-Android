@@ -40,7 +40,11 @@ namespace rr_save
         return d;
     }
     inline void unpack(uint8_t *ram, const std::vector<uint8_t> &d) { for (const auto &p : kParts) std::memcpy(ram + kGame + p.game, d.data() + p.file, p.size); }
-    struct Summary { int cups = 0, gold = 0, cars = 0, tracks = 0, percent = 0; std::string name; };
+    // Easter eggs: one per hidden spot, each gives one car. 186AB0 (0x186D74) and 1877D0 (0x188B4C) walk cars 22-35 through the
+    // table at 0x1EBCD8 (bytes 22..35, so egg i gives car 22 + i) with the bitmask at race+0x20; at the start of a race that mask
+    // is filled from the cars already open, so a found egg is a car of 22-35 that is open (a password opens them the same way).
+    inline constexpr int kFirstEggCar = 22, kEggs = 14;
+    struct Summary { int cups = 0, gold = 0, cars = 0, tracks = 0, percent = 0, eggs = 0; uint16_t eggMask = 0; std::string name; };
     inline Summary look(const std::vector<uint8_t> &d)
     {
         Summary s; int points = 0;
@@ -50,6 +54,7 @@ namespace rr_save
             if (time && place >= 0 && place <= 2) { ++s.cups; s.gold += place == 0; points += 3 - place; }
         }
         for (int i = 0; i < 36; ++i) s.cars += d[0x1a + i * 3] == 1;
+        for (int i = 0; i < kEggs; ++i) if (d[0x1a + (kFirstEggCar + i) * 3] == 1) { ++s.eggs; s.eggMask |= uint16_t(1u << i); }
         for (int i = 0; i < 16; ++i) s.tracks += d[0x1a + 108 + i] == 1;
         s.percent = points * 100 / 39;
         for (int i = 2; i < 13 && d[i]; ++i) s.name += char(d[i] >= 32 && d[i] < 127 ? d[i] : '?');

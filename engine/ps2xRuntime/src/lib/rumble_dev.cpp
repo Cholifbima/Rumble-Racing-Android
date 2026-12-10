@@ -12,9 +12,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -678,7 +680,9 @@ namespace
         ram[0x22871a] = 1; ram[0x22871b] = 0; ram[0x228722] = 0;
         ram[0x228886] = ram[0x228887] = ram[0x228888] = 0;
         ram[0x228875] = 0; ram[0x228876] = 1; // Forgiving, power-ups active.
+        if (const char *v = std::getenv("PS2_TEST_DIFFICULTY")) ram[0x228875] = uint8_t(std::clamp(std::atoi(v), 0, 2)); // tests: 0 Forgiving, 1 Intense, 2 No Mercy
         ram[0x228891] = 8; ram[0x228892] = 3; ram[0x228893] = 0;
+        if (const char *v = std::getenv("PS2_TEST_LAPS")) ram[0x228892] = uint8_t(std::clamp(std::atoi(v), 1, 9)); // tests: laps
         ram[0x2288b0] = uint8_t(s->track / 2); ram[0x2288b1] = uint8_t(s->track % 2);
         ram[fe + 0xa1b] = ram[fe + 0xa1c] = 0; ram[fe + 0xa1d] = 7;
         put(ram, config + 0x28, 0); put(ram, config + 0x2c, 0);
@@ -769,6 +773,256 @@ namespace
         }
         s->update(ram, ctx, runtime);
     }
+    // Fun cheats, on the player's racer only, through the game's own power-ups (17F790 runs for every racer every frame).
+    // Kinds 0-11 in the order of the icons (65.. in the loading hints): 0 Bad Gas, 1 Big Hit, 2 Freeze, 3 Bomb, 4 Joker (the random
+    // box), 5 Landslide, 6 Nitro, 7 Oil Slick, 8 Invincible, 9 Shockwave, 10 Super Traction, 11 Twister.
+    PS2Runtime::RecompiledFunction cheatNext;
+    // A power-up kept going: when it is not in the racer's active list (+136 count, +138 8 bytes each: kind, then time at +4),
+    // it is put in slot 1 and used through the game's own path (use bit 0 of a2), then slot 1 gets back what it held.
+    bool isActive(uint8_t *ram, uint32_t car, uint8_t kind)
+    {
+        const uint8_t n = std::min<uint8_t>(ram[car + 0x136], 4);
+        for (uint8_t i = 0; i < n; ++i) if (ram[car + 0x138 + i * 8] == kind) return true;
+        return false;
+    }
+    // The power-up list (Endless Power-Ups): kept past the two slots, oldest first (rr_touch::kept). Game thread only.
+    void keepPowerUp(uint8_t kind)
+    {
+        if (kind == 6 && rr_touch::nitroSlot.load()) { rr_touch::nitros = std::min(rr_touch::nitros.load() + 1, 9); return; }
+        const uint64_t v = rr_touch::kept.load(); const int n = rr_touch::keptCount(v);
+        if (n < 15 && kind <= 11) rr_touch::kept = (v & ~uint64_t(15)) | (uint64_t(kind) << (4 + 4 * n)) | uint64_t(n + 1);
+    }
+    uint8_t takePowerUp(int i) // 0xff: none there
+    {
+        const uint64_t v = rr_touch::kept.load(); const int n = rr_touch::keptCount(v);
+        if (i < 0 || i >= n) return 0xff;
+        const uint8_t kind = rr_touch::keptAt(v, i);
+        const uint64_t below = (v >> 4) & ((uint64_t(1) << (4 * i)) - 1), above = i + 1 < n ? (v >> (8 + 4 * i)) << (4 + 4 * i) : 0; // (a shift of 64 is not defined)
+        rr_touch::kept = (below << 4) | above | uint64_t(n - 1);
+        return kind;
+    }
+    // 180C00 (a0 the orb, a1 the racer it hit) gives its power-up through 180A60, which takes only an empty slot: with both slots
+    // full the orb gives nothing. With Endless Power-Ups the player's slot 2 is shown empty for the call; what lands there goes to
+    // the list and slot 2 gets back its own.
+    PS2Runtime::RecompiledFunction orbNext;
+    void orbUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
+        const uint32_t car = getRegU32(ctx, 5) & 0x1ffffff;
+        if (!((rr_touch::cheats.load() | forced) & rr_touch::cPowerUps) || car < 0x100000 || car >= 0x2000000 - 0x180 || car != (word(ram, 0x1f22a0) & 0x1ffffff) ||
+            ram[car + 0x134] == 0xff || ram[car + 0x135] == 0xff) { orbNext(ram, ctx, runtime); return; }
+        const uint8_t had = ram[car + 0x135]; const uint32_t hadTime = word(ram, car + 0x128), hadHold = word(ram, car + 0x130);
+        ram[car + 0x135] = 0xff;
+        orbNext(ram, ctx, runtime);
+        const uint8_t got = ram[car + 0x135];
+        ram[car + 0x135] = had; put(ram, car + 0x128, hadTime); put(ram, car + 0x130, hadHold);
+        if (got != 0xff) { keepPowerUp(got); if (forced) std::fprintf(stderr, "[cheat] orb kept kind %d, list %d\n", got, rr_touch::keptCount(rr_touch::kept.load())); }
+    }
+    void cheatUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
+        const uint32_t on = rr_touch::cheats.load() | forced, car = getRegU32(ctx, 4) & 0x1ffffff;
+        const bool slot = rr_touch::nitroSlot.load() || forced; // the Nitro slot of the touch controls
+        if ((!on && !slot) || car < 0x100000 || car >= 0x2000000 - 0x180 || car != (word(ram, 0x1f22a0) & 0x1ffffff) || word(ram, car + 0x10c))
+            { cheatNext(ram, ctx, runtime); return; }
+        if (word(ram, 0x1f22b8) < 3600) { rr_touch::nitros = 0; rr_touch::nitroTaps = 0; rr_touch::kept = 0; rr_touch::keptUse = 0; cheatNext(ram, ctx, runtime); return; } // a new race: none kept
+        if (on) rr_touch::cheatUsed = true;
+        // A Nitro picked up goes to the Nitro slot (counted), leaving the two power-up slots to the rest; the game moves 2 up into 1.
+        for (int k = 1; slot && k >= 0; --k)
+            if (ram[car + 0x134 + k] == 6)
+            {
+                rr_touch::nitros = std::min(rr_touch::nitros.load() + 1, 9);
+                if (k == 0) { ram[car + 0x134] = ram[car + 0x135]; put(ram, car + 0x124, word(ram, car + 0x128)); put(ram, car + 0x12c, word(ram, car + 0x130)); }
+                ram[car + 0x135] = 0xff; put(ram, car + 0x128, 0); put(ram, car + 0x130, 0);
+            }
+        for (int k = 0; on & rr_touch::cPowerUps && k < 2; ++k) // both slots: the list's oldest, else a random one, after each use (the game moves 2 up into 1)
+            if (ram[car + 0x134 + k] == 0xff)
+            {
+                if (const uint8_t next = takePowerUp(0); next != 0xff) { ram[car + 0x134 + k] = next; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0); continue; }
+                static constexpr uint8_t kinds[] = {0, 1, 2, 3, 5, 7, 8, 9, 10, 11}; static uint32_t turn = 0; // no Nitro: that has its own slot
+                ram[car + 0x134 + k] = kinds[(turn++ * 7 + word(ram, 0x1f22b8)) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
+            }
+        static int refused = 0; bool tapped = false; // a tap the game did not take (in the air?) is tried again for 3/4 s
+        int fire = -1; bool kept = false; // one kept power-up a frame; kept: one of the Nitro slot's
+        static const int every = [] { const char *v = std::getenv("PS2_TEST_NITRO_EVERY"); return v ? std::atoi(v) : 0; }(); static int tick = 0;
+        if (every > 0 && ++tick % every == 0) rr_touch::nitroTaps++;
+        if (rr_touch::nitroTaps.load() > 0) // the Nitro button: a kept Nitro, or endless with the cheat
+        {
+            rr_touch::nitroTaps--; tapped = true;
+            if (on & rr_touch::cNitro) fire = 6;
+            else if (rr_touch::nitros.load() > 0) { rr_touch::nitros--; fire = 6; kept = true; }
+        }
+        int fromList = -1; static int listRefused = 0; // a tap on the power-up list: that one, taken off the list once the game used it
+        if (fire < 0 && rr_touch::keptUse.load() > 0)
+        {
+            const int i = rr_touch::keptUse.load() - 1; const uint64_t v = rr_touch::kept.load();
+            if (i < rr_touch::keptCount(v)) { fire = rr_touch::keptAt(v, i); fromList = i; } else rr_touch::keptUse = 0, listRefused = 0;
+        }
+        if (fire < 0 && on & rr_touch::cSpeed && !isActive(ram, car, 6)) fire = 6;
+        else if (fire < 0 && on & rr_touch::cInvincible && !isActive(ram, car, 8)) fire = 8;
+        else if (fire < 0 && on & rr_touch::cGrip && !isActive(ram, car, 10)) fire = 10;
+        if (forced) { static uint32_t n = 0; float t, v; std::memcpy(&t, ram + car + 0x114, 4); std::memcpy(&v, ram + car + 0xd8, 4); if (n++ % (word(ram, 0x1f22b8) < 16000 ? 12 : 60) == 0) std::fprintf(stderr, "[cheat] clock %u held %d,%d active %d: %d/%d %d/%d fire %d top %.3f speed %.2f\n", word(ram, 0x1f22b8), int8_t(ram[car + 0x134]), int8_t(ram[car + 0x135]), ram[car + 0x136], int8_t(ram[car + 0x138]), int(word(ram, car + 0x13c)), int8_t(ram[car + 0x140]), int(word(ram, car + 0x144)), fire, t, v); }
+        if (fire < 0) { cheatNext(ram, ctx, runtime); return; }
+        const uint8_t had = ram[car + 0x134]; const uint32_t hadTime = word(ram, car + 0x124), hadHold = word(ram, car + 0x12c);
+        ram[car + 0x134] = uint8_t(fire); put(ram, car + 0x124, 36000); put(ram, car + 0x12c, 0);
+        SET_GPR_U32(ctx, 6, getRegU32(ctx, 6) | 1u);
+        cheatNext(ram, ctx, runtime);
+        if (fromList >= 0 && ram[car + 0x134] == uint8_t(fire) && ++listRefused >= 45) rr_touch::keptUse = 0, listRefused = 0; // not taken for 3/4 s: let go
+        if (fromList >= 0 && ram[car + 0x134] != uint8_t(fire)) { takePowerUp(fromList); rr_touch::keptUse = 0; listRefused = 0; }
+        if (ram[car + 0x134] == uint8_t(fire)) { if (tapped && ++refused < 45) { rr_touch::nitroTaps++; if (kept) rr_touch::nitros++; } else { refused = 0; if (kept) rr_touch::nitros++; } if (forced && refused == 1) std::fprintf(stderr, "[cheat] nitro refused, wheels %d\n", ram[(word(ram, car + 0xec) & 0x1ffffff) + 0x6b0]); ram[car + 0x134] = had; put(ram, car + 0x124, hadTime); put(ram, car + 0x12c, hadHold); return; } // not used this frame
+        refused = 0;
+        // used: the game moved slot 2 up into slot 1; it goes back to slot 2, and slot 1 gets back its own
+        ram[car + 0x135] = ram[car + 0x134]; put(ram, car + 0x128, word(ram, car + 0x124)); put(ram, car + 0x130, word(ram, car + 0x12c));
+        ram[car + 0x134] = had; put(ram, car + 0x124, hadTime); put(ram, car + 0x12c, hadHold);
+    }
+    // 143150 moves a vehicle (a0 not the vehicle; the player's is told by its body moving). Its rigid body (vehicle +C): +A0 +B0 +C0
+    // the rows of its turn (unit vectors; B0 up), +D0 its place (+100 the place before), +60 its speed in the world, held under
+    // the car's top speed inside 143150 (tested: pushed past it, back to it after 143150). So the cheats work on what one run of
+    // it did: super speed moves the car on 1.7 times as far (about 330 mph with the Nitro it keeps), fast stunts turn it on 5 times as far while a stunt
+    // is held in the air (vehicle +A14 roll, +A15 flip; +6B0 wheels touching).
+    PS2Runtime::RecompiledFunction moveNext;
+    float slantAt = 0; // fast stunts: the angle between the nose and the flip axis when a slant began (0: none going)
+    void moveUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
+        const uint32_t on = (rr_touch::cheats.load() | forced) & (rr_touch::cSpeed | rr_touch::cStunt | 128u); // 128: test only
+        const uint32_t car = word(ram, 0x1f22a0) & 0x1ffffff, vehicle = on && car >= 0x100000 && car < 0x1fff000 ? word(ram, car + 0xec) & 0x1ffffff : 0;
+        const uint32_t body = vehicle >= 0x100000 && vehicle < 0x1fff000 ? word(ram, vehicle + 0xc) & 0x1ffffff : 0;
+        if (body < 0x100000 || body >= 0x1fff000 || word(ram, 0x1f22b8) < 3600 || word(ram, car + 0x10c)) { moveNext(ram, ctx, runtime); return; }
+        static const int roll = [] { const char *v = std::getenv("PS2_TEST_ROLL"); return v ? std::max(1, std::atoi(v)) : 0; }(); // test: roll in every jump (2: roll and flip, a slant)
+        if ((roll == 1 || roll == 2) && !ram[vehicle + 0x6b0]) { ram[vehicle + 0xa14] = 1; if (roll == 2) ram[vehicle + 0xa15] = 1; }
+        float was[3], turn[3][4]; std::memcpy(was, ram + body + 0xd0, 12); std::memcpy(turn, ram + body + 0xa0, 48);
+        const bool spinning = !ram[vehicle + 0x6b0] && (ram[vehicle + 0xa14] || ram[vehicle + 0xa15]), slant = ram[vehicle + 0xa14] && ram[vehicle + 0xa15]; // read first: 143150 clears the stunt way (+A14 +A15, 1447A0)
+        moveNext(ram, ctx, runtime);
+        float now[3]; std::memcpy(now, ram + body + 0xd0, 12);
+        if (now[0] == was[0] && now[1] == was[1] && now[2] == was[2]) return; // another vehicle's run
+        if (roll) { static bool told = false; if (!told) { told = true; std::fprintf(stderr, "[spin] masks"); for (int i = 0; i < 13; ++i) std::fprintf(stderr, " %d=%x", i, word(ram, 0x1f2800 + i * 4)); std::fprintf(stderr, "\n"); } }
+        if (roll && spinning) // test: this run's turn as an axis in the car's own frame (x right?, y up, z forward?) and an angle
+        {
+            float after[3][4]; std::memcpy(after, ram + body + 0xa0, 48); float w[3][3]{};
+            for (int i = 0; i < 3; ++i) for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) w[r][c] += after[i][r] * turn[i][c];
+            const float ax[3] = {w[2][1] - w[1][2], w[0][2] - w[2][0], w[1][0] - w[0][1]}, l = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+            const float tr = w[0][0] + w[1][1] + w[2][2], ang = std::atan2(l, tr - 1) * 57.29578f; float own[3];
+            for (int i = 0; i < 3; ++i) own[i] = l > 1e-6f ? (after[i][0] * ax[0] + after[i][1] * ax[1] + after[i][2] * ax[2]) / l : 0;
+            if (roll == 3) { std::fprintf(stderr, "[vdump] clock %u", word(ram, 0x1f22b8)); for (uint32_t o = 0; o < 0x200; o += 4) { float f; std::memcpy(&f, ram + body + o, 4); std::fprintf(stderr, " %x:%g", o, f); } std::fprintf(stderr, "\n"); }
+            std::fprintf(stderr, "[spin] clock %u a14 %d a15 %d angle %.2f axis %.2f %.2f %.2f\n", word(ram, 0x1f22b8), int8_t(ram[vehicle + 0xa14]), int8_t(ram[vehicle + 0xa15]), ang, own[0], own[1], own[2]);
+        }
+        if (roll < 3 && roll && !ram[vehicle + 0x6b0]) { float a[4], b[4], c[4]; std::memcpy(a, ram + body + 0x80, 16); std::memcpy(b, ram + body + 0x90, 16); std::memcpy(c, ram + body + 0xb0, 16);
+            std::fprintf(stderr, "[air] clock %u a14 %d a15 %d up %.3f %.3f %.3f  +80 %.3f %.3f %.3f  +90 %.3f %.3f %.3f\n", word(ram, 0x1f22b8), int8_t(ram[vehicle + 0xa14]), int8_t(ram[vehicle + 0xa15]), c[0], c[1], c[2], a[0], a[1], a[2], b[0], b[1], b[2]); }
+        if (std::getenv("PS2_TEST_FIND")) // test: where the speedometer's number may be: kept only while it follows the speed
+        {
+            static int looks = 0; static std::vector<uint32_t> left; float sp; std::memcpy(&sp, ram + car + 0xd8, 4); const uint32_t c = word(ram, 0x1f22b8);
+            if (looks < 12 && sp > 3 && c % 600 < 20 && c > 3600)
+            {
+                const float want = sp * 16.72f; std::vector<uint32_t> keep;
+                const auto near = [&](uint32_t a) { float f; std::memcpy(&f, ram + a, 4); int32_t i; std::memcpy(&i, ram + a, 4); int16_t h; std::memcpy(&h, ram + a, 2);
+                    return std::abs(f - want) < 4 || std::abs(float(i) - want) < 4 || std::abs(float(h) - want) < 4; };
+                if (!looks) { for (uint32_t a = 0x100000; a < 0x2000000; a += 2) if (near(a)) keep.push_back(a); }
+                else for (uint32_t a : left) if (near(a)) keep.push_back(a);
+                left = keep; ++looks; std::fprintf(stderr, "[find] look %d speed %.2f want %.0f left %zu\n", looks, sp, want, left.size());
+                if (left.size() < 20) for (uint32_t a : left) { float f; std::memcpy(&f, ram + a, 4); std::fprintf(stderr, "[find]   %x float %.2f int %d short %d\n", a, f, int(word(ram, a)), int(int16_t(ram[a] | ram[a + 1] << 8))); }
+            }
+        }
+        if (on & rr_touch::cSpeed) // on the road and in the air (the climb and fall stay as they are)
+        {
+            const float dx = now[0] - was[0], dz = now[2] - was[2];
+            if (const float step = std::hypot(dx, dz); step > 0.08f && step < 1.0f) // moving (about 5 units a second and more), not a reset
+            {
+                for (uint32_t at : {0xd0u, 0x100u}) { float p[3]; std::memcpy(p, ram + body + at, 12); p[0] += dx * 0.7f; p[2] += dz * 0.7f; std::memcpy(ram + body + at, p, 12); }
+                float shown; std::memcpy(&shown, ram + car + 0xd8, 4); // the speedometer's speed: as far as the car really goes
+                if (const float real = step * 1.7f * 60; real > shown)
+                {
+                    std::memcpy(ram + car + 0xd8, &real, 4);
+                    // (body +154, +74 and +60 are not what the speedometer shows: written, they stop the car or grow in the air)
+                }
+                if (forced) { static uint32_t n = 0; if (n++ % 30 == 0) std::fprintf(stderr, "[super] step %.3f (x1.7 = %.2f a second) racer %.2f\n", step, step * 1.7f * 60, shown); }
+            }
+        }
+        if (on & rr_touch::cStunt && spinning)
+        {
+            float after[3][4]; std::memcpy(after, ram + body + 0xa0, 48);
+            float w[3][3]{}; // this run's turn: W = sum of after_i * before_i (outer products)
+            for (int i = 0; i < 3; ++i) for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) w[r][c] += after[i][r] * turn[i][c];
+            float spin[3]; std::memcpy(spin, ram + body + 0x80, 12); // the spin (+80 the world one, +90 the car's own) turns along
+            const auto turnBy = [&](const float n[3], float angle) { // Rodrigues: the rows and the spin about a world axis
+                const float cs = std::cos(angle), sn = std::sin(angle);
+                const auto one = [&](float *v) { const float d = n[0] * v[0] + n[1] * v[1] + n[2] * v[2], x[3] = {n[1] * v[2] - n[2] * v[1], n[2] * v[0] - n[0] * v[2], n[0] * v[1] - n[1] * v[0]};
+                    for (int r = 0; r < 3; ++r) v[r] = v[r] * cs + x[r] * sn + n[r] * d * (1 - cs); };
+                for (int i = 0; i < 3; ++i) one(after[i]); one(spin); };
+            // A slant: 1378D0 flips about a level world axis across the way the car flies, (vz, 0, -vx) from +60, and rolls about the
+            // car's nose (+C0). Both keep the angle between the nose and that axis, so the game's turn is split into the two and each
+            // is done 4 more times on its own. The whole turn done again instead slowly laid the nose on the flip axis and the slant
+            // ended in a plain roll (tested on the PC, PS2_TEST_ROLL=3 with the pad holding R2 and up-right).
+            float speed[3]; std::memcpy(speed, ram + body + 0x60, 12); const float level = std::hypot(speed[0], speed[2]);
+            const float ax[3] = {w[2][1] - w[1][2], w[0][2] - w[2][0], w[1][0] - w[0][1]}, l = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+            const float angle = std::atan2(l, w[0][0] + w[1][1] + w[2][2] - 1);
+            const float f[3] = {level > 1e-3f ? speed[2] / level : 0, 0, level > 1e-3f ? -speed[0] / level : 0}, u[3] = {after[2][0], after[2][1], after[2][2]};
+            const float cfu = f[0] * u[0] + f[1] * u[1] + f[2] * u[2], det = 1 - cfu * cfu;
+            if (slant && level > 1e-3f && l > 1e-6f && det > 0.05f)
+            {
+                const float v[3] = {ax[0] / l * angle, ax[1] / l * angle, ax[2] / l * angle}, vf = v[0] * f[0] + v[1] * f[1] + v[2] * f[2], vu = v[0] * u[0] + v[1] * u[1] + v[2] * u[2];
+                const float flip = (vf - cfu * vu) / det, rollBy = (vu - cfu * vf) / det;
+                turnBy(u, 4 * rollBy); turnBy(f, 4 * flip);
+                // What little the nose still drifts toward the axis (second-order) is put back to the angle the slant began with.
+                if (!slantAt) slantAt = std::acos(std::clamp(cfu, -1.0f, 1.0f));
+                const float now = std::acos(std::clamp(after[2][0] * f[0] + after[2][1] * f[1] + after[2][2] * f[2], -1.0f, 1.0f));
+                float n[3] = {after[2][1] * f[2] - after[2][2] * f[1], after[2][2] * f[0] - after[2][0] * f[2], after[2][0] * f[1] - after[2][1] * f[0]};
+                if (const float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); nl > 1e-4f) { for (float &x : n) x /= nl; turnBy(n, now - slantAt); }
+            }
+            if (!slant) slantAt = 0;
+            else if (l > 1e-6f) { const float n[3] = {ax[0] / l, ax[1] / l, ax[2] / l}; turnBy(n, 4 * angle); } // one way: the same turn 4 more times
+            for (int i = 0; i < 3; ++i) // back to unit rows at right angles
+            {
+                for (int j = 0; j < i; ++j) { const float d = after[i][0] * after[j][0] + after[i][1] * after[j][1] + after[i][2] * after[j][2]; for (int r = 0; r < 3; ++r) after[i][r] -= d * after[j][r]; }
+                const float l = std::sqrt(after[i][0] * after[i][0] + after[i][1] * after[i][1] + after[i][2] * after[i][2]); if (l > 1e-4f) for (int r = 0; r < 3; ++r) after[i][r] /= l;
+            }
+            std::memcpy(ram + body + 0x80, spin, 12);
+            float own[3];
+            for (int i = 0; i < 3; ++i) own[i] = after[i][0] * speed[0] + after[i][1] * speed[1] + after[i][2] * speed[2];
+            std::memcpy(ram + body + 0x70, own, 12);
+            std::memcpy(ram + body + 0xa0, after, 48); rr_touch::cheatUsed = true;
+            if (forced) { static uint32_t n = 0; if (n++ % 10 == 0) std::fprintf(stderr, "[stunt] up %.2f %.2f %.2f\n", after[1][0], after[1][1], after[1][2]); }
+        }
+    }
+    // Test (PS2_TEST_CLAMP=1, with PS2_TEST_CHEAT=4): which function brings the player's body speed back down to the cap.
+    constexpr uint32_t kClampTried[] = {0x1424c0, 0x143150, 0x125200, 0x127e70, 0x130510, 0x131150, 0x134bb0, 0x1361f0, 0x137600, 0x137780, 0x139910, 0x139a40, 0x13a6d0, 0x13f580,
+        0x141500, 0x142320, 0x147930, 0x148700, 0x148760, 0x14cc40, 0x14cff0, 0x172f70, 0x175f20, 0x1cb720, 0x1cb750, 0x17cc60, 0x181b90, 0x1760b0, 0x177800, 0x1447a0};
+    PS2Runtime::RecompiledFunction clampNext[std::size(kClampTried)];
+    float bodySpeed(uint8_t *ram)
+    {
+        const uint32_t car = word(ram, 0x1f22a0) & 0x1ffffff; if (car < 0x100000 || car >= 0x1fff000) return -1;
+        const uint32_t vehicle = word(ram, car + 0xec) & 0x1ffffff; if (vehicle < 0x100000 || vehicle >= 0x1fff000) return -1;
+        const uint32_t body = word(ram, vehicle + 0xc) & 0x1ffffff; if (body < 0x100000 || body >= 0x1fff000) return -1;
+        float v[3]; std::memcpy(v, ram + body + 0x60, 12); return std::hypot(v[0], v[2]);
+    }
+    template <size_t I> void clampWatch(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float before = bodySpeed(ram); clampNext[I](ram, ctx, runtime); const float after = bodySpeed(ram);
+        if (kClampTried[I] == 0x143150)
+            if (const uint32_t car = word(ram, 0x1f22a0) & 0x1ffffff, vehicle = car >= 0x100000 && car < 0x1fff000 ? word(ram, car + 0xec) & 0x1ffffff : 0; vehicle >= 0x100000 && vehicle < 0x1fff000)
+            {
+                const uint32_t body = word(ram, vehicle + 0xc) & 0x1ffffff; static uint32_t n = 0; float f[16];
+                static uint32_t lastClock = 0; const uint32_t clock = word(ram, 0x1f22b8); (void)n;
+                const bool dump = clock != lastClock && clock >= 6000 && n < 3; if (dump) ++n; lastClock = clock;
+                if (dump) for (uint32_t at = 0; at < 0x200; at += 16)
+                    { std::memcpy(f, ram + body + at, 16); std::fprintf(stderr, "[body] %u +%x %.3f %.3f %.3f %.3f\n", clock, at, f[0], f[1], f[2], f[3]); }
+            }
+        static int told = 0;
+        if (before > 9.6f && after >= 0 && after < before - 0.2f && told < 40) { ++told; std::fprintf(stderr, "[clamp] %x: %.2f -> %.2f (a0 %x)\n", kClampTried[I], before, after, getRegU32(ctx, 4)); }
+    }
+    template <size_t... I> void clampHooks(PS2Runtime &runtime, std::index_sequence<I...>)
+    {
+        ((runtime.hasFunction(kClampTried[I]) ? (clampNext[I] = runtime.lookupFunction(kClampTried[I]), runtime.replaceFunction(kClampTried[I], clampWatch<I>), 0) : 0), ...);
+    }
+    void applyCheats(PS2Runtime &runtime)
+    {
+        static PS2Runtime *done = nullptr;
+        if (done == &runtime || !runtime.hasFunction(0x17f790)) return;
+        done = &runtime; cheatNext = runtime.lookupFunction(0x17f790); runtime.replaceFunction(0x17f790, cheatUpdate);
+        if (runtime.hasFunction(0x180c00)) { orbNext = runtime.lookupFunction(0x180c00); runtime.replaceFunction(0x180c00, orbUpdate); }
+        if (runtime.hasFunction(0x143150)) { moveNext = runtime.lookupFunction(0x143150); runtime.replaceFunction(0x143150, moveUpdate); } // before the clamp test wraps it
+        if (std::getenv("PS2_TEST_CLAMP")) clampHooks(runtime, std::make_index_sequence<std::size(kClampTried)>{});
+    }
     void applySkills(PS2Runtime &runtime)
     {
         const char *v = std::getenv("PS2_RUMBLE_DEV_SKILLS");
@@ -830,7 +1084,13 @@ namespace
         call.onComplete = [s, ram, ret](const R5900Context &, R5900Context &resume)
         {
             s->calling = false;
-            upgradeGrid(ram);
+            // PS2_TEST_GRID=128 hex digits (a "[grid]" log line without spaces): this race's grid instead, to rerun a phone's race on the PC.
+            if (const char *g = std::getenv("PS2_TEST_GRID"); g && std::strlen(g) == 128)
+            {
+                for (int i = 0; i < 64; ++i) { const char b[3] = {g[2 * i], g[2 * i + 1], 0}; ram[0x1f2170 + i] = uint8_t(std::strtoul(b, nullptr, 16)); }
+                RUNTIME_LOG("[Rumble dev grid] set from PS2_TEST_GRID");
+            }
+            else upgradeGrid(ram);
             resume.pc = ret;
         };
         s->calling = true;
@@ -842,7 +1102,7 @@ namespace
     void applyUpgrades(PS2Runtime &runtime)
     {
         const char *enabled = std::getenv("PS2_RUMBLE_DEV_UPGRADES");
-        if (!enabled || std::strcmp(enabled, "player-elite") != 0) return;
+        if ((!enabled || std::strcmp(enabled, "player-elite") != 0) && !std::getenv("PS2_TEST_GRID")) return;
         if (upgrades && upgrades->runtime == &runtime && runtime.lookupFunction(0x1877d0) == prepareGrid) return;
         if (!runtime.hasFunction(0x1877d0)) throw std::runtime_error("Rumble dev upgrades: grid function missing");
         upgrades = std::make_shared<UpgradeState>(UpgradeState{&runtime, runtime.lookupFunction(0x1877d0)});
@@ -1075,6 +1335,7 @@ namespace
         applyBenchmarkSpot(runtime);
         applyDirectRace(runtime);
         applySkills(runtime);
+        applyCheats(runtime); // after the skills test: it calls whatever 17F790 is by then
         applyTouch(runtime);
         const char *enabled = std::getenv("PS2_RUMBLE_DEV_AI");
         if (!enabled || std::strcmp(enabled, "no-mercy") != 0) return;

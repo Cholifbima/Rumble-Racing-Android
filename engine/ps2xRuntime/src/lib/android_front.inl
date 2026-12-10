@@ -181,7 +181,9 @@
                 else if (i == -2) { openSaves(); return; }
                 else if (i == -3) { openCodes(); return; }
                 else if (i == -4) { rr_gfx::value[rr_gfx::gLang] = !rr_gfx::get(rr_gfx::gLang); rr_gfx::save(); }
-                else if (!sound) ask(1, uint32_t(i), value && !(id == 400 && i < 4) && peek<int16_t>(list + i * 0x20 + 0x14) < 0 ? 0x2000 : 0x40);
+                // A row with a value (number of cars, laps...): a tap on its name only chooses it; the arrows change the value. It used
+                // to press right as well, so a tap meant to move to the next row changed a number (the owner, 2026-12-10).
+                else if (!sound) ask(1, uint32_t(i), value && !(id == 400 && i < 4) && peek<int16_t>(list + i * 0x20 + 0x14) < 0 ? 0 : 0x40);
             }
         }
         m.slider = want;
@@ -426,6 +428,10 @@
         for (const char *t : about[indo()]) { for (const auto &r : wrap(t, size, room)) { say(r.c_str(), W / 2, line, size, WHITE, true); line += size * 1.27f; } line += 0.014f * H; }
         if (pill({W / 2 - w - gap / 2, y, w, h}, "Support", false)) { press.armed = false; OpenURL("https://sociabuzz.com/cholif28"); }
         if (pill({W / 2 + gap / 2, y, w, h}, indo() ? "Lanjut" : "Continue", true)) rr_touch::introGo = true;
+#if defined(__ANDROID__)
+        // The GPU test opens the app again and again: the opening screen goes on by itself after two seconds.
+        { static double since = 0; if (!hw_share::testRunning) since = 0; else if (!since) since = GetTime(); else if (GetTime() - since > 2) rr_touch::introGo = true; }
+#endif
         broad = 1; italic = false;
         return true;
     }
@@ -522,9 +528,11 @@
             break;
         }
         case spGameplay: title = "Gameplay";
-            pick(gStick, "Arrows or an analog stick on the screen."); pick(gGyro, "Steer by tilting the phone."); pick(gTilt, "How strongly a tilt steers.");
-            pick(gEasyStunt, "A stunt let go halfway is finished for you."); pick(gStuntAssist, "Stunts done for you in the air.");
+            pick(gStick, "Arrows or an analog stick on the screen."); pick(gFixedStick, "The analog stick stays in its place; a thumb anywhere on the left steers from there.");
+            pick(gGyro, "Steer by tilting the phone."); pick(gTilt, "How strongly a tilt steers.");
+            pick(gStuntAssist, "Stunts done for you in the air.");
             pick(gAutoSteer, "The car drives and steers itself; stunts and power-ups stay yours.");
+            pick(gPedalSlide, "A thumb slides between gas, brake and drift without lifting.");
             break;
         }
         // Laid out as listMenu does on the picture: the whole width for a wide one, else the 4:3 middle.

@@ -14,7 +14,7 @@ namespace pace
     struct Note { char kind; double time; long long value; float view[16]; };
     inline std::atomic<size_t> used{0};
     inline std::vector<Note> notes;
-    inline double now() { timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t); return double(t.tv_sec % 100000) * 1000 + t.tv_nsec * 1e-6; }
+    inline double now() { const auto t = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); return double(t / 1000000000 % 100000) * 1000 + double(t % 1000000000) * 1e-6; }
     inline bool on()
     {
         static const bool yes = [] {

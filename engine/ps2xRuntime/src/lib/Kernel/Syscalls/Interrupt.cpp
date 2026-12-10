@@ -1,5 +1,6 @@
 #include "rr_gfx.h"
 #include "rr_hud.h"
+#include "rr_touch.h"
 #include "Common.h"
 #include "Interrupt.h"
 
@@ -81,6 +82,12 @@ namespace ps2_syscalls
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         uint64_t after = ee.currentVSyncTick();
+        { // local: 90 and 120 FPS race with 90 or 120 guest vsyncs a second (shorter steps); menus, films and loading stay at 60
+            const int fps = rr_gfx::get(rr_gfx::gFps);
+            // PS2_TEST_VSYNC=hz (tests): races at that many frames a second; with PS2_TEST_STEP=20 the game runs faster, with the PS2's steps.
+            static const int testHz = [] { const char *v = std::getenv("PS2_TEST_VSYNC"); return v ? std::atoi(v) : 0; }();
+            rr_touch::vsyncHz.store(rr_hud::racing && testHz > 0 ? testHz : rr_hud::racing && fps == 2 ? 90 : rr_hud::racing && fps == 3 ? 120 : 60, std::memory_order_relaxed);
+        }
         if (rr_hud::racing && rr_gfx::get(rr_gfx::gFps) == 1) // local: 30 a second; the game measures its own time steps
         {
             static uint64_t next = 0;

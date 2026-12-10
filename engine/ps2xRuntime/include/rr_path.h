@@ -5,7 +5,15 @@
 #include <cstdio>
 #include <string>
 #include <sys/stat.h>
+#if defined(_WIN32) // PC builds include this too; the paths are only used on Android
+#include <direct.h>
+#include <io.h>
+#define mkdir(path, mode) _mkdir(path)
+#define access _access
+#define F_OK 0
+#else
 #include <unistd.h>
+#endif
 
 namespace rr_path
 {

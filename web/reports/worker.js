@@ -54,6 +54,8 @@ button,input{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid #3
 .wide{overflow-x:auto}table.grid{width:100%;font-size:13px}.grid th{text-align:left;color:#98a0b8;font-weight:600;padding:6px 10px 6px 0;border-bottom:1px solid #282d40;white-space:nowrap}.grid td{padding:6px 10px 6px 0;border-bottom:1px solid #1c2030}
 .good{color:#7ee08a}.warn{color:#ffd83b}.bad{color:#ff7a7a;font-weight:600}.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:9px;background:#262b40;margin:1px 0}
 section{margin:18px 0}h2{font-size:17px;margin:0 0 6px}.line{display:block;padding:6px 10px;border-radius:8px;background:#171a27;margin-bottom:4px;color:inherit}.line.done{opacity:.5}
+.chip{display:inline-block;font-size:12px;font-weight:600;padding:1px 8px;border-radius:10px;background:#ffd83b;color:#111;vertical-align:middle}
+.kinds{display:flex;flex-wrap:wrap;gap:6px}.kinds a{padding:3px 10px;border-radius:14px;background:#171a27;border:1px solid #282d40;color:inherit}.kinds a.on{background:#ffd83b;color:#111}
 @media(max-width:600px){.card{flex-direction:column}.card img{width:100%}}`;
 const page = (title, body) => new Response(`<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>${style}</style><main>${body}</main></html>`,
   { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", 'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff' } });
@@ -67,7 +69,12 @@ function fpsChart(samples) {
 }
 
 // The other tabs read a few fields out of each report's JSON in the database (the log stays there).
-const FIELDS = `r.id, r.created, r.version, r.phone, r.android, r.text, r.track, r.done, json_extract(data, '$.auto') auto,
+// The kind the player picked in the bug form (game 0.5 and up; sent in English as "label"), shown in Indonesian as in the game.
+const LABELS = [['Performance', 'Performa'], ['Visual', 'Visual'], ['Gameplay', 'Gameplay'], ['Touch controls', 'Kontrol sentuh'], ['Gamepad', 'Gamepad'], ['Sound', 'Suara'],
+  ['Crash', 'Crash'], ['Freeze', 'Macet'], ['Menus', 'Menu'], ['Saves', 'Save'], ['Language / text', 'Bahasa / teks'], ['Other', 'Lainnya']];
+const labelName = l => (LABELS.find(x => x[0] === l) || [l, l])[1];
+const chip = l => l ? `<span class="chip">${esc(labelName(l))}</span> ` : '';
+const FIELDS = `r.id, r.created, r.version, r.phone, r.android, r.text, r.track, r.done, json_extract(data, '$.auto') auto, json_extract(data, '$.label') label,
   json_extract(data, '$.chip') chip, json_extract(data, '$.gpu') gpu, json_extract(data, '$.screen') screen, json_extract(data, '$.cores') cores,
   json_extract(data, '$.memoryMB') ram, json_extract(data, '$.samples') samples, substr(json_extract(data, '$.ends'), 1, 4000) ends,
   substr(json_extract(data, '$.settings'), 1, 6000) settings`;
@@ -80,8 +87,8 @@ const ISSUES = [
   ['sound', 'Suara', r => /suara|audio|musik|bunyi|sound/i.test(r.text || '')],
   ['data', 'Pasang data / simpan', r => /save|simpan|pasang|install|rrpk|\biso\b|\bbin\b|data/i.test(r.text || '')],
 ];
-const issuesOf = r => { const k = ISSUES.filter(([, , t]) => t(r)).map(([k]) => k); return k.length ? k : [String(r.text || '').trim() ? 'other' : 'blank']; };
-const issueName = k => (ISSUES.find(i => i[0] === k) || [k, k === 'blank' ? 'Tanpa deskripsi' : 'Lainnya'])[1];
+const issuesOf = r => { if (r.label) return ['label:' + r.label]; const k = ISSUES.filter(([, , t]) => t(r)).map(([k]) => k); return k.length ? k : [String(r.text || '').trim() ? 'other' : 'blank']; };
+const issueName = k => k.startsWith('label:') ? 'Jenis: ' + labelName(k.slice(6)) : (ISSUES.find(i => i[0] === k) || [k, k === 'blank' ? 'Tanpa deskripsi' : 'Lainnya'])[1];
 function cfg(text) { // "[graphics.cfg]\nkey=value..." -> {key: value} of graphics.cfg
   const o = {}; let part = '';
   for (const line of String(text || '').split('\n')) {
@@ -144,27 +151,30 @@ async function perfPage(env, url) {
 <div class="wide"><table class="grid"><tr><th>#</th><th>HP / GPU</th><th>Versi</th><th>Setelan</th><th>Detik</th><th>FPS rata</th><th>FPS 5%</th><th>FPS min</th><th>Frame terburuk (ms)</th><th>Suhu</th><th>RAM game</th><th>Trek</th></tr>${body}</table></div>`);
 }
 async function issues(env) {
-  const all = await rows(env), keys = [...ISSUES.map(i => i[0]), 'other', 'blank'];
+  const all = await rows(env), keys = [...LABELS.map(l => 'label:' + l[0]), ...ISSUES.map(i => i[0]), 'other', 'blank'];
   const parts = keys.map(k => {
     const list = all.filter(r => r.issues.includes(k)); if (!list.length) return '';
     const open = list.filter(r => !r.done).length;
     return `<section><h2>${esc(issueName(k))} <span class="muted">${list.length} laporan, ${open} belum selesai, ${new Set(list.map(r => r.phone)).size} HP</span></h2>
-${list.map(r => `<a class="line${r.done ? ' done' : ''}" href="/r/${r.id}"><b>#${r.id}</b> ${esc(cut(r.text || 'Tanpa deskripsi', 140))} <span class="muted">${esc(r.phone)} · v${esc(r.version)}</span></a>`).join('')}</section>`;
+${list.map(r => `<a class="line${r.done ? ' done' : ''}" href="/r/${r.id}"><b>#${r.id}</b> ${chip(r.label)}${esc(cut(r.text || 'Tanpa deskripsi', 140))} <span class="muted">${esc(r.phone)} · v${esc(r.version)}</span></a>`).join('')}</section>`;
   }).join('');
-  return page('Isu', `<header><h1>Isu</h1>${nav('/issues')}</header><p class="muted">Dikelompokkan otomatis dari kata di deskripsi, laporan crash otomatis, dan alasan Android menutup game. Satu laporan bisa masuk beberapa kelompok.</p>${parts || '<p class="muted">Belum ada laporan.</p>'}`);
+  return page('Isu', `<header><h1>Isu</h1>${nav('/issues')}</header><p class="muted">Laporan dengan jenis (game 0.5 ke atas) masuk ke jenis yang dipilih pemain. Laporan lama dikelompokkan otomatis dari kata di deskripsi, laporan crash otomatis, dan alasan Android menutup game. Satu laporan bisa masuk beberapa kelompok.</p>${parts || '<p class="muted">Belum ada laporan.</p>'}`);
 }
 
 async function list(env, url) {
-  const all = url.searchParams.has('all');
-  const { results } = await env.DB.prepare(`SELECT r.id, created, version, phone, android, text, track, done, s.id shot FROM reports r LEFT JOIN shots s ON s.id = r.id ${all ? '' : 'WHERE done = 0'} ORDER BY r.id DESC LIMIT 200`).all();
-  const cards = results.map(r => `<a class="card${r.done ? ' done' : ''}" href="/r/${r.id}">${r.shot ? `<img loading="lazy" src="/shot/${r.id}" alt="">` : ''}<div><b>#${r.id} ${esc(r.text || 'Tanpa deskripsi')}</b><div class="muted">${esc(r.phone)} · Android ${esc(r.android)} · v${esc(r.version)}${r.track ? ' · ' + esc(r.track) : ''}</div><div class="muted">${date(r.created)}</div></div></a>`).join('');
-  return page('Laporan bug', `<header><h1>Laporan bug</h1>${nav('/')}</header><p><a href="${all ? '/' : '/?all'}">${all ? 'Yang belum selesai saja' : 'Tampilkan semua (termasuk selesai)'}</a></p>${cards || '<p class="muted">Belum ada laporan.</p>'}`);
+  const all = url.searchParams.has('all'), want = url.searchParams.get('label') || '';
+  const { results: found } = await env.DB.prepare(`SELECT r.id, created, version, phone, android, text, track, done, json_extract(data, '$.label') label, s.id shot FROM reports r LEFT JOIN shots s ON s.id = r.id ${all ? '' : 'WHERE done = 0'} ORDER BY r.id DESC LIMIT 200`).all();
+  const results = want ? found.filter(r => r.label === want) : found;
+  const link = l => { const q = new URLSearchParams(); if (all) q.set('all', ''); if (l) q.set('label', l); const t = q.toString().replace('all=', 'all'); return '/' + (t ? '?' + t : ''); };
+  const kinds = `<p class="kinds"><a class="${want ? '' : 'on'}" href="${link('')}">Semua jenis (${found.length})</a>${LABELS.map(([l, n]) => [l, n, found.filter(r => r.label === l).length]).filter(x => x[2]).map(([l, n, c]) => `<a class="${want === l ? 'on' : ''}" href="${link(l)}">${esc(n)} (${c})</a>`).join('')}</p>`;
+  const cards = results.map(r => `<a class="card${r.done ? ' done' : ''}" href="/r/${r.id}">${r.shot ? `<img loading="lazy" src="/shot/${r.id}" alt="">` : ''}<div><b>#${r.id} ${chip(r.label)}${esc(r.text || 'Tanpa deskripsi')}</b><div class="muted">${esc(r.phone)} · Android ${esc(r.android)} · v${esc(r.version)}${r.track ? ' · ' + esc(r.track) : ''}</div><div class="muted">${date(r.created)}</div></div></a>`).join('');
+  return page('Laporan bug', `<header><h1>Laporan bug</h1>${nav('/')}</header><p><a href="${all ? '/' : '/?all'}">${all ? 'Yang belum selesai saja' : 'Tampilkan semua (termasuk selesai)'}</a></p>${kinds}${cards || '<p class="muted">Belum ada laporan.</p>'}`);
 }
 async function one(env, id) {
   const r = await env.DB.prepare('SELECT r.*, s.id shot FROM reports r LEFT JOIN shots s ON s.id = r.id WHERE r.id = ?').bind(id).first();
   if (!r) return plain('not found', 404);
   const d = JSON.parse(r.data), block = (name, v) => v ? `<h3>${name}</h3><pre>${esc(v)}</pre>` : '';
-  const rows = [['Waktu', date(r.created)], ['Versi', d.version], ['HP', d.phone], ['Android', d.android], ['Chip', d.chip], ['GPU', d.gpu], ['Layar', d.screen], ['Inti / RAM', `${d.cores} / ${d.memoryMB} MB`], ['Trek', d.track], ['Menu / fase', `${d.menu} / ${d.phase}`], ['Jam balapan', d.raceClock], ['Lama main', `${d.upSeconds} detik`]];
+  const rows = [['Waktu', date(r.created)], ['Jenis', d.label ? labelName(d.label) : '-'], ['Versi', d.version], ['HP', d.phone], ['Android', d.android], ['Chip', d.chip], ['GPU', d.gpu], ['Layar', d.screen], ['Inti / RAM', `${d.cores} / ${d.memoryMB} MB`], ['Trek', d.track], ['Menu / fase', `${d.menu} / ${d.phase}`], ['Jam balapan', d.raceClock], ['Lama main', `${d.upSeconds} detik`]];
   return page(`Laporan #${id}`, `<header><a href="/">&larr; Semua laporan</a><div><form method="post" action="/done/${id}"><button class="main">${r.done ? 'Buka lagi' : 'Tandai selesai'}</button></form> <form method="post" action="/delete/${id}"><button>Hapus</button></form></div></header>
 <h1>#${id} ${esc(d.text || 'Tanpa deskripsi')}</h1>${r.shot ? `<p><a href="/shot/${id}"><img class="shot" src="/shot/${id}" alt="Layar saat dilaporkan"></a></p>` : ''}
 <table>${rows.map(([a, b]) => `<tr><td class="muted">${a}</td><td>${esc(b)}</td></tr>`).join('')}</table>${fpsChart(d.samples)}${block('Crash', d.crash)}${block('Cara game terakhir berhenti', d.ends)}${block('Pengaturan', d.settings)}${block('Log', d.log)}`);

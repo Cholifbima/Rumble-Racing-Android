@@ -21,7 +21,7 @@
             auto &m = rr_touch::menu;
             m.list = list; m.count = count; m.values = touchValues; m.listTime = rr_touch::now();
             touchValues = 0;
-            if (const uint32_t r = takeRequest(1))
+            if (uint32_t r = takeRequest(1))
             {
                 const uint8_t row = r >> 16 & 255;
                 if (row < count)
@@ -29,6 +29,9 @@
                     if (ram[fe + 8] != row)
                     {
                         ram[fe + 8] = row; ram[fe + 0xd0] = 0; ram[fe + 0xd1] = 0xf0; ram[fe + 0xd2] = 1; // as the game does on up/down
+                        // A left/right press waits for the next list call: in the same call the game still turned the row that was
+                        // chosen before (tap the cars arrow, then the laps arrow: the cars went up too; the owner, 2026-12-10).
+                        if (r & 0xa000) { uint32_t none = 0; rr_touch::menu.request.compare_exchange_strong(none, r); r &= ~0xa000u; }
                     }
                     put(ram, fe + 0xe4, word(ram, fe + 0xe4) | (r & 0xffff));
                 }
@@ -136,28 +139,131 @@
         }
         sunGlare(ram, ctx, runtime);
     }
+    // 164D80 turns the time since the last frame into the step gp+BC4 (1200 a second: COP0 Count / 245760) and keeps it to
+    // 10..40. Count is the guest's clock: the scheduler credits each frame its vsyncs and never repays a host that falls
+    // behind, so a phone drawing 20 frames a second races at 2/3 speed (30 FPS mode: 40 a frame; 60 FPS mode: 20).
+    // While racing, a step shorter than the real time since the last frame (host clock) gets the real time, up to 60
+    // (1/20 s); gaps over 0.25 s (loading, pause) are left alone. 173D30 has no other caller and runs right after the
+    // clamp, before the replay records (12 bits a step) or plays one back. PS2_STEP_CAP=40 gives the original back.
+    PS2Runtime::RecompiledFunction stepStart;
+    void onStepStart(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t cap = [] { const char *v = std::getenv("PS2_STEP_CAP"); const int n = v ? std::atoi(v) : 60; return uint32_t(std::clamp(n, 40, 120)); }();
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now(); const double real = std::chrono::duration<double>(now - last).count(); last = now;
+        static double owed = 0; // real time not yet given to the race, in 1/1200 s; jitter both ways evens out
+        if (const uint32_t guest = word(ram, 0x1f22b4); ctx->pc == 0x173d30 && cap > 40 && rr_hud::racing && real < 0.25 && guest >= 10 && guest <= cap)
+        {
+            owed = std::clamp(owed + real * 1200 - guest, -40.0, 120.0);
+            if (const uint32_t more = uint32_t(std::min(owed, double(cap - guest))); owed > 4 && more) { put(ram, 0x1f22b4, guest + more); owed -= more; }
+        }
+        else owed = 0;
+        // Tests only. PS2_TEST_STEP=n: every frame steps n (1200 a second), so PC and phone run the same steps.
+        // PS2_TEST_DUMP=file: each racing frame appends clock, step | racers << 16, guest Count, vsync 0x2000 bytes of racer 0 (1F2280) and 0x2000 of its car (racer+A8), 1200 frames.
+        if (ctx->pc == 0x173d30)
+        {
+            if (static const int fixed = [] { const char *v = std::getenv("PS2_TEST_STEP"); return v ? std::atoi(v) : 0; }(); fixed > 0) put(ram, 0x1f22b4, uint32_t(fixed));
+            static std::FILE *dump = [] { const char *v = std::getenv("PS2_TEST_DUMP"); return v ? std::fopen(v, "wb") : nullptr; }();
+            static int dumped = 0;
+            if (static bool gridShown = false; !gridShown && (dump || std::getenv("PS2_TEST_STEP")) && word(ram, 0x1f2270))
+            {
+                gridShown = true; // the race grid, 8 bytes a slot from 1F2170: +1 controller (0 player), +2 driver, +3 level, +6 car model
+                std::fprintf(stderr, "[grid] %.24s:", reinterpret_cast<const char *>(ram + 0x228724)); std::fprintf(stderr, " b0 %d b1 %d 873c %g tab", ram[0x2288b0], ram[0x2288b1], double(*reinterpret_cast<const float *>(ram + 0x22873c))); for (uint32_t i = 0; i < 12; ++i) std::fprintf(stderr, " %g", double(reinterpret_cast<const float *>(ram + 0x1e84d0)[i])); std::fprintf(stderr, " |"); for (uint32_t i = 0; i < 64; ++i) std::fprintf(stderr, i % 8 ? "%02x" : " %02x", ram[0x1f2170 + i]); std::fprintf(stderr, "%c", 10);
+            }
+            // PS2_TEST_STEP: each racer's finish (racer+10C, ticks of 1/1200 s) once it is there, for difficulty tests.
+            if (static uint32_t finished = 0; std::getenv("PS2_TEST_STEP") && word(ram, 0x1f22b8) > 0)
+            {
+                if (word(ram, 0x1f22b8) < 3600) finished = 0; // a new race
+                for (uint32_t i = 0; i < word(ram, 0x1f2270) && i < 8; ++i)
+                    if (const uint32_t r = word(ram, 0x1f2280 + i * 4) & 0x1ffffff; r && !(finished >> i & 1) && word(ram, r + 0x10c))
+                    {
+                        finished |= 1u << i;
+                        std::fprintf(stderr, "[finish] racer %u (%s, driver %d) time %.2f s, clock %.2f s, difficulty %d laps %d%c", i, ram[0x1f2170 + i * 8 + 1] ? "AI" : "player",
+                            ram[0x1f2170 + i * 8 + 2], word(ram, r + 0x10c) / 1200.0, word(ram, 0x1f22b8) / 1200.0, ram[0x228875], ram[0x228892], 10);
+                    }
+            }
+            if (static bool told = false; !told && std::getenv("PS2_TEST_STEP") && word(ram, 0x1f22b8) >= 48000) // 40 s: each racer's AI byte (car+3B) and place
+            {
+                told = true; std::fprintf(stderr, "[ai] 873c %g:", double(*reinterpret_cast<const float *>(ram + 0x22873c)));
+                for (uint32_t i = 0; i < word(ram, 0x1f2270) && i < 8; ++i)
+                {
+                    const uint32_t r = word(ram, 0x1f2280 + i * 4) & 0x1ffffff, car = r ? word(ram, r + 0xa8) & 0x1ffffff : 0;
+                    const float *pos = reinterpret_cast<const float *>(ram + r + 0x40);
+                    std::fprintf(stderr, " [%u b%d %.0f,%.0f,%.0f]", i, car ? ram[car + 0x3b] : -1, double(pos[0]), double(pos[1]), double(pos[2]));
+                }
+                std::fprintf(stderr, "%c", 10);
+            }
+            if (const uint32_t racer = word(ram, 0x1f2280); dump && racer && dumped < 1200)
+            {
+                static uint32_t frames = 0; ++frames;
+                const uint32_t head[4] = {word(ram, 0x1f22b8), word(ram, 0x1f22b4) | word(ram, 0x1f2270) << 16, word(ram, 0x1f2098), runtime->eeScheduler().currentVSyncTick() > 0 ? uint32_t(runtime->eeScheduler().currentVSyncTick()) : 0};
+                std::fwrite(head, 4, 4, dump); std::fwrite(ram + (racer & 0x1ffffff), 1, 0x2000, dump);
+                const uint32_t car = word(ram, racer + 0xa8) & 0x1ffffff; std::fwrite(ram + (car && car < 0x1ffe000 ? car : 0), 1, 0x2000, dump); // the car object (145050 builds it)
+                if (++dumped == 1200) std::fclose(dump);
+            }
+        }
+        // PS2_TEST_FRAME_MS=n (rumble.cfg, tests only): sleep n ms a frame, so a fast phone runs as a slow one.
+        if (static const int slow = [] { const char *v = std::getenv("PS2_TEST_FRAME_MS"); return v ? std::atoi(v) : 0; }(); slow > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(slow));
+        if (rr_hud::racing) { ++rr_touch::raceFrames; rr_touch::raceSteps += int(word(ram, 0x1f22b4)); }
+        // PS2_TEST_FPSLOG=1 (tests only): each second of a race, race frames, mean step and the longest real gap between frames.
+        if (static const bool fpsLog = std::getenv("PS2_TEST_FPSLOG") != nullptr; fpsLog && rr_hud::racing)
+        {
+            static auto since = now; static int frames = 0, steps = 0; static double longest = 0;
+            ++frames; steps += int(word(ram, 0x1f22b4)); longest = std::max(longest, real);
+            if (const double span = std::chrono::duration<double>(now - since).count(); span >= 1)
+            {
+                std::fprintf(stderr, "[fps] clock %.1f frames %.0f step %d longest %.0f ms%c", word(ram, 0x1f22b8) / 1200.0, frames / span, steps / std::max(frames, 1), longest * 1000, 10);
+                since = now; frames = 0; steps = 0; longest = 0;
+            }
+        }
+        stepStart(ram, ctx, runtime);
+    }
+    // 1670A0 runs a race frame as 164D80 (the step gp+BC4), 166110 (the race: cars, AI, clock; no drawing) and 166480
+    // (drawing). At a 1/30 s step some cars rock on the grid and Thor (driver 31) can tumble before the start, worst with
+    // Stinger right in front of it (tested on the PC with a phone's grid, PS2_TEST_GRID); at 1/60 s it settles. So until
+    // the race clock 1F22B8 (1200 a second, from 0 at the countdown) passes PS2_COUNTDOWN_SPLIT (default 6000: the countdown
+    // and about 1.5 s after GO), a step over 20 runs 166110 twice with half steps: same real time, no slow motion. The
+    // rule reads only the clock and the step, so a replay plays it the same way. PS2_COUNTDOWN_SPLIT=0 turns it off.
+    PS2Runtime::RecompiledFunction raceUpdate;
+    bool raceSplitting = false; // guest thread only
+    void onRaceUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t until = [] { const char *v = std::getenv("PS2_COUNTDOWN_SPLIT"); return uint32_t(v ? std::max(0, std::atoi(v)) : 6000); }();
+        const uint32_t step = word(ram, 0x1f22b4);
+        if (raceSplitting || until == 0 || step <= 20 || step > 120 || word(ram, 0x1f22b8) >= until) { raceUpdate(ram, ctx, runtime); return; }
+        // Both halves run as guest calls the scheduler takes to the end, even when 166110 leaves for the dispatcher midway
+        // (calls through pointers do), then the frame goes on at its return address.
+        raceSplitting = true;
+        const uint32_t ret = getRegU32(ctx, 31);
+        put(ram, 0x1f22b4, step / 2);
+        const auto half = [&](std::function<void(const R5900Context &, R5900Context &)> done) {
+            GuestInvocation call{};
+            call.kind = GuestInvocationKind::HleCall; call.tag = 0x166110;
+            call.context = *ctx; call.context.pc = 0x166110;
+            SET_GPR_U32(&call.context, 29, (getRegU32(ctx, 29) - 0x100) & ~15u); // below the frame's stack, unused while it waits
+            SET_GPR_U32(&call.context, 31, 0);
+            call.onComplete = std::move(done);
+            return call;
+        };
+        std::vector<GuestInvocation> calls;
+        calls.push_back(half([ram, step](const R5900Context &, R5900Context &) { put(ram, 0x1f22b4, step - step / 2); }));
+        calls.push_back(half([ram, step, ret](const R5900Context &, R5900Context &resume) { put(ram, 0x1f22b4, step); raceSplitting = false; resume.pc = ret; }));
+        ctx->pc = ret;
+        runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
+        runtime->eeScheduler().invokeCurrentSequence(std::move(calls));
+    }
+    // Stunts need no hook: the touch controls hold the d-pad with the stunt button (android_touch.inl), and 173F60 turns
+    // that into the car's roll and flip (+A14, +A15) and clears +A18, the time held with no way (it brakes the spin in 1378D0).
     // 17F500(car, power-up, ...) sends a power-up backwards when the look-back button (1F2824 + 34 * layout) is held.
     // A downward swipe asks for the same without turning the camera.
     PS2Runtime::RecompiledFunction powerUp;
-    // 173F60 turns the pad into driving; the stunt directions go straight to the car (+A14 roll, +A15 pitch, +A17 stunt held).
-    PS2Runtime::RecompiledFunction drive;
-    void onDrive(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
-    {
-        const uint32_t car = getRegU32(ctx, 4), want = rr_touch::stunt; const bool mine = ctx->pc == 0x173f60 && want && car == word(ram, 0x1f22a0);
-        drive(ram, ctx, runtime);
-        if (!mine) return;
-        const uint32_t body = word(ram, car + 0xec);
-        if (body < 0x100000 || body >= 0x1fff000) return;
-        ram[body + 0xa14] = uint8_t(int((want >> 4) & 3) - 1); ram[body + 0xa15] = uint8_t(int(want & 3) - 1); ram[body + 0xa16] = 0; ram[body + 0xa17] = 1;
-        // 173F60 has already counted +A18, the time the stunt is held with no way, from the pad's centred stick: that count
-        // brakes the car's spin in 1378D0 (12 to 24 times 55.6 against the turn), the PS2's way to hold a car steady in the air.
-        // With a way held the PS2 clears it, as here, or a flip held slows to a crawl (seen on the phone: 2.2 rad/s, not 4.5).
-        if (ram[body + 0xa14] || ram[body + 0xa15]) if (!ram[body + 0x6b0]) put(ram, body + 0xa18, 0);
-    }
     void onPowerUp(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t car = getRegU32(ctx, 4), back = rr_touch::throwBack, until = back ? back : rr_touch::throwFront.load();
-        if (ctx->pc == 0x17f500 && until && int32_t(until - rr_touch::now()) > 0 && car == word(ram, 0x1f22a0) && car >= 0x100000 && car < 0x1fff000)
+        const uint32_t config = word(ram, 0x1f21c0); // a replay throws as its recorded pad says, not as the thumb does now
+        const bool replay = config >= 0x100000 && config < 0x1fff000 && word(ram, config + 0x2c);
+        if (ctx->pc == 0x17f500 && until && !replay && int32_t(until - rr_touch::now()) > 0 && car == word(ram, 0x1f22a0) && car >= 0x100000 && car < 0x1fff000)
         {
             rr_touch::throwBack = 0; rr_touch::throwFront = 0;
             RUNTIME_LOG("[touch] power-up " << getRegU32(ctx, 5) << (back ? " back" : " front") << std::endl);
@@ -258,6 +364,53 @@
     PS2Runtime::RecompiledFunction frame;
     void onFrame(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // Log for missing power-ups (report #69): every power-up a car comes to hold (+134, 0xFF empty; cars listed at 1F2280),
+        // and every 10 s of a race the count so far, the power-up option (228876) and the game's own detail cut (1F08CC, 1F4B1C).
+        if (ctx->pc == 0x166480 && ram[0x1f21e4] == 4)
+        {
+            static uint8_t held[8]; static uint32_t taken = 0, mine = 0, lastClock = 0, nextNote = 0;
+            const uint32_t clock = word(ram, 0x1f22b8), me = word(ram, 0x1f22a0);
+            if (clock < lastClock) { taken = mine = 0; nextNote = 0; std::fill(std::begin(held), std::end(held), 0xff); }
+            lastClock = clock;
+            for (unsigned i = 0; i < 8; ++i)
+                if (const uint32_t car = word(ram, 0x1f2280 + i * 4); car >= 0x100000 && car < 0x2000000 - 0x180)
+                {
+                    const uint8_t now = ram[car + 0x134];
+                    if (now != held[i] && now != 0xff) { ++taken; std::fprintf(stderr, "[powerup] car %u%s %x holds %u at %.1f s%c", i, car == me ? " (player)" : "", car, now, clock / 1200.0, 10); }
+                    held[i] = now;
+                }
+            static uint8_t myHeld = 0xff;
+            if (me >= 0x100000 && me < 0x2000000 - 0x180)
+            {
+                if (const uint8_t now = ram[me + 0x134]; now != myHeld && now != 0xff) { ++mine; std::fprintf(stderr, "[powerup] player %x holds %u at %.1f s%c", me, now, clock / 1200.0, 10); }
+                myHeld = ram[me + 0x134];
+            }
+            if (clock >= nextNote)
+            {
+                nextNote = clock + 12000;
+                float cut; std::memcpy(&cut, ram + 0x1f08cc, 4);
+                std::fprintf(stderr, "[powerup] %.0f s: taken %u (player %u %x), option %u, detail cut %.2f load %u%c", clock / 1200.0, taken, mine, me, ram[0x228876], cut, word(ram, 0x1f4b1c), 10);
+            }
+        }
+        // Each change of the player's stunt button and way, race and replay alike, read from the pad (car +158: +C held), which
+        // the replay records and plays back: the lists should match (reports #72/#74). +A14/+A15 are no use here, the physics
+        // clears them once used (1447A0, 1455D4). Stunt button 1F2828 + 34 * pad layout; up/down flip, left/right roll.
+        if (ctx->pc == 0x166480 && ram[0x1f21e4] == 4)
+            if (const uint32_t car = word(ram, 0x1f22a0); car >= 0x100000 && car < 0x1fff000)
+            {
+                const uint32_t pad = checked(word(ram, car + 0x158), 0x20), held = word(ram, pad + 0xc), button = word(ram, 0x1f2828 + (ram[pad] & 1) * 0x34);
+                const int roll = held & 0x8000 ? -1 : held & 0x2000 ? 1 : 0, flip = held & 0x1000 ? 1 : held & 0x4000 ? -1 : 0;
+                const uint32_t now = button && (held & button) ? 0x100u | uint32_t(roll + 1) << 4 | uint32_t(flip + 1) : 0u;
+                static uint32_t was = 0;
+                if (now != was)
+                {
+                    const uint32_t config = word(ram, 0x1f21c0);
+                    const bool replay = config >= 0x100000 && config < 0x1fff000 && word(ram, config + 0x2c);
+                    std::fprintf(stderr, "[stunt] %s %s roll %d flip %d at %.2f s%c", replay ? "replay" : "race", now ? "held" : "let go", now ? roll : 0, now ? flip : 0,
+                        word(ram, 0x1f22b8) / 1200.0, 10);
+                    was = now;
+                }
+            }
         // The map box (1EDC04) is kept placed on every frame, menus too: a stunt challenge takes its map's place from the box
         // before the first camera update below writes it (seen on the phone: the map stayed at the 4:3 default, low left).
         if (ctx->pc == 0x166480)
@@ -345,7 +498,10 @@
     }
     void applyTouch(PS2Runtime &runtime)
     {
-#if defined(__ANDROID__)
+#if !defined(__ANDROID__)
+        if (std::getenv("PS2_TEST_HOOKS")) // PC tests: the Android hooks too, to compare a run with a phone
+#endif
+    {
         const auto hook = [&](uint32_t at, PS2Runtime::RecompiledFunction &original, PS2Runtime::RecompiledFunction mine) {
             if (!runtime.hasFunction(at) || runtime.lookupFunction(at) == mine) return;
             original = runtime.lookupFunction(at); runtime.replaceFunction(at, mine);
@@ -356,11 +512,16 @@
         hook(0x183c10, frontCycle, onFrontCycle); hook(0x19d4d0, rowHelp, onRowHelp); hook(0x1b2fa0, results, onResults); hook(0x1a27a0, padHints, onPadHints);
         hook(0x19f880, touchList, onTouchList); hook(0x19be70, touchValue, onTouchValue);
         hook(0x15c1e0, cameraUpdate, onCameraUpdate); hook(0x154750, cameraDerive, onCameraDerive);
-        hook(0x1bb8f0, sunGlare, onSunGlare); hook(0x17f500, powerUp, onPowerUp); hook(0x173f60, drive, onDrive);
-        hook(0x166480, frame, onFrame); hook(0x1b3210, pauseBox, onPauseBox);
+        hook(0x1bb8f0, sunGlare, onSunGlare); hook(0x17f500, powerUp, onPowerUp);
+        hook(0x166480, frame, onFrame); hook(0x1b3210, pauseBox, onPauseBox); hook(0x173d30, stepStart, onStepStart); hook(0x166110, raceUpdate, onRaceUpdate);
         [&]<int... I>(std::integer_sequence<int, I...>) { (hook(skips[I].at, skips[I].own, onSkip<I>), ...); }(std::make_integer_sequence<int, int(std::size(skips))>{});
         hook(0x1a2240, touchPopup, onTouchPopup); hook(0x1b3cd0, touchPause, onTouchPause);
-#else
-        (void)runtime;
+        return;
+    }
+#if !defined(__ANDROID__)
+        // PC: only the frame step hook, and only for the PS2_TEST_STEP / PS2_TEST_DUMP comparisons with a phone.
+        if ((std::getenv("PS2_TEST_STEP") || std::getenv("PS2_TEST_DUMP")) && runtime.hasFunction(0x173d30) && runtime.lookupFunction(0x173d30) != onStepStart)
+        { stepStart = runtime.lookupFunction(0x173d30); runtime.replaceFunction(0x173d30, onStepStart); }
+        if (runtime.hasFunction(0x166110) && runtime.lookupFunction(0x166110) != onRaceUpdate) { raceUpdate = runtime.lookupFunction(0x166110); runtime.replaceFunction(0x166110, onRaceUpdate); } // as on the phone
 #endif
     }

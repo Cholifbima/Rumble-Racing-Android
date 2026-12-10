@@ -1,10 +1,28 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "0.4";
+    static constexpr const char *kVersion = "0.5";
+    // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
+    // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
+    static std::string buildStamp()
+    {
+        static const std::string stamp = [] {
+            static constexpr const char *kMonths[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            const std::string d = __DATE__, t = __TIME__; int m = 0; for (int i = 0; i < 12; ++i) if (d.compare(0, 3, kMonths[i]) == 0) m = i + 1;
+            char out[32]; std::snprintf(out, sizeof out, "%02d.%02d %s", std::atoi(d.c_str() + 4), m, t.substr(0, 5).c_str()); return std::string(out);
+        }();
+        return stamp;
+    }
     static constexpr const char *kReportServer = "https://rumble-reports.potatorecomp.workers.dev"; // https address of web/reports; empty: reports stay in files/reports
+    static constexpr const char *kStepsFile = "gpu_steps.log"; // the GPU test, step by step (watchGpuTest)
     static bool reportPage = false, reportWanted = false; static double reportSince = 0; static std::string reportText, reportTrack;
+    // The kind of bug, chosen in the form (required), sent as "label" and in front of the words. From what reports have been about.
+    static constexpr const char *kBugKinds[12][2] = {{"Performa", "Performance"}, {"Visual", "Visual"}, {"Gameplay", "Gameplay"}, {"Kontrol sentuh", "Touch controls"},
+        {"Gamepad", "Gamepad"}, {"Suara", "Sound"}, {"Crash", "Crash"}, {"Macet", "Freeze"}, {"Menu", "Menus"}, {"Save", "Saves"}, {"Bahasa / teks", "Language / text"}, {"Lainnya", "Other"}};
+    static int reportKind = -1; static double reportWarnAt = -10; static std::string reportWarn;
     static Texture2D reportPicture{};
-    struct Sample { double at; int fps, worst, heat; long memory; int mode; };
+    // fps counts the app's own loop (it stays at 60 when the game slows: report #83); shown counts new game pictures,
+    // race the game's race frames and step their mean step (20 = 1/60 s, 40 = 1/30 s), all a second.
+    struct Sample { double at; int fps, worst, heat; long memory; int mode, shown, race, step; };
     static std::deque<Sample> samples;
     static std::atomic<int> reportState{0}; // 1 sending, 2 sent, 3 kept for later
     static bool reporting() { return rr_gfx::get(rr_gfx::gReport) == 1; }
@@ -137,7 +155,7 @@
                 j.call(in, "close", "()V");
             }
             const std::string what = names[std::min(reason, 16)];
-            std::string s = "{\"version\":" + jsonText(kVersion) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what) + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model"))
+            std::string s = "{\"version\":" + jsonText(kVersion) + ",\"build\":" + jsonText(buildStamp()) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what) + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model"))
                 + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")") + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform"))
                 + ",\"ends\":" + jsonText(j.text(j.call(x, "toString", "()Ljava/lang/String;"))) + ",\"crash\":" + jsonText(trace.empty() ? output("logcat -b crash -d -v time 2>/dev/null", 30000) : trace);
             std::string settings; for (const char *f : {"graphics.cfg", "rumble.cfg"}) settings += std::string("[") + f + "]\n" + fileText(f) + "\n";
@@ -172,16 +190,17 @@
     {
         const uint32_t fe = peek<uint32_t>(0x1f28fc); char t[512];
         const auto *gl = reinterpret_cast<const char *>(glGetString(GL_RENDERER)), *glv = reinterpret_cast<const char *>(glGetString(GL_VERSION));
-        std::string s = "{\"version\":" + jsonText(kVersion) + ",\"text\":" + jsonText(reportText) + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model")) + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")")
+        std::string s = "{\"version\":" + jsonText(kVersion) + ",\"build\":" + jsonText(buildStamp()) + ",\"label\":" + jsonText(reportKind >= 0 ? kBugKinds[reportKind][1] : "") + ",\"text\":" + jsonText((reportKind >= 0 ? std::string("[") + kBugKinds[reportKind][1] + "] " : std::string()) + reportText) + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model")) + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")")
             + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform")) + ",\"gpu\":" + jsonText(std::string(gl ? gl : "") + " / " + (glv ? glv : "")) + ",\"track\":" + jsonText(reportTrack);
         std::snprintf(t, sizeof t, ",\"screen\":\"%dx%d\",\"cores\":%ld,\"memoryMB\":%ld,\"menu\":%d,\"phase\":%d,\"raceClock\":%u,\"upSeconds\":%d", int(W), int(H), sysconf(_SC_NPROCESSORS_CONF), long(sysconf(_SC_PHYS_PAGES) / 256), fe ? peek<int16_t>(fe) : -1, peek<uint8_t>(0x1f21e4), peek<uint32_t>(0x1f22b8), int(GetTime())); s += t;
         s += ",\"samples\":[";
-        for (size_t i = 0; i < samples.size(); ++i) { const auto &a = samples[i]; std::snprintf(t, sizeof t, "%s[%d,%d,%d,%d,%ld,%d]", i ? "," : "", int(a.at), a.fps, a.worst, a.heat, a.memory, a.mode); s += t; }
+        for (size_t i = 0; i < samples.size(); ++i) { const auto &a = samples[i]; std::snprintf(t, sizeof t, "%s[%d,%d,%d,%d,%ld,%d,%d,%d,%d]", i ? "," : "", int(a.at), a.fps, a.worst, a.heat, a.memory, a.mode, a.shown, a.race, a.step); s += t; }
         s += "]"; const Image image = reportShot; reportShot = {};
-        std::string settings; for (const char *n : {"graphics.cfg", "layout.cfg", "gamepad.cfg", "rumble.cfg"}) settings += std::string("[") + n + "]\n" + fileText(n) + "\n";
+        std::string settings; for (const char *n : {"graphics.cfg", "layout.cfg", "gamepad.cfg", "rumble.cfg", "gpu.cfg"}) settings += std::string("[") + n + "]\n" + fileText(n) + "\n";
         reportState = 1;
         std::thread([s, settings, image] {
-            std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds());
+            std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"game\":" + jsonText(rr_touch::gameLines());
+            { const auto d = readFile((rr_path::dir() + kStepsFile).c_str(), 60000); if (!d.empty()) all += ",\"steps\":" + jsonText(std::string(d.begin(), d.end())); }
             all += ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + ",\"crash\":" + jsonText(output("logcat -b crash -d -v time 2>/dev/null", 30000)) + "}";
             int size = 0; unsigned char *png = image.data ? ExportImageToMemory(image, ".png", &size) : nullptr;
             // "RRB1", the length of the text, the text, the picture
@@ -208,7 +227,7 @@
         italic = false;
         if (reportText.empty())
         {
-            const auto rows = wrap(indo() ? "Apa yang salah? Ketuk di sini untuk mengetik (boleh kosong)" : "What went wrong? Tap here to type (optional)", 0.036f * H, field.width - 0.07f * H);
+            const auto rows = wrap(indo() ? "Apa yang salah? Ketuk di sini untuk mengetik. Wajib, jelaskan detailnya: apa yang terjadi, di mana, dan kapan." : "What went wrong? Tap here to type. Required: say what happened, where and when.", 0.036f * H, field.width - 0.07f * H);
             for (size_t i = 0; i < rows.size(); ++i) say(rows[i].c_str(), field.x + 0.03f * H, field.y + 0.04f * H + 0.048f * H * float(i), 0.036f * H, Color{170, 176, 190, 255});
         }
         else
@@ -223,13 +242,30 @@
             DrawRectangleRounded(r, 0.2f, 6, on || bright ? Color{255, 212, 0, 240} : Color{20, 20, 70, 235}); word(t, r.x + r.width / 2, r.y + r.height / 2, 0.042f * H, on || bright ? BLACK : WHITE, true);
             return clicked(r);
         };
-        if (!ime::open) ime::show(reportText);
-        if (clicked(field)) ime::show(reportText);
+        if (clicked(field)) ime::show(reportText); // the keyboard only when the field is tapped (it covers the kinds below)
+        { // the kind of bug: required
+            const float ky = y0 + ph + 0.085f * H, kw = 0.262f * H, kh = 0.078f * H, gap = 0.014f * H, kx = W / 2 - (kw * 6 + gap * 5) / 2;
+            say(indo() ? "Jenis bug (wajib pilih satu):" : "Kind of bug (pick one):", kx, ky + 0.02f * H, 0.036f * H, reportKind < 0 ? kYellow : Color{190, 196, 210, 255});
+            for (int i = 0; i < 12; ++i)
+            {
+                const Rectangle r{kx + (kw + gap) * float(i % 6), ky + 0.055f * H + (kh + gap) * float(i / 6), kw, kh}; const bool on = reportKind == i;
+                DrawRectangleRounded(r, 0.3f, 6, on ? Color{255, 212, 0, 240} : held(r) ? Color{40, 40, 110, 240} : Color{14, 14, 50, 235}); DrawRectangleRoundedLinesEx(r, 0.3f, 6, 2, on ? kYellow : Color{150, 156, 170, 160});
+                const char *t = kBugKinds[i][indo() ? 0 : 1]; float size = 0.034f * H; if (const float w = wordWidth(t, size); w > kw - 0.02f * H) size *= (kw - 0.02f * H) / w;
+                word(t, r.x + kw / 2, r.y + kh / 2, size, on ? BLACK : WHITE, true);
+                if (clicked(r)) reportKind = i;
+            }
+            if (GetTime() - reportWarnAt < 3) say(reportWarn.c_str(), W / 2, ky + 0.055f * H + (kh + gap) * 2 + 0.03f * H, 0.038f * H, Color{255, 110, 90, 255}, true);
+        }
         if (std::string t = ime::current(); t != reportText) // printable ASCII only: the server and the game's font know no more
             { reportText.clear(); for (const char c : t) if (uint8_t(c) >= 32 && uint8_t(c) < 127 && reportText.size() < 400) reportText += c; }
         bool leave = padBack() || IsKeyPressed(KEY_BACK); const float bw = 0.36f * H, bh = 0.085f * H, by = 0.017f * H;
         if (key({0.04f * H, by, bw, bh}, indo() ? "Batal" : "Cancel")) leave = true;
-        if (key({W - 0.04f * H - bw, by, bw, bh}, indo() ? "Kirim" : "Send", true)) { makeReport(); leave = true; }
+        const size_t letters = size_t(std::count_if(reportText.begin(), reportText.end(), [](char c) { return c != ' '; })); const bool ready = reportKind >= 0 && letters >= 10;
+        if (key({W - 0.04f * H - bw, by, bw, bh}, indo() ? "Kirim" : "Send", ready))
+        {
+            if (ready) { makeReport(); leave = true; }
+            else { reportWarn = reportKind < 0 ? (indo() ? "Pilih jenis bug dulu." : "Pick the kind of bug first.") : (indo() ? "Tulis detail bugnya dulu (minimal 10 huruf)." : "Describe the bug first (10 letters at least)."); reportWarnAt = GetTime(); ime::hide(); }
+        }
         broad = 1; italic = false;
         if (leave) closeReport();
     }
@@ -237,21 +273,179 @@
     static bool reportQuestion()
     {
         const uint32_t fe = peek<uint32_t>(0x1f28fc);
-        if (rr_gfx::get(rr_gfx::gReportAsked) || !fe || !rr_touch::fresh(rr_touch::menu.listTime) || peek<int16_t>(fe) != 100) return false;
+        // Asked over the opening screen (a phone that stops right after it, as a PowerVR GE8320 did, never reached the menu), else in the main menu.
+        if (rr_gfx::get(rr_gfx::gReportAsked)) return false;
+        if (!rr_touch::fresh(rr_touch::introTime) && (!fe || !rr_touch::fresh(rr_touch::menu.listTime) || peek<int16_t>(fe) != 100)) return false;
         feel(); publish(0); focusPage(5300); rr_touch::front = 2; rr_touch::busy = rr_touch::now(); broad = 1.10f; italic = true;
         const float wide = 1.50f * H, high = 0.62f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 130}); DrawRectangleRec(box, Color{4, 4, 10, 215}); silver(box);
         say(indo() ? "Bantu supaya game makin lancar?" : "Help make the game better?", W / 2, box.y + 0.075f * H, 0.060f * H, kYellow, true); float y = box.y + 0.165f * H;
         for (const char *t : {indo() ? "Kalau dinyalakan, ada tombol kecil di atas layar untuk melaporkan bug. Game bisa sedikit lebih berat." : "If you turn this on, a small button at the top of the screen reports bugs. The game may run slightly slower.",
-             indo() ? "Log dan gambar layar hanya dikirim saat kamu menekan Kirim. Bisa diubah di Pengaturan." : "The log and a picture are sent only when you press Send. You can change this in Settings."})
+             indo() ? "Log dikirim saat kamu menekan Kirim, atau sendiri kalau game crash atau macet. Bisa diubah di Pengaturan." : "The log is sent when you press Send, or by itself if the game crashes or freezes. You can change this in Settings."})
             { for (const auto &r : wrap(t, 0.044f * H, wide - 0.16f * H)) { say(r.c_str(), W / 2, y, 0.044f * H, WHITE, true); y += 0.056f * H; } y += 0.014f * H; }
         const float w = 0.42f * H; const bool no = pill({W / 2 - w - 0.03f * H, box.y + high - 0.155f * H, w, 0.11f * H}, "No", false) || padBack(), yes = pill({W / 2 + 0.03f * H, box.y + high - 0.155f * H, w, 0.11f * H}, "Yes", true);
         if (yes || no) { rr_gfx::value[rr_gfx::gReport] = yes; rr_gfx::value[rr_gfx::gReportAsked] = 1; rr_gfx::save(); press.armed = false; }
         broad = 1; italic = false;
         return true;
     }
+    // A freeze Android does not end (the picture stops, the player closes the game) left no report: the button is drawn by the
+    // stuck thread. A watcher on its own thread sees the pictures stop and sends one by itself, with where the drawing thread stands.
+    static std::atomic<double> lastPicture{0}; static pthread_t pictureThread{}; static std::string gpuName;
+    static uint64_t stuckAt[40]; static std::atomic<int> stuckCount{-1};
+    static double steadySeconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    static void onStuckSignal(int, siginfo_t *, void *context) // on the drawing thread: its pc, lr and frame chain (arm64)
+    {
+        int n = 0;
+#if defined(__aarch64__)
+        const auto &m = static_cast<ucontext_t *>(context)->uc_mcontext;
+        stuckAt[n++] = m.pc; stuckAt[n++] = m.regs[30];
+        for (uint64_t fp = m.regs[29]; fp && !(fp & 7) && n < 16; ) { const uint64_t *f = reinterpret_cast<const uint64_t *>(fp); const uint64_t next = f[0]; stuckAt[n++] = f[1]; if (next <= fp || next - fp > (1u << 20)) break; fp = next; }
+#else
+        (void)context;
+#endif
+        stuckCount = n;
+    }
+    static std::string stuckOne(pid_t tid) // where one thread of this app stands
+    {
+        stuckCount = -1;
+        if (syscall(SYS_tgkill, getpid(), tid, SIGUSR2) != 0) return "";
+        for (int i = 0; i < 50 && stuckCount < 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::string o; char line[400];
+        for (int i = 0; i < stuckCount; ++i)
+        {
+            Dl_info d{}; const auto pc = stuckAt[i];
+            if (dladdr(reinterpret_cast<void *>(pc), &d) && d.dli_fname) { const char *file = std::strrchr(d.dli_fname, '/'); std::snprintf(line, sizeof line, "#%02d %s+0x%llx %s\n", i, file ? file + 1 : d.dli_fname, (unsigned long long)(pc - uint64_t(d.dli_fbase)), d.dli_sname ? d.dli_sname : ""); }
+            else std::snprintf(line, sizeof line, "#%02d 0x%llx\n", i, (unsigned long long)pc);
+            o += line;
+        }
+        return stuckCount < 0 ? "no answer\n" : o;
+    }
+    static std::string stuckWhere() // every thread of this app (but this one): its name, then where it stands
+    {
+        struct sigaction a{}; a.sa_sigaction = onStuckSignal; a.sa_flags = SA_SIGINFO | SA_RESTART; sigaction(SIGUSR2, &a, nullptr);
+        std::string o; const pid_t self = pid_t(syscall(SYS_gettid)), drawing = pthread_gettid_np(pictureThread);
+        if (DIR *d = opendir("/proc/self/task"))
+        {
+            while (const dirent *e = readdir(d))
+            {
+                const pid_t tid = pid_t(std::atoi(e->d_name)); if (tid <= 0 || tid == self) continue;
+                const auto c = readFile(("/proc/self/task/" + std::to_string(tid) + "/comm").c_str(), 64); std::string name(c.begin(), c.end()); while (!name.empty() && name.back() == '\n') name.pop_back();
+                o += "--- " + std::to_string(tid) + " " + name + (tid == drawing ? " (drawing)" : "") + "\n" + stuckOne(tid);
+                if (o.size() > 120000) break;
+            }
+            closedir(d);
+        }
+        return o;
+    }
+    // GPU test (PowerVR depth steps): a step that stops the GPU is written to gpu_steps.log with its log lines, and the app
+    // opens itself again at the next step, so the player does not close and open it for every step. When a step runs a
+    // minute, or the last one stopped too, the player is asked once for a report (it carries the file as "steps").
+    static std::atomic<int> gpuTest{0}; // 1 a step runs, 2 every step stopped: asking for the report; 3 answered
+    static void appendSteps(const std::string &text)
+    {
+        if (FILE *f = std::fopen((rr_path::dir() + kStepsFile).c_str(), "a")) { std::fputs(text.c_str(), f); std::fclose(f); }
+    }
+    static std::string lastLines(const std::string &all, int n)
+    {
+        size_t at = all.size(); for (int i = 0; i <= n && at > 0; ++i) { const size_t k = all.rfind(char(10), at - 1); if (k == std::string::npos) { at = 0; break; } at = k; }
+        return all.substr(at ? at + 1 : 0);
+    }
+    static void openAgain() // a new start of the app: the activity again, from a clean process
+    {
+        android_app *app = GetAndroidApp(); JavaVM *vm = app ? app->activity->vm : nullptr; JNIEnv *env = nullptr;
+        if (vm && vm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+        {
+            const auto clear = [&] { if (env->ExceptionCheck()) env->ExceptionClear(); };
+            jobject act = app->activity->clazz; jclass ac = env->GetObjectClass(act);
+            jobject pm = env->CallObjectMethod(act, env->GetMethodID(ac, "getPackageManager", "()Landroid/content/pm/PackageManager;")); clear();
+            jobject pkg = env->CallObjectMethod(act, env->GetMethodID(ac, "getPackageName", "()Ljava/lang/String;")); clear();
+            jobject intent = pm && pkg ? env->CallObjectMethod(pm, env->GetMethodID(env->GetObjectClass(pm), "getLaunchIntentForPackage", "(Ljava/lang/String;)Landroid/content/Intent;"), pkg) : nullptr; clear();
+            if (intent)
+            {
+                env->CallObjectMethod(intent, env->GetMethodID(env->GetObjectClass(intent), "addFlags", "(I)Landroid/content/Intent;"), jint(0x10000000 | 0x00008000)); clear(); // new task, clear task
+                // An alarm a moment later as well, in case the start below is lost with the process.
+                jclass pic = env->FindClass("android/app/PendingIntent"); clear();
+                jobject pi = pic ? env->CallStaticObjectMethod(pic, env->GetStaticMethodID(pic, "getActivity", "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;"), act, jint(77), intent, jint(0x04000000 | 0x10000000)) : nullptr; clear();
+                jobject am = env->CallObjectMethod(act, env->GetMethodID(ac, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), env->NewStringUTF("alarm")); clear();
+                const jlong when = jlong(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()) + 1500;
+                if (am && pi) { env->CallVoidMethod(am, env->GetMethodID(env->GetObjectClass(am), "set", "(IJLandroid/app/PendingIntent;)V"), jint(1), when, pi); clear(); }
+                env->CallVoidMethod(act, env->GetMethodID(ac, "startActivity", "(Landroid/content/Intent;)V"), intent); clear();
+            }
+        }
+        std::_Exit(0);
+    }
+    static void watchGpuTest(int &moving)
+    {
+        const int step = hw_share::gpuStep.load();
+        if (step < 0) return;
+        const auto bytes = readFile((rr_path::dir() + kStepsFile).c_str(), 200000); const std::string have(bytes.begin(), bytes.end());
+        if (const int next = hw_share::ladderNext.load(); next >= 0)
+        {
+            if (gpuTest) return;
+            std::this_thread::sleep_for(std::chrono::seconds(2)); // the notes of the stop reach the log first
+            static constexpr const char *kDepth[] = {"24-bit depth", "32-bit float depth", "16-bit depth, no stencil", "no depth"};
+            appendSteps("== step " + std::to_string(step) + " (" + kDepth[std::clamp(step, 0, 3)] + "): GPU stopped ==\n" + lastLines(rr_touch::gameLines(), 40));
+            if (next <= 3) { RUNTIME_LOG("[gs] GPU test: opening again at step " << next << std::endl); openAgain(); }
+            appendSteps("== every step stopped ==\nfinished\n"); gpuTest = 2; return;
+        }
+        // A test going on (the file is there, not finished): a minute of new pictures at this step ends it.
+        const bool running = !gpuTest && !have.empty() && !(have.size() >= 9 && have.compare(have.size() - 9, 9, "finished\n") == 0);
+        hw_share::testRunning = running;
+        if (!running) return;
+        const uint32_t shown = rr_touch::gameShown;
+        if (shown && rr_touch::now() - shown < 1500) ++moving;
+        if (moving >= 60) { appendSteps("== step " + std::to_string(step) + ": runs (a minute of pictures) ==\nfinished\n"); gpuTest = 1; RUNTIME_LOG("[gs] GPU test: step " << step << " runs" << std::endl); }
+    }
+    static void watchPictures() // on its own thread, for the whole run
+    {
+        int moving = 0;
+        // PS2_WATCH=seconds (rumble.cfg) shortens both limits, to try this out. One report a run at most.
+        static const double limit = [] { const char *v = std::getenv("PS2_WATCH"); return v && *v ? std::atof(v) : 15.0; }();
+        for (bool told = false;;)
+        {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            watchGpuTest(moving);
+            const double still = steadySeconds() - lastPicture.load();
+            // The loop may still run while the game's own picture stays old: the GPU never says it finished one.
+            const uint32_t shown = rr_touch::gameShown; const double gameStill = shown ? (rr_touch::now() - shown) / 1000.0 : 0;
+            // A stalled GPU with shared pictures: keep them off from the next start, and ask the player to start again.
+            // Not while the app is away or just back: the screen turned off and on again also stops the pictures for a while
+            // (seen on a Samsung test phone: gpu.cfg written after the screen woke).
+            if (!rr_touch::settling() && (still >= limit || gameStill >= 8) && (rr_touch::sharedOn || rr_touch::gpuSafe == 1))
+            {
+                { const std::string at = rr_path::file(rr_touch::kGpuFile); std::string keep; // the other lines (drop=) stay
+                  if (FILE *f = std::fopen(at.c_str(), "r")) { char line[300]; while (std::fgets(line, sizeof line, f)) if (std::strncmp(line, "shared=", 7)) keep += line; std::fclose(f); }
+                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
+                if (rr_touch::gpuSafe != 2) RUNTIME_LOG("[gs] the picture stays still: shared pictures off from the next start" << std::endl);
+                rr_touch::sharedOn = false; rr_touch::gpuSafe = 2;
+            }
+            if (told || rr_touch::away || (still < limit && gameStill < limit + 10) || !reporting() || hw_share::ladderNext >= 0) continue;
+            told = true;
+            const std::string where = stuckWhere();
+            const std::string what = still >= limit ? "gambar berhenti " + std::to_string(int(still)) + " detik" : "gambar game tidak berganti " + std::to_string(int(gameStill)) + " detik";
+            RUNTIME_LOG("[watch] " << what << "; gpu fence " << rr_touch::gpuDone.load() << " of " << rr_touch::gpuSent.load() << "; the drawing thread is at:\n" << where << std::flush);
+            std::string s = "{\"version\":" + jsonText(kVersion) + ",\"build\":" + jsonText(buildStamp()) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what)
+                + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model")) + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")")
+                + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform")) + ",\"gpu\":" + jsonText(gpuName) + ",\"memoryMB\":" + std::to_string(long(sysconf(_SC_PHYS_PAGES) / 256));
+            std::string settings; for (const char *n : {"graphics.cfg", "rumble.cfg", "gpu.cfg"}) settings += std::string("[") + n + "]\n" + fileText(n) + "\n";
+            s += ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"crash\":" + jsonText(where) + ",\"game\":" + jsonText(rr_touch::gameLines())
+                + ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + "}";
+            std::vector<uint8_t> body{'R', 'R', 'B', '1'}; const auto size = uint32_t(s.size()); for (int b = 0; b < 4; ++b) body.push_back(uint8_t(size >> 8 * b));
+            body.insert(body.end(), s.begin(), s.end());
+            const std::string dir = rr_path::dir() + "reports/"; mkdir(dir.c_str(), 0770);
+            if (writeFile(dir + std::to_string(std::time(nullptr)) + "-freeze.rpt", body.data(), body.size())) sendReports();
+        }
+    }
     static void reportTick(const Game &g) // every picture, before the controls
     {
+        lastPicture = steadySeconds();
+        if (static bool once = false; !once)
+        {
+            once = true; pictureThread = pthread_self();
+            const auto *gl = reinterpret_cast<const char *>(glGetString(GL_RENDERER)), *glv = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+            gpuName = std::string(gl ? gl : "") + " / " + (glv ? glv : "");
+            std::thread(watchPictures).detach();
+        }
         if (!reporting()) { samples.clear(); return; }
         if (static bool once = false; !once) { once = true; std::thread([] { crashReports(); sendReports(); }).detach(); }
         // No signal before: try again every two minutes while the game runs.
@@ -263,7 +457,9 @@
             static const auto zones = android_overlay::findZones(); long heat = 0, pages = 0, resident = 0;
             for (const auto &z : zones) if (z.kind == 3) heat = std::max(heat, android_overlay::number(z.path));
             if (FILE *f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0; std::fclose(f); }
-            if (from > 0) samples.push_back({t, int(frames / (t - from) + 0.5), int(worst * 1000), int(heat / 1000), resident / 256, g.racing ? g.paused ? 2 : 1 : 0});
+            const int shown = android_display::newPictures.exchange(0), race = rr_touch::raceFrames.exchange(0), steps = rr_touch::raceSteps.exchange(0);
+            if (from > 0) samples.push_back({t, int(frames / (t - from) + 0.5), int(worst * 1000), int(heat / 1000), resident / 256, g.racing ? g.paused ? 2 : 1 : 0,
+                int(shown / (t - from) + 0.5), int(race / (t - from) + 0.5), race ? steps / race : 0});
             if (samples.size() > 120) samples.pop_front();
             from = t; frames = 0; worst = 0;
         }
@@ -276,9 +472,52 @@
         for (int i = 0; i < 3; ++i, y += sizes[i - 1] * 1.25f)
             if (font.id) word(kMark[i], W / 2, y + sizes[i] / 2, sizes[i], c, true);
             else DrawText(kMark[i], int(W / 2 - float(MeasureText(kMark[i], int(sizes[i]))) / 2), int(y), int(sizes[i]), c);
+        // The version, always (not hidden before the release): top left, right of where the small FPS counter sits (android_overlay).
+        // Not over the gamepad and layout pages, whose titles sit there.
+        if (padPage || editing) return;
+        const int small = std::max(16, int(H) / 40), vx = int(H) / 11 + MeasureText("FPS 60", small) + small, vy = int(H) / 60;
+        const std::string v = std::string("Open Test ") + kVersion + "  " + buildStamp(); const int vw = MeasureText(v.c_str(), small);
+        DrawRectangleRounded({float(vx - small / 2), float(vy), float(vw + small), float(small + small / 2)}, 0.4f, 6, Color{0, 0, 0, 90});
+        DrawText(v.c_str(), vx, vy + small / 4, small, Color{235, 235, 235, 200});
+    }
+    static void gpuTestNote() // the GPU test is over: one report with every step
+    {
+        const int s = gpuTest; if (s != 1 && s != 2) return;
+        feel(); publish(0); focusPage(5410);
+        const float wide = 1.30f * H, high = 0.52f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 160}); DrawRectangleRec(box, Color{4, 4, 10, 225}); silver(box);
+        say(indo() ? "Tes GPU selesai" : "GPU test finished", W / 2, box.y + 0.075f * H, 0.058f * H, kYellow, true); float y = box.y + 0.165f * H;
+        char t[200];
+        if (s == 1) std::snprintf(t, sizeof t, indo() ? "Tahap %d jalan. Kirim laporan supaya pengembang tahu hasil semua tahap." : "Step %d runs. Send a report so the developer sees every step.", hw_share::gpuStep.load());
+        else std::snprintf(t, sizeof t, "%s", indo() ? "Semua tahap macet. Kirim laporan supaya pengembang tahu hasil semua tahap." : "Every step stopped. Send a report so the developer sees every step.");
+        for (const auto &r : wrap(t, 0.044f * H, wide - 0.12f * H)) { say(r.c_str(), W / 2, y, 0.044f * H, WHITE, true); y += 0.056f * H; }
+        const float w = 0.46f * H, g = 0.06f * H, by = box.y + high - 0.150f * H;
+        if (static bool told = false; !told) { told = true; RUNTIME_LOG("[gs] GPU test note shown (" << s << ")" << std::endl); }
+        if (pill({W / 2 - w - g / 2, by, w, 0.11f * H}, indo() ? "Nanti" : "Later", false)) { gpuTest = 3; press.armed = false; RUNTIME_LOG("[gs] GPU test note: later" << std::endl); }
+        if (pill({W / 2 + g / 2, by, w, 0.11f * H}, indo() ? "Kirim laporan" : "Send a report", true))
+            { gpuTest = 3; reportWanted = true; press.armed = false; if (s == 2) rr_touch::gpuSafe = 0; RUNTIME_LOG("[gs] GPU test note: report" << std::endl); }
+    }
+    static void gpuStuckNote() // the GPU stalled for good: a fresh start uses the safe way
+    {
+        if (gpuTest == 1 || gpuTest == 2 || hw_share::ladderNext >= 0) return; // the GPU test has its own note, or opens the app again
+        const uint32_t shown = rr_touch::gameShown;
+        if (rr_touch::gpuSafe != 2 || (shown && rr_touch::now() - shown < 3000)) return;
+        feel(); publish(0); focusPage(5400);
+        const float wide = 1.30f * H, high = 0.50f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 160}); DrawRectangleRec(box, Color{4, 4, 10, 225}); silver(box);
+        say(indo() ? "Grafis macet" : "The graphics stopped", W / 2, box.y + 0.075f * H, 0.058f * H, kYellow, true); float y = box.y + 0.165f * H;
+        for (const auto &r : wrap(indo() ? "GPU HP ini macet dengan cara gambar yang cepat. Mode aman sudah dipasang: tutup game lalu buka lagi." : "This phone's GPU stopped with the fast way of showing pictures. The safe way is now set: close the game and open it again.", 0.044f * H, wide - 0.16f * H))
+            { say(r.c_str(), W / 2, y, 0.044f * H, WHITE, true); y += 0.056f * H; }
+        const float w = 0.46f * H;
+        if (pill({W / 2 - w / 2, box.y + high - 0.150f * H, w, 0.11f * H}, indo() ? "Tutup game" : "Close the game", true))
+        {
+            if (android_app *app = GetAndroidApp()) ANativeActivity_finish(app->activity);
+            std::_Exit(0);
+        }
     }
     static void reportButton(const Game &g) // after everything else is drawn
     {
+        gpuStuckNote(); gpuTestNote();
         if (const int s = reportState; s && !reportPage)
         {
             static int last = 0; static double at = 0; if (s != last) { last = s; at = GetTime(); }
@@ -286,7 +525,7 @@
             else word(s == 1 ? (indo() ? "Mengirim laporan..." : "Sending the report...") : s == 2 ? (indo() ? "Laporan terkirim, terima kasih!" : "Report sent, thank you!") : (indo() ? "Laporan disimpan, dikirim lagi nanti." : "Report kept, it will be sent later."), W / 2, 0.115f * H, 0.042f * H, kYellow, true);
         }
         static int lastCount = 0; const int count = GetTouchPointCount(); const bool more = count > lastCount; lastCount = count;
-        if (reportWanted) { reportWanted = false; shootReport(); reportText.clear(); reportTrack = g.racing ? guestText(0x228724) : ""; reportPage = true; reportSince = GetTime(); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; return; }
+        if (reportWanted) { reportWanted = false; shootReport(); reportText.clear(); reportKind = -1; reportWarnAt = -10; reportTrack = g.racing ? guestText(0x228724) : ""; reportPage = true; reportSince = GetTime(); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; return; }
         if (!reporting() || reportPage || padPage || editing || rr_touch::fresh(rr_touch::introTime)) return;
         const float x = W / 2, y = 0.042f * H, s = 0.070f * H; const Color c{255, 255, 255, uint8_t(g.racing && !g.paused ? 150 : 220)};
         for (int i = 0; more && i < count; ++i) { const Vector2 p = GetTouchPosition(i); if (std::abs(p.x - x) < 0.06f * H && p.y < 0.085f * H) { reportWanted = true; for (auto &f : fingers) f.role = kDead; press.armed = false; return; } }

@@ -1,6 +1,6 @@
     // local: the race's pause menu, remade for fingers. Included by android_touch.inl (inside its namespace).
     // It keeps the game's look (its own silver frame and font from the disc) and drives the game's own pause code.
-    enum PausePage { pMain, pAudio, pGraphics, pAsk, pControls };
+    enum PausePage { pMain, pAudio, pGraphics, pAsk, pControls, pCheat };
     static PausePage pausePage = pMain, settingsBack = pMain; // settingsBack: where the settings' back arrow goes
     // Buttons (arrows), PS2 style (analog stick: hold stunt and lean it) or gyro; shared with the main menu's settings.
     static int controlPreset() { const int stick = rr_gfx::get(rr_gfx::gStick), tilt = rr_gfx::get(rr_gfx::gGyro); return !tilt ? stick : !stick ? 2 : -1; }
@@ -16,23 +16,76 @@
         const float d = size * 0.07f;
         word(t, x + d, y + d, size, Color{0, 0, 0, uint8_t(c.a * 0.8f)}, centred); word(t, x, y, size, c, centred);
     }
-    // 1AF2D0: eight pieces of one sheet around a box, offsets in PS2 pixels.
+    // Left-aligned text kept within room: smaller first (to 70%), then cut with "..".
+    static void sayFit(const std::string &text, float x, float y, float size, float room, Color c)
+    {
+        std::string t = rr_lang::tr(text.c_str());
+        if (const float w = wordWidth(t.c_str(), size); w > room && room > 0) size *= std::max(0.7f, room / w);
+        if (wordWidth(t.c_str(), size) > room) { while (t.size() > 1 && wordWidth((t + "..").c_str(), size) > room) t.pop_back(); while (!t.empty() && t.back() == ' ') t.pop_back(); t += ".."; }
+        say(t.c_str(), x, y, size, c);
+    }
+    // The game's silver frame (1AF2D0 puts eight pieces of one sheet around a box). The disc pieces are a few PS2 pixels
+    // and look soft when stretched to a phone screen, so the same shape is drawn here at the screen's own size: measured
+    // from a screenshot of the disc frame (edges in PS2 pixels from the box: 5 left, top and right, 6 bottom; a tab up
+    // at the top right and one down at the bottom left), lit at the outer edge and shaded toward the box. It is made once
+    // per size into a small picture of a box 90 x 60 and put together in nine parts: corners as they are, sides stretched.
+    struct SilverSheet { float k = 0; Texture2D texture{}; };
+    static float silverBox(float px, float py, float x0, float y0, float x1, float y1, const float (&r)[4]) // signed distance; r: tl tr br bl
+    {
+        const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, qx = px - cx, qy = py - cy;
+        const float rr = qx > 0 ? (qy > 0 ? r[2] : r[1]) : (qy > 0 ? r[3] : r[0]);
+        const float ax = std::abs(qx) - (x1 - x0) / 2 + rr, ay = std::abs(qy) - (y1 - y0) / 2 + rr;
+        return std::min(std::max(ax, ay), 0.0f) + std::hypot(std::max(ax, 0.0f), std::max(ay, 0.0f)) - rr;
+    }
+    static constexpr float kSilverW = 90, kSilverH = 60, kSilverL = 5, kSilverT = 16, kSilverR = 5, kSilverB = 18;
+    static const SilverSheet &silverSheet(float k)
+    {
+        static std::vector<SilverSheet> made;
+        for (const auto &m : made) if (std::abs(m.k - k) < 0.01f) return m;
+        const int w = int(std::ceil((kSilverL + kSilverW + kSilverR) * k)) + 2, h = int(std::ceil((kSilverT + kSilverH + kSilverB) * k)) + 2;
+        auto *pixels = static_cast<uint8_t *>(RL_MALLOC(size_t(w) * h * 4));
+        const float x = 1 + kSilverL * k, y = 1 + kSilverT * k, r = x + kSilverW * k, d = y + kSilverH * k;
+        const float outer[4] = {3 * k, 3 * k, 4 * k, 3 * k}, tab1[4] = {1 * k, 12 * k, 0, 0}, tab2[4] = {0, 0, 1.5f * k, 12 * k}, hole[4] = {2 * k, 8 * k, 2 * k, 8 * k};
+        const auto mix = [](float a, float b, float t) { return a + (b - a) * t; };
+        for (int j = 0; j < h; ++j)
+            for (int i = 0; i < w; ++i)
+            {
+                const float px = i + 0.5f, py = j + 0.5f;
+                const float out = std::min({silverBox(px, py, x - 5 * k, y - 5 * k, r + 5 * k, d + 6 * k, outer), silverBox(px, py, r - 34 * k, y - 16 * k, r + 5 * k, y + 20 * k, tab1),
+                                            silverBox(px, py, x - 5 * k, d - 20 * k, x + 34 * k, d + 18 * k, tab2)});
+                const float in = silverBox(px, py, x, y, r, d, hole);
+                const float cover = std::clamp(0.5f - out, 0.0f, 1.0f) * std::clamp(0.5f + in, 0.0f, 1.0f);
+                const float lit = std::clamp(1 - std::max(-out / k, 0.0f) / 3, 0.0f, 1.0f), shade = std::clamp(1 - std::max(in / k, 0.0f) / 2.5f, 0.0f, 1.0f) * 0.9f;
+                const float c[3] = {mix(mix(162, 250, lit), 95, shade), mix(mix(175, 251, lit), 103, shade), mix(mix(186, 252, lit), 115, shade)};
+                uint8_t *o = pixels + (size_t(j) * w + i) * 4;
+                for (int n = 0; n < 3; ++n) o[n] = uint8_t(std::clamp(c[n] + 0.5f, 0.0f, 255.0f));
+                o[3] = uint8_t(cover * 255 + 0.5f);
+            }
+        SilverSheet m; m.k = k; m.texture = LoadTextureFromImage(Image{pixels, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8}); RL_FREE(pixels);
+        SetTextureFilter(m.texture, TEXTURE_FILTER_BILINEAR); SetTextureWrap(m.texture, TEXTURE_WRAP_CLAMP);
+        if (made.size() >= 6) { UnloadTexture(made.front().texture); made.erase(made.begin()); }
+        made.push_back(m);
+        return made.back();
+    }
     static void silver(Rectangle b, float scale = 1.15f)
     {
         DrawRectangleRec(b, Color{4, 4, 10, 185});
-        const float k = H / 448 * scale, r = b.x + b.width, d = b.y + b.height;
-        const auto piece = [&](int index, float x, float y, float w, float h, float sw, float sh) {
-            if (const Picture *p = findAt(0x500 + (index >> 8), 0x300 + (index & 255))) DrawTexturePro(p->texture, Rectangle{0.3f, 0.3f, sw - 0.6f, sh - 0.6f}, Rectangle{x, y, w, h}, Vector2{0, 0}, 0, WHITE);
-        };
-        if (!findAt(0x540, 0x3a0)) { DrawRectangleLinesEx(b, 4, Color{180, 190, 200, 255}); return; }
-        piece(0x00d0, b.x - 5 * k, b.y + 6 * k, 5 * k, b.height - 20 * k, 5, 4);
-        piece(0x10c0, b.x + 6 * k, b.y - 5 * k, b.width - 46 * k, 6 * k, 4, 6);
-        piece(0x20c0, r - 4 * k, b.y + 16 * k, 9 * k, b.height - 22 * k, 9, 4);
-        piece(0x10d0, b.x + 39 * k, d - 2 * k, b.width - 46 * k, 8 * k, 4, 8);
-        piece(0x00c0, b.x - 5 * k, b.y - 5 * k, 12 * k, 12 * k, 12, 11);
-        piece(0x40a0, r - 40 * k, b.y - 16 * k, 45 * k, 32 * k, 44, 32);
-        piece(0x4080, b.x - 5 * k, d - 14 * k, 44 * k, 32 * k, 43, 32);
-        piece(0x20d0, r - 7 * k, d - 6 * k, 12 * k, 12 * k, 11, 11);
+        const float k = H / 448 * scale; const SilverSheet &s = silverSheet(k);
+        // columns and rows: [outer edge .. box edge + a] as it is, the middle stretched, [box end - c .. outer edge] as it is
+        const float a = std::min(40 * k, b.width / 2), c = std::min(40 * k, b.width - a), t = std::min(14 * k, b.height / 2), u = std::min(12 * k, b.height - t);
+        const float sx[4] = {1, 1 + (kSilverL * k) + a, 1 + (kSilverL + kSilverW) * k - c, 1 + (kSilverL + kSilverW + kSilverR) * k};
+        const float sy[4] = {1, 1 + kSilverT * k + t, 1 + (kSilverT + kSilverH) * k - u, 1 + (kSilverT + kSilverH + kSilverB) * k};
+        const float dx[4] = {b.x - kSilverL * k, b.x + a, b.x + b.width - c, b.x + b.width + kSilverR * k};
+        const float dy[4] = {b.y - kSilverT * k, b.y + t, b.y + b.height - u, b.y + b.height + kSilverB * k};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+            {
+                // a stretched part takes one column (row) from the middle of the sheet, where the frame is the same all along
+                const float x0 = i == 1 ? (sx[1] + sx[2]) / 2 - 0.5f : sx[i], x1 = i == 1 ? x0 + 1 : sx[i + 1];
+                const float y0 = j == 1 ? (sy[1] + sy[2]) / 2 - 0.5f : sy[j], y1 = j == 1 ? y0 + 1 : sy[j + 1];
+                if (dx[i + 1] - dx[i] <= 0 || dy[j + 1] - dy[j] <= 0) continue;
+                DrawTexturePro(s.texture, Rectangle{x0, y0, x1 - x0, y1 - y0}, Rectangle{dx[i], dy[j], dx[i + 1] - dx[i], dy[j + 1] - dy[j]}, Vector2{0, 0}, 0, WHITE);
+            }
     }
     static void arrowhead(float x, float y, float k, bool right, Color c)
     {
@@ -63,7 +116,7 @@
     static bool onOff(Rectangle r, const char *label, bool on)
     {
         const bool hit = strip(r, label);
-        const float w = 0.125f * H, h = 0.062f * H, x = r.x + r.width - w - 0.04f * H, y = r.y + r.height / 2;
+        const float h = std::min(0.062f * H, r.height * 0.82f), w = h * 2.0f, x = r.x + r.width - w - 0.04f * H, y = r.y + r.height / 2;
         DrawRectangleRounded(Rectangle{x, y - h / 2, w, h}, 1, 10, on ? Color{255, 212, 0, 255} : Color{70, 74, 84, 255});
         DrawCircleV(Vector2{on ? x + w - h / 2 : x + h / 2, y}, h * 0.40f, on ? Color{16, 16, 16, 255} : Color{215, 215, 215, 255});
         say(on ? "On" : "Off", x - 0.085f * H, y, 0.042f * H, on ? kYellow : Color{190, 190, 190, 255}, true);
@@ -111,26 +164,28 @@
         items.push_back({"Settings", 4, 0});
         items.push_back({"Controls", 8, 0});
         items.push_back({"Gauges", 2, row++});
+        if (!replay && !front) items.push_back({"Cheats", 9, 0});
         if (!series) items.push_back({"Restart Race", 5, row++});
         if (replay) items.push_back({"Restart Replay", 5, row++});
         items.push_back({replay ? "Quit Replay" : series ? "Quit Series" : "Quit Race", 5, row++});
 
-        const float rowH = (pausePage == pGraphics ? 0.085f : std::min(0.094f, 0.76f / float(items.size()))) * H, head = 0.115f * H;
+        const float rowH = (pausePage == pGraphics ? (tab == 3 ? 0.595f / 8 : 0.085f) : std::min(0.094f, 0.76f / float(items.size()))) * H, head = 0.115f * H;
         float wide = 1.10f * H, high = head + rowH * float(items.size()) + 0.015f * H;
         if (pausePage == pAudio) { wide = 1.30f * H; high = head + rowH * 6 + 0.015f * H; }
-        if (pausePage == pGraphics) { wide = 1.50f * H; high = head + 0.095f * H + rowH * 7 + 0.015f * H; }
+        if (pausePage == pGraphics) { wide = 1.50f * H; high = head + 0.095f * H + 0.595f * H + 0.015f * H; } // 7 rows; Gameplay fits 9 in them
         if (pausePage == pAsk) { wide = 1.00f * H; high = 0.36f * H; }
         if (pausePage == pControls) { wide = 1.20f * H; high = head + rowH * 4 + 0.015f * H; }
+        if (pausePage == pCheat) { wide = 1.30f * H; high = head + 0.085f * H * 6 + 0.075f * H; }
         const Rectangle box{(W - wide) / 2, (H - high) / 2 + 0.008f * H, wide, high};
         if (front) DrawRectangleRec(box, Color{4, 4, 10, 200});
         silver(box);
         const Rectangle inside{box.x + 0.012f * H, box.y + head, box.width - 0.024f * H, box.height - head};
         DrawRectangleRec(Rectangle{box.x, box.y, box.width, head - 0.008f * H}, Color{6, 6, 46, 120});
-        static constexpr const char *titles[] = {"Race Paused", "Audio Options", "Settings", "", "Controls"};
+        static constexpr const char *titles[] = {"Race Paused", "Audio Options", "Settings", "", "Controls", "Cheats"};
         say(pausePage == pAsk ? question : pausePage == pMain && replay ? "Replay Paused" : front ? "Settings" : titles[pausePage], W / 2, box.y + head * 0.47f, 0.064f * H, kYellow, true);
         const auto line = [&](float i) { return Rectangle{inside.x, inside.y + rowH * i, inside.width, rowH}; };
         const PausePage up = pausePage == pGraphics ? settingsBack : pMain; // one step back
-        if (pausePage == pAudio || pausePage == pGraphics || pausePage == pControls)
+        if (pausePage == pAudio || pausePage == pGraphics || pausePage == pControls || pausePage == pCheat)
         {
             const Rectangle back{box.x, box.y, 0.17f * H, head};
             arrowhead(box.x + 0.075f * H, box.y + head * 0.47f, 0.026f * H, false, fingerOn(back) ? kYellow : WHITE);
@@ -152,11 +207,12 @@
                     if (const int d = choice(r, t.label, names[std::min<int>(peek<uint8_t>(pad + 1), 2)], 0.46f * H)) ask(3, uint32_t(t.row), d < 0 ? 0x8000 : 0x2000);
                     continue;
                 }
-                if (!strip(r, t.label, t.act == 1 || t.act == 4 || t.act == 8)) continue;
+                if (!strip(r, t.label, t.act == 1 || t.act == 4 || t.act == 8 || t.act == 9)) continue;
                 if (t.act == 0) ask(3, uint32_t(t.row), 0x40);
                 else if (t.act == 1) go(pAudio);
                 else if (t.act == 4) { settingsBack = pMain; go(pGraphics); }
                 else if (t.act == 8) go(pControls);
+                else if (t.act == 9) go(pCheat);
                 else { asked = t.row; question = t.label; go(pAsk); }
                 return;
             }
@@ -169,6 +225,33 @@
             if (strip(line(1), "Layout", true)) { editing = true; editorSample = front; fingers.clear(); press.armed = false; return; }
             if (strip(line(2), "Gameplay", true)) { tab = 3; settingsBack = pControls; go(pGraphics); return; }
             if (strip(line(3), "Gamepad", true)) { padPage = true; press.armed = false; return; }
+        }
+        else if (pausePage == pCheat) // fun cheats for this run of the app; the save they touch is marked (android_save.inl)
+        {
+            static constexpr struct { const char *label; uint32_t bit; } rows[] = {{"Unlimited Nitro", rr_touch::cNitro}, {"Endless Power-Ups", rr_touch::cPowerUps},
+                {"Super Speed", rr_touch::cSpeed}, {"Invincible", rr_touch::cInvincible}, {"Super Grip", rr_touch::cGrip}, {"Fast Stunts", rr_touch::cStunt}};
+            const float ch = 0.085f * H;
+            static bool agreed = false; static int waiting = -1; // the first cheat of a run of the app asks first
+            if (waiting >= 0)
+            {
+                say("Use cheats?", W / 2, inside.y + 0.05f * H, 0.050f * H, kYellow, true);
+                say("Saves made from this game will be marked Cheated.", W / 2, inside.y + 0.13f * H, 0.038f * H, kText, true);
+                for (int i = 0; i < 2; ++i)
+                {
+                    const float w = 0.38f * H; const Rectangle r{W / 2 + (i ? 0.02f * H : -0.02f * H - w), inside.y + 0.22f * H, w, 0.105f * H};
+                    DrawRectangleRounded(r, 0.25f, 6, held(r) ? Color{255, 212, 0, 255} : Color{16, 16, 84, 235}); DrawRectangleRoundedLinesEx(r, 0.25f, 6, 2, Color{190, 198, 208, 255});
+                    say(i ? "Yes" : "No", r.x + w / 2, r.y + r.height / 2, 0.046f * H, held(r) ? BLACK : WHITE, true);
+                    if (tapped(r)) { if (i) { agreed = true; rr_touch::cheats = rr_touch::cheats.load() | rows[waiting].bit; } waiting = -1; press.armed = false; return; }
+                }
+                return;
+            }
+            for (size_t i = 0; i < std::size(rows); ++i)
+            {
+                const uint32_t have = rr_touch::cheats.load();
+                if (onOff(Rectangle{inside.x, inside.y + ch * float(i), inside.width, ch}, rows[i].label, have & rows[i].bit))
+                    { if (!agreed && !(have & rows[i].bit)) { waiting = int(i); press.armed = false; } else rr_touch::cheats = have ^ rows[i].bit; }
+            }
+            say("A save made after a cheat is marked Cheated.", W / 2, inside.y + ch * 6 + 0.035f * H, 0.036f * H, kText, true);
         }
         else if (pausePage == pAsk)
         {
@@ -226,7 +309,7 @@
                 option(5, gLang);
             }
             else if (tab == 1) { option(0, gDetail); option(1, gHd); option(2, gAniso); option(3, gFilter); option(4, gFog); }
-            else if (tab == 3) { option(0, gStick); option(1, gGyro); option(2, gTilt); option(3, gEasyStunt); option(4, gStuntAssist); option(5, gAutoSteer); option(6, gReport); }
+            else if (tab == 3) { option(0, gStick); option(1, gFixedStick); option(2, gGyro); option(3, gTilt); option(4, gStuntAssist); option(5, gAutoSteer); option(6, gPedalSlide); option(7, gReport); }
             else { option(0, gShadow); option(1, gSkid); option(2, gDust); option(3, gGlow); option(4, gSun); option(5, gBlur); }
             if (changed) save();
         }

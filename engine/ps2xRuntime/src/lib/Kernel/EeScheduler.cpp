@@ -1937,14 +1937,18 @@ void EeScheduler::processDueDeadlines()
                 // of accelerated guest frames. Rebase only the host pacing
                 // clock; every guest VBlank and its cycle deadline still runs.
                 auto hostBase = scheduled.hostDeadline;
+                // local: 90 or 120 vsyncs a second while racing at that frame rate (rr_touch::vsyncHz); 60 otherwise.
+                const int hz = std::clamp(rr_touch::vsyncHz.load(std::memory_order_relaxed), 30, 240);
+                const auto period = hz == 60 ? std::chrono::duration_cast<std::chrono::nanoseconds>(kVBlankPeriod) : std::chrono::nanoseconds(1000000000ll / hz);
+                const uint64_t periodCycles = hz == 60 ? kVBlankPeriodCycles : EeScheduler::kEeClockHz / uint64_t(hz);
                 const auto now = std::chrono::steady_clock::now();
-                if (now > hostBase + kVBlankPeriod)
+                if (now > hostBase + period)
                     hostBase = now;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + periodCycles,
+                              hostBase + period,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

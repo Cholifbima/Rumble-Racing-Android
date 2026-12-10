@@ -18,6 +18,7 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include "rr_path.h"
+#include "rr_touch.h"
 #include <unistd.h>
 #include <thread>
 #include <cstdio>
@@ -82,6 +83,7 @@ namespace
                                                  line[len - 1] = '\0';
                                              }
                                              __android_log_write(ANDROID_LOG_INFO, "ps2x", line);
+                                             rr_touch::keepGameLine(line);
                                              kept.emplace_back(line); keptBytes += kept.back().size() + 1;
                                              while (keptBytes > 48000) { keptBytes -= kept.front().size() + 1; kept.pop_front(); }
                                              if (const auto now = std::chrono::steady_clock::now(); now - written > std::chrono::seconds(2) || std::strstr(line, "[mem]"))
@@ -211,7 +213,12 @@ int main(int argc, char *argv[])
     // local: a second activity in the same process cannot share the globals; end cleanly.
     { static bool started = false; if (started) std::_Exit(0); started = true; }
     redirectStdioToLogcat();
-    if (auto *app = GetAndroidApp()) { gFocusChanged = app->activity->callbacks->onWindowFocusChanged; app->activity->callbacks->onWindowFocusChanged = hideBars; }
+    if (auto *app = GetAndroidApp())
+    {
+        gFocusChanged = app->activity->callbacks->onWindowFocusChanged; app->activity->callbacks->onWindowFocusChanged = hideBars;
+        // local: the screen stays on while the game is in front (gamepad and tilt players touch nothing for minutes).
+        ANativeActivity_setWindowFlags(app->activity, 0x00000080 /* AWINDOW_FLAG_KEEP_SCREEN_ON */, 0);
+    }
     // local: settings live next to the game data; rumble.cfg overrides the defaults.
     {
         const char *v[] = {"NATIVE_VU", "NATIVE_VU_CLIP", "NATIVE_VU_REFLECT", "NATIVE_VU_LIT", "NATIVE_VU_REFLECT_LIT", "NATIVE_VU_DUAL_BASIS", "NATIVE_VU_QUAD"};
