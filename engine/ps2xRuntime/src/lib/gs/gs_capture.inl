@@ -1,13 +1,17 @@
 // local: opt-in GS command capture for offline replay/analysis (tools/gsreplay).
 // PS2_GS_CAPTURE=prefix PS2_GS_CAPTURE_EVERY=presents PS2_GS_CAPTURE_FRAMES=n PS2_GS_CAPTURE_FILES=n
 #include <cstdio>
+#include "rr_touch.h"
+#include "rr_path.h"
+// Android: always wrapped, recording only on demand: the bug form asks (rr_touch::captureWanted) and two frames go to
+// report.gscap (rr_touch::captureDone); Visual reports send it (android_report.inl).
 namespace
 {
 class GSCaptureBackend final : public GSRasterBackend
 {
     std::unique_ptr<GSRasterBackend> inner;
     std::string prefix;
-    uint64_t presents = 0, every = 600, frames = 2, files = 6, written = 0, left = 0;
+    uint64_t presents = 0, every = 600, frames = 2, files = 6, written = 0, left = 0; bool demand = false;
     FILE *out = nullptr;
     static uint64_t Env(const char *n, uint64_t d) { const char *p = std::getenv(n); return p ? std::strtoull(p, nullptr, 0) : d; }
     void Put(uint32_t kind, const void *data, size_t size)
@@ -20,10 +24,13 @@ class GSCaptureBackend final : public GSRasterBackend
 public:
     GSCaptureBackend(std::unique_ptr<GSRasterBackend> b, const char *p) : inner(std::move(b)), prefix(p),
         every(Env("PS2_GS_CAPTURE_EVERY", 600)), frames(Env("PS2_GS_CAPTURE_FRAMES", 2)), files(Env("PS2_GS_CAPTURE_FILES", 6)) {}
+    explicit GSCaptureBackend(std::unique_ptr<GSRasterBackend> b) : inner(std::move(b)), files(0), demand(true) {}
     ~GSCaptureBackend() override { if (out) std::fclose(out); }
     void Initialize(uint8_t *v, uint32_t n) override { inner->Initialize(v, n); }
     void Reset() override { inner->Reset(); }
     void Submit(const GSPrimitiveBatch &b) override { Put(1, b); inner->Submit(b); }
+    // While recording the runs go as batches (the replay knows those); else the backend's own fast way.
+    bool SubmitVertexRun(const GSPrimitiveBatch &f, const VertexRun &r) override { return out ? false : inner->SubmitVertexRun(f, r); }
     bool SupportsBatchedSubmit() const override { return inner->SupportsBatchedSubmit(); }
     void SubmitBatch(std::span<const GSPrimitiveBatch> b) override { Put(1, b.data(), b.size_bytes()); inner->SubmitBatch(b); }
     void BeginTransfer(const GSTransferCommand &c) override { Put(2, c); inner->BeginTransfer(c); }
@@ -36,7 +43,13 @@ public:
         Put(7, r);
         auto frame = inner->Present(r);
         ++presents;
-        if (out && --left == 0) { std::fclose(out); out = nullptr; ++written; }
+        if (out && --left == 0) { std::fclose(out); out = nullptr; ++written; if (demand) rr_touch::captureDone = true; }
+        else if (!out && demand && rr_touch::captureWanted.exchange(false))
+        {
+            rr_touch::captureDone = false;
+            out = std::fopen(rr_path::file("report.gscap").c_str(), "wb");
+            if (out) { std::vector<uint8_t> v; inner->SnapshotVram(v); left = 2; Put(0, v.data(), v.size()); }
+        }
         else if (!out && written < files && presents % every == 0)
         {
             out = std::fopen((prefix + std::to_string(written)).c_str(), "wb");
@@ -62,6 +75,12 @@ public:
 std::unique_ptr<GSRasterBackend> WrapCapture(std::unique_ptr<GSRasterBackend> b)
 {
     const char *p = std::getenv("PS2_GS_CAPTURE");
-    return p && *p ? std::make_unique<GSCaptureBackend>(std::move(b), p) : std::move(b);
+    if (p && *p) return std::make_unique<GSCaptureBackend>(std::move(b), p);
+#if defined(__ANDROID__)
+    return std::make_unique<GSCaptureBackend>(std::move(b));
+#else
+    if (std::getenv("PS2_GS_CAPTURE_DEMAND")) return std::make_unique<GSCaptureBackend>(std::move(b)); // a test on the PC
+    return std::move(b);
+#endif
 }
 }

@@ -21,9 +21,11 @@
 #include <condition_variable>
 #include <thread>
 #include <cstdio>
+#include <string>
 #include <algorithm>
 #if defined(__ANDROID__)
 #include <unistd.h>
+#include <dirent.h>
 #include <android/log.h>
 #include "hw_share.inl"
 #else
@@ -57,6 +59,12 @@ void main(in VSIn i, out PSIn o)
 #else
 Texture2D g_Tex;
 SamplerState g_Tex_sampler;
+#ifndef SHADER_TEST
+#define SHADER_TEST 0
+#endif
+// SHADER_TEST (PS2_HW_SHADERTEST, Adreno 8xx black car, a test): 1 vertex colour only, 2 texture only, 3 no fog,
+// 4 no alpha scaling, 5 fog factor as grey, 6 fog colour,
+// 7 texture coordinates as red/green, 8 texture at mip 0, 9 texel loaded without the sampler.
 float4 main(in PSIn i) : SV_Target
 {
     const float K = 255.0 / 128.0;
@@ -67,8 +75,38 @@ float4 main(in PSIn i) : SV_Target
     uint S = f;
 #endif
     float4 c = i.col;
+#if SHADER_TEST == 1
+    return float4(saturate(i.col.rgb * K), 1.0);
+#elif SHADER_TEST == 5
+    return float4(i.extra.aaa, 1.0);
+#elif SHADER_TEST == 6
+    return float4(i.extra.rgb, 1.0);
+#endif
 #if !defined(SPEC) || (SPEC & 1)
+#ifdef SAFE_UV
+    // PowerVR GE8320 (OPPO CPH2269, #105/#113): the GPU stops at the first 3D frame with every depth format. A q of 0 gives
+    // texture coordinates of inf or NaN; kept finite here (a guess under test).
+    const float q = abs(i.stq.z) > 1e-6 ? i.stq.z : 1.0;
+    float2 uv = i.stq.xy / q;
+    uv = clamp(any(isnan(uv)) ? float2(0.0, 0.0) : uv, -4096.0, 4096.0);
+    float4 t = g_Tex.Sample(g_Tex_sampler, uv);
+#else
     float4 t = g_Tex.Sample(g_Tex_sampler, i.stq.xy / i.stq.z);
+#endif
+#if SHADER_TEST == 2
+    if ((S & 1u) != 0u) return float4(t.rgb, 1.0);
+#elif SHADER_TEST == 7
+    if ((S & 1u) != 0u) return float4(frac(i.stq.xy / i.stq.z), 0.0, 1.0);
+#elif SHADER_TEST == 8
+    if ((S & 1u) != 0u) return float4(g_Tex.SampleLevel(g_Tex_sampler, i.stq.xy / i.stq.z, 0.0).rgb, 1.0);
+#elif SHADER_TEST == 9
+    if ((S & 1u) != 0u)
+    {
+        uint tw, th; g_Tex.GetDimensions(tw, th);
+        const float2 uv = frac(i.stq.xy / i.stq.z);
+        return float4(g_Tex.Load(int3(int(uv.x * tw), int(uv.y * th), 0)).rgb, 1.0);
+    }
+#endif
     if ((S & 1u) != 0u)
     {
         if ((S & (1u << 18)) != 0u) t = float4(0.5, 0.5, 0.5, lerp(i.extra.r, i.extra.g, t.r));
@@ -84,13 +122,18 @@ float4 main(in PSIn i) : SV_Target
         c = t;
     }
 #endif
+#if SHADER_TEST != 3
     if ((S & (1u << 17)) != 0u) c.rgb = lerp(i.extra.rgb, c.rgb, i.extra.a);
+#endif
 #ifdef ATE
     uint method = (S >> 4) & 7u, a8 = uint(c.a * 255.0 + 0.5), ref = (f >> 7) & 255u;
     bool ok = method == 1u || (method == 2u && a8 < ref) || (method == 3u && a8 <= ref) ||
         (method == 4u && a8 == ref) || (method == 5u && a8 >= ref) || (method == 6u && a8 > ref) ||
         (method == 7u && a8 != ref);
     if (!ok) discard;
+#endif
+#if SHADER_TEST == 4
+    return float4(c.rgb, 1.0);
 #endif
     uint mode = (S >> 28) & 7u;
     float af = ((S & (1u << 19)) != 0u ? float((f >> 20) & 255u) / 128.0 : c.a * K);
@@ -114,6 +157,18 @@ void main(in VSIn i, out PSIn o) { o.pos = float4(i.pos, 0.0, 1.0); o.col = i.co
 float4 main(in PSIn i) : SV_Target { return i.col; }
 #endif
 )hlsl";
+
+// The shader text, with #define SHADER_TEST n first when PS2_HW_SHADERTEST=n (a test).
+inline const char *HwSource()
+{
+    static const std::string text = [] {
+        const char *v = std::getenv("PS2_HW_SHADERTEST");
+        const int n = v && *v ? std::atoi(v) : 0;
+        if (n) std::fprintf(stderr, "[gs] shader test %d%c", n, 10);
+        return (n ? "#define SHADER_TEST " + std::to_string(n) + "\n" : std::string()) + HwShader;
+    }();
+    return text.c_str();
+}
 
 class GSHwBackend final : public GSRasterBackend
 {
@@ -247,8 +302,25 @@ class GSHwBackend final : public GSRasterBackend
     std::string frameNote; std::deque<std::pair<uint64_t, std::string>> frameNotes; uint64_t notedUploads = 0;
     void Note(const char *format, ...)
     {
-        if (frameNote.size() > 700) return;
+        if (frameNote.size() > 1500) return; // room for the probes (step 9)
         char line[160]; va_list a; va_start(a, format); std::vsnprintf(line, sizeof line, format, a); va_end(a); frameNote += line;
+    }
+    // Step 9 (PowerVR, #168 #171: step 4 stopped with nothing new drawn: no pipeline 1a0/1c0/1ac, no new texture) or
+    // PS2_GPU_PROBE=1: the GPU signals a number of its own after each pass, after the screen copy and before the frame's
+    // timer query, each submitted at once; a frame that never finishes then names the last piece the GPU did finish.
+    RefCntAutoPtr<IFence> probe; uint64_t probeSerial = 0;
+    // #186 (OPPO, step 9): no GPU stop, the menu came; then Android closed it for low memory (pss 1.3 GB). Steps 10 and 11 take
+    // step 9 apart: 10 each piece submitted at once with no probe, 11 the probes with no extra submit.
+    bool Probing() const { static const bool env = [] { const char *e = std::getenv("PS2_GPU_PROBE"); return e && *e == '1'; }(); return env || stage >= 9; }
+    void Probe(const char *what)
+    {
+        if (fenceStuck || !Probing()) return;
+        if (stage == 10) { ctx->Flush(); return; }
+        if (!probe) return;
+        ctx->EnqueueSignal(probe, ++probeSerial);
+        if (stage != 11) ctx->Flush();
+        if (probeSerial % 64 == 0) probe->GetCompletedValue(); // lets the fence drop its finished points
+        Note(" %s#%llu", what, (unsigned long long)probeSerial);
     }
     void SignalPace()
     {
@@ -261,6 +333,7 @@ class GSHwBackend final : public GSRasterBackend
     void StuckNotes(uint64_t done)
     {
         for (auto &[n, text] : frameNotes) if (n > done) std::fprintf(stderr, "[gpu] frame %llu never finished: %s%c", (unsigned long long)n, text.c_str(), 10);
+        if (probe && Probing()) std::fprintf(stderr, "[gpu] last piece finished: #%llu of %llu%c", (unsigned long long)probe->GetCompletedValue(), (unsigned long long)probeSerial, 10);
         // PowerVR GE8320 (OPPO CPH2269, Android 11): the GPU stops for good about 2.5 s after the boot picture (#61-#86).
         // Leaving out the pipelines of that frame did not help (#86: same stop with them left out), so each stop climbs one
         // step, kept in gpu.cfg (stage=): 1 textures uploaded in the main command list instead of their own queue submits,
@@ -281,24 +354,42 @@ class GSHwBackend final : public GSRasterBackend
         // the depth pipelines 1a0/1c0/1ac. So uploads inside a frame (UpdateTexture #91, points #95/#96/#99) stop this GPU at
         // once; the usual upload (own queue submit) does not. Textures go the usual way at every step now; points only with
         // PS2_HW_POINTS=1 (a test). gpu.cfg depth= stays.
+        // 0.6 (#156, OPPO CPH2269): steps 1-3 stopped with vertex runs off too, at the first frame with 1a0/1c0/1ac. Steps
+        // 4-7 (32-bit float depth again) leave out the draws of those pipelines: 4 all three, 5 only 1a0, 6 only 1c0, 7 only
+        // 1ac. The step that runs names the draw that stops this GPU.
+        // #168 (step 7, and so 4-6 before it): every frame that never finished reads a target as a texture (read38/read0),
+        // also with all three pipelines left out. Step 8: no target is read as a texture (the VRAM copy is drawn instead).
+        // #171 (step 8): stopped the same way; "read38" was the screen copy to the CPU of every frame, not a target sampled.
+        // Step 9: the usual drawing (24-bit depth, nothing left out) with probes (Probe) after each piece of the frame.
         if (!ladder) return;
         const int was = stage;
-        if (stage < 3) ++stage;
+        if (stage < kLastStep) ++stage;
+        else if (was == 11) stage = 9; // 10 and 11 both stopped: back to step 9, which ran (#186)
 #if defined(__ANDROID__)
-        hw_share::ladderNext = was < 3 ? stage : 4; // the app opens itself again at the next step (android_report.inl)
+        hw_share::ladderNext = was < kLastStep || was == 11 ? stage : kLastStep + 1; // the app opens itself again at the next step (android_report.inl)
 #endif
         WriteGpuFile(!sharing); if (!rr_touch::gpuSafe) rr_touch::gpuSafe = 1; // the still picture then asks for a new start
-        static constexpr const char *kStep[] = {"", "32-bit float depth", "16-bit depth, no stencil", "no depth"};
         std::fprintf(stderr, "[gs] the GPU stopped: from the next start, step %d (%s)%c", stage, kStep[stage], 10);
     }
-    bool noDepth = false, depthStencil = true; // set from the step
-    bool ladder = false; static inline int stage = 0;
+    bool noDepth = false, depthStencil = true, noReads = false; // set from the step (noReads: step 8, targets never sampled)
+    static constexpr int kLastStep = 11;
+    static constexpr const char *kStep[] = {"", "32-bit float depth", "16-bit depth, no stencil", "no depth", "without 1a0 1c0 1ac",
+        "without 1a0", "without 1c0", "without 1ac", "no picture reads", "probes", "each pass submitted", "probe signals only"};
+    static int depthStep(int s) { return s <= 3 ? s : s >= 9 ? 0 : 1; }
+    bool ladder = false; static inline int stage = 0; static inline bool safeUv = false; // safeUv: PowerVR, texture coordinates kept finite
+    // runs: strips drawn as one indexed run (DrawRun). Off on PowerVR: on the Galaxy Tab A7 Lite (GE8320, RTL 12-11) the night
+    // track showed giant triangles, a black sky and no HUD with runs and was clean for 30 s of race without them (each draw
+    // on its own, as the GS capture does). PS2_HW_RUNS=0/1 forces it.
+    static inline bool runs = true;
     static void WriteGpuFile(bool sharedOff)
     {
         if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "w"))
         {
             std::fputs(sharedOff ? "shared=0\n" : "shared=1\n", f);
             if (stage) std::fprintf(f, "depth=%d\n", stage);
+            if (safeUv) std::fputs("uv=1\n", f);
+            if (!runs) std::fputs("runs=0\n", f);
+            if (stage >= 4) std::fputs("drops=1\n", f);
             std::fclose(f);
         }
     }
@@ -320,6 +411,7 @@ class GSHwBackend final : public GSRasterBackend
             return;
         }
         if (!paced) return;
+        rr_touch::gpuFrames.fetch_add(1, std::memory_order_relaxed);
         static const uint64_t ahead = [] { const char *e = std::getenv("PS2_GPU_AHEAD"); return uint64_t(e && *e ? std::max(1, std::atoi(e)) : 2); }();
         const uint64_t behind = paceSerial - std::min(paceSerial, paced->GetCompletedValue());
         behindMost = std::max(behindMost, behind);
@@ -339,7 +431,7 @@ class GSHwBackend final : public GSRasterBackend
         static int misses = 0; const uint64_t want = paceSerial - ahead;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         while (paced->GetCompletedValue() < want && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(500));
-        ++paceWaits;
+        ++paceWaits; rr_touch::gpuWaits.fetch_add(1, std::memory_order_relaxed);
         if (paced->GetCompletedValue() >= want || rr_touch::settling()) { misses = 0; return; }
         if (++misses >= 3)
         {
@@ -446,6 +538,10 @@ class GSHwBackend final : public GSRasterBackend
             // was made on the background thread (100, 1a0, 1c0 were made while drawing). On PowerVR every pipeline is made
             // while drawing, unless PS2_HW_BG_PSO=1. PS2_HW_DROP=1ac,... leaves out the draws of those pipelines (a test).
             if (std::strstr(name, "PowerVR")) { const char *v = std::getenv("PS2_HW_BG_PSO"); bgPso = v && *v == '1'; ladder = true; }
+            if (std::strstr(name, "PowerVR") || std::getenv("PS2_HW_SAFE_UV")) { const char *v = std::getenv("PS2_HW_SAFE_UV"); safeUv = !v || *v != '0'; }
+            if (std::strstr(name, "PowerVR")) runs = false;
+            if (const char *v = std::getenv("PS2_HW_RUNS"); v && *v) runs = *v != '0';
+            if (const char *v = std::getenv("PS2_HW_BG_PSO"); v && *v) bgPso = *v == '1'; // any GPU (a test)
             if (std::getenv("PS2_TEST_LADDER")) ladder = true; // with PS2_TEST_STALL: the GPU test on any phone
             if (const char *v = std::getenv("PS2_HW_DROP")) for (const char *c = v; *c;) { char *e; const unsigned long k = std::strtoul(c, &e, 16); if (e == c) break; dropped.insert(uint32_t(k)); c = *e ? e + 1 : e; }
             std::fprintf(stderr, "[gs] shader variants %d, pipelines made in the background %d, left out %zu%c", int(spec), int(bgPso), dropped.size(), 10);
@@ -454,7 +550,7 @@ class GSHwBackend final : public GSRasterBackend
             {
                 char text[512] = {}; text[std::fread(text, 1, sizeof text - 1, f)] = 0; std::fclose(f);
                 if (std::strstr(text, "shared=0") && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
-                if (const char *at = std::strstr(text, "depth=")) stage = std::clamp(std::atoi(at + 6), 0, 3);
+                if (const char *at = std::strstr(text, "depth=")) stage = std::clamp(std::atoi(at + 6), 0, kLastStep);
                 else if (std::strstr(text, "ladder=") || std::strstr(text, "stage=") || std::strstr(text, "drop=")) stage = 1; // PowerVR8-10 stopped: start at 1
             }
             // PowerVR13: step 0 (24-bit depth) stopped the GE8320 at the first depth frame twice (#97 frame 359, #101 frame 322),
@@ -467,15 +563,71 @@ class GSHwBackend final : public GSRasterBackend
                         if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fputs("== GE8320: step 0 skipped (stopped in #97, #101) ==\n", g); std::fclose(g); } // the GPU test starts
                         WriteGpuFile(!sharing); // once
                     }
-            if (const char *v = std::getenv("PS2_HW_STAGE"); v && *v) stage = std::clamp(std::atoi(v), 0, 3); // a test
+            // PowerVR14: the steps start again from step 1 once with safe texture coordinates (gpu.cfg uv=1 marks it done).
+            if (safeUv && std::strstr(name, "GE8320"))
+                if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "r"); f && [&] { char t[512] = {}; t[std::fread(t, 1, sizeof t - 1, f)] = 0; std::fclose(f); return !std::strstr(t, "uv=1"); }())
+                {
+                    stage = 1; std::fprintf(stderr, "[gs] GE8320: steps again from step 1 with safe texture coordinates%c", 10);
+                    if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fputs("== safe texture coordinates (uv=1): steps again from step 1 ==\n", g); std::fclose(g); }
+                    WriteGpuFile(!sharing);
+                }
+            // 0.6: the steps start again from step 1 once with vertex runs off (gpu.cfg runs=0 marks it done): the runs drew the
+            // GE8320's broken frames (Tab A7 Lite), so an earlier stop (OPPO CPH2269, every step) may have been them too.
+            if (!runs && std::strstr(name, "PowerVR"))
+                if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "r"); f && [&] { char t[512] = {}; t[std::fread(t, 1, sizeof t - 1, f)] = 0; std::fclose(f); return !std::strstr(t, "runs=0"); }())
+                {
+                    stage = std::strstr(name, "GE8320") ? 1 : 0; std::fprintf(stderr, "[gs] PowerVR: steps again from step %d with vertex runs off%c", stage, 10);
+                    if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fprintf(g, "== vertex runs off (runs=0): steps again from step %d ==\n", stage); std::fclose(g); }
+                    WriteGpuFile(!sharing);
+                }
+            // 0.6: a GE8320 whose every depth step stopped (gpu_steps.log ends "every step stopped") goes on once with the
+            // draw steps (4-7); gpu.cfg drops=1 marks them started.
+            if (stage == 3 && std::strstr(name, "GE8320"))
+                if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "r"); f && [&] { char t[512] = {}; t[std::fread(t, 1, sizeof t - 1, f)] = 0; std::fclose(f); return !std::strstr(t, "drops=1"); }())
+                {
+                    std::string log; if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "r")) { char b[4096]; size_t n; while ((n = std::fread(b, 1, sizeof b, g))) log.append(b, n); std::fclose(g); }
+                    if (log.size() >= 28 && log.compare(log.size() - 28, 28, "every step stopped ==\nfinished\n") == 0)
+                    {
+                        stage = 4; std::fprintf(stderr, "[gs] GE8320: every depth step stopped, now the draw steps from step 4%c", 10);
+                        if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fputs("== draw steps: 4 without 1a0 1c0 1ac, 5 without 1a0, 6 without 1c0, 7 without 1ac (32-bit float depth) ==\n", g); std::fclose(g); }
+                        WriteGpuFile(!sharing);
+                    }
+                }
+            // 0.6 (#186): step 9 ran to the menu; a GE8320 there goes on once to step 10 (11 if 10 stops, back to 9 if 11 stops).
+            if (stage == 9 && std::strstr(name, "GE8320"))
+            {
+                std::string log; if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "r")) { char b[4096]; size_t n; while ((n = std::fread(b, 1, sizeof b, g))) log.append(b, n); std::fclose(g); }
+                if (log.find("== step 10") == std::string::npos)
+                {
+                    stage = 10; std::fprintf(stderr, "[gs] GE8320: step 9 ran, now step 10 (each pass submitted, no probes)%c", 10);
+                    if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fputs("== step 10: each pass submitted at once, no probes (11: probes, no extra submit) ==\n", g); std::fclose(g); }
+                    WriteGpuFile(!sharing);
+                }
+            }
+            // 0.6 (#171): a GE8320 that stopped at step 8 too (gpu_steps.log ends "finished") goes on once to step 9, the probes.
+            if (stage == 8 && std::strstr(name, "GE8320"))
+            {
+                std::string log; if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "r")) { char b[4096]; size_t n; while ((n = std::fread(b, 1, sizeof b, g))) log.append(b, n); std::fclose(g); }
+                if (log.size() >= 9 && log.compare(log.size() - 9, 9, "finished\n") == 0)
+                {
+                    stage = 9; std::fprintf(stderr, "[gs] GE8320: step 8 stopped too, now step 9 (probes)%c", 10);
+                    if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fputs("== step 9: the usual drawing with probes after each piece ==\n", g); std::fclose(g); }
+                    WriteGpuFile(!sharing);
+                }
+            }
+            std::fprintf(stderr, "[gs] safe texture coordinates %d, vertex runs %d%c", int(safeUv), int(runs), 10);
+            if (const char *v = std::getenv("PS2_HW_STAGE"); v && *v) stage = std::clamp(std::atoi(v), 0, kLastStep); // a test
+            if (stage >= 4 && stage <= 7) for (uint32_t k : stage == 4 ? std::initializer_list<uint32_t>{0x1a0, 0x1c0, 0x1ac} : stage == 5 ? std::initializer_list<uint32_t>{0x1a0} : stage == 6 ? std::initializer_list<uint32_t>{0x1c0} : std::initializer_list<uint32_t>{0x1ac}) dropped.insert(k);
+            noReads = stage == 8; if (const char *v = std::getenv("PS2_HW_NOREAD"); v && *v) noReads = *v == '1';
+            if (stage >= 4) std::fprintf(stderr, "[gs] step %d: %s%c", stage, kStep[stage], 10);
             if (stage) std::fprintf(stderr, "[gs] step %d after an earlier GPU stop (gpu.cfg)%c", stage, 10);
 #if defined(__ANDROID__)
             if (ladder) hw_share::gpuStep = stage;
 #endif
             const auto depthOk = [&](TEXTURE_FORMAT f) { return (device->GetTextureFormatInfoExt(f).BindFlags & BIND_DEPTH_STENCIL) != 0; };
-            if (stage == 1 && depthOk(TEX_FORMAT_D32_FLOAT_S8X24_UINT)) depthFormat = TEX_FORMAT_D32_FLOAT_S8X24_UINT;
-            else if (stage == 2 && depthOk(TEX_FORMAT_D16_UNORM)) { depthFormat = TEX_FORMAT_D16_UNORM; depthStencil = false; }
-            else if (stage >= 2) noDepth = true; // step 3, or no 16-bit depth
+            if (depthStep(stage) == 1 && depthOk(TEX_FORMAT_D32_FLOAT_S8X24_UINT)) depthFormat = TEX_FORMAT_D32_FLOAT_S8X24_UINT;
+            else if (depthStep(stage) == 2 && depthOk(TEX_FORMAT_D16_UNORM)) { depthFormat = TEX_FORMAT_D16_UNORM; depthStencil = false; }
+            else if (depthStep(stage) >= 2) noDepth = true; // step 3, or no 16-bit depth
             if (stage) std::fprintf(stderr, "[gs] depth now %s%c", noDepth ? "none" : depthFormat == TEX_FORMAT_D32_FLOAT_S8X24_UINT ? "32-bit float" : depthFormat == TEX_FORMAT_D16_UNORM ? "16-bit, no stencil" : "24-bit", 10);
             rr_touch::sharedOn = sharing;
             std::fprintf(stderr, "[gs] adapter %s, shadow mask with depth %d, shared pictures %d%c", name, int(maskDepth), int(sharing), 10);
@@ -485,13 +637,13 @@ class GSHwBackend final : public GSRasterBackend
         {
             ShaderCreateInfo ci;
             ci.SourceLanguage = SHADER_SOURCE_LANGUAGE_HLSL;
-            ci.Source = HwShader;
+            ci.Source = HwSource();
             ci.EntryPoint = "main";
             ci.Desc.UseCombinedTextureSamplers = true;
             ci.Desc.ShaderType = i == 0 ? SHADER_TYPE_VERTEX : SHADER_TYPE_PIXEL;
             ci.Desc.Name = i == 0 ? "HW GS VS" : "HW GS PS";
-            ShaderMacro vertex[] = {{"VERTEX", "1"}}, ate[] = {{"ATE", "1"}}, none[] = {{"PLAIN", "1"}};
-            ci.Macros = ShaderMacroArray{i == 0 ? vertex : i == 1 ? none : ate, 1};
+            ShaderMacro vertex[] = {{"VERTEX", "1"}, {"SAFE_UV", "1"}}, ate[] = {{"ATE", "1"}, {"SAFE_UV", "1"}}, none[] = {{"PLAIN", "1"}, {"SAFE_UV", "1"}};
+            ci.Macros = ShaderMacroArray{i == 0 ? vertex : i == 1 ? none : ate, safeUv ? 2u : 1u};
             device->CreateShader(ci, i == 0 ? &vs : &ps[i - 1]);
         }
         if (!vs || !ps[0] || !ps[1]) throw std::runtime_error("HW GS: shader compilation failed");
@@ -510,6 +662,7 @@ class GSHwBackend final : public GSRasterBackend
         FenceDesc fd; fd.Name = "HW GS frames";
         device->CreateFence(fd, &fence);
         fd.Name = "HW GS pacing"; device->CreateFence(fd, &paced);
+        fd.Name = "HW GS probe"; device->CreateFence(fd, &probe);
 #if defined(__ANDROID__)
         hw_share::setDone([this] { return fence->GetCompletedValue(); });
 #endif
@@ -744,11 +897,11 @@ class GSHwBackend final : public GSRasterBackend
                 continue;
             }
             char text[16]; std::snprintf(text, sizeof text, "0x%x", VariantFlags(key));
-            ShaderMacro macros[] = {{"SPEC", text}, {key & 1 ? "ATE" : "PLAIN", "1"}};
+            ShaderMacro macros[] = {{"SPEC", text}, {key & 1 ? "ATE" : "PLAIN", "1"}, {"SAFE_UV", "1"}};
             ShaderCreateInfo ci;
-            ci.SourceLanguage = SHADER_SOURCE_LANGUAGE_HLSL; ci.Source = HwShader; ci.EntryPoint = "main";
+            ci.SourceLanguage = SHADER_SOURCE_LANGUAGE_HLSL; ci.Source = HwSource(); ci.EntryPoint = "main";
             ci.Desc.UseCombinedTextureSamplers = true; ci.Desc.ShaderType = SHADER_TYPE_PIXEL; ci.Desc.Name = "HW GS PS variant";
-            ci.Macros = ShaderMacroArray{macros, 2};
+            ci.Macros = ShaderMacroArray{macros, safeUv ? 3u : 2u};
             RefCntAutoPtr<IShader> shader; RefCntAutoPtr<IPipelineState> made;
             device->CreateShader(ci, &shader);
             if (shader) made = MakePso(key & BaseKey, shader);
@@ -784,6 +937,11 @@ class GSHwBackend final : public GSRasterBackend
     }
     static constexpr uint32_t KnownKeys[] = {0xc3, 0x100, 0x102, 0x104, 0x10c, 0x140, 0x141, 0x142, 0x143, 0x144, 0x145, 0x148, 0x1a0, 0x1ac, 0x1c0, 0x1c1, 0x1c2, 0x1c3, 0x1c4, 0x1c5, 0x302, 0x346, 0x347, 0x400, 0x544, 0x7c7, 0x1100, 0x4000100, 0x400010c, 0x40001a0, 0x40001ac, 0x40001c0, 0x4001100, 0x40021c0, 0x4012100, 0x4012140, 0x40121c0, 0x4016100, 0x4052141, 0x40b21c1, 0x4212346, 0x4272347, 0x42d27c7, 0x4800102, 0x4800104, 0x4800142, 0x4800144, 0x48001c2, 0x4800544, 0x4802142, 0x4812142, 0x4812144, 0x4812148, 0x48121c2, 0x48121c4, 0x4840143, 0x4852143, 0x4852145, 0x48a01c3, 0x48b20c3, 0x48b21c3, 0x48b21c5, 0x4c00102, 0x4c00144, 0x4c001c2, 0x4c12142, 0x4c12148, 0x4c121c2, 0x4c12302, 0x4c52143, 0x4cb21c3, 0x6c00400}; // used by races on all 15 tracks
     static std::string KeyFile() { return rr_path::file("pipelines-1.txt"); } // new number when keys change meaning
+    static int TestMode()
+    {
+        static const int envTest = [] { const char *e = std::getenv("PS2_HW_TESTMODE"); return e && *e ? std::atoi(e) : 0; }();
+        return envTest ? envTest : rr_touch::hwTestMode.load(std::memory_order_relaxed);
+    }
     IPipelineState *Pso(uint32_t key)
     {
         if (specReady.exchange(false))
@@ -792,8 +950,20 @@ class GSHwBackend final : public GSRasterBackend
             for (auto &[k, made] : specDone) if (made) psos[k] = made; else Warn("shader variant refused", k);
             specDone.clear();
         }
+        if ((key >> 13) && rr_touch::hwNoSpec.load(std::memory_order_relaxed)) return Pso(key & BaseKey); // a test report's picture: the general shader
+        // Black cars on Adreno 8xx (#161 #164 #167 #172; replays of the same frames white on PC): which draws make them black.
+        // 1 darkening blends (3, 6) left out, 2 each pass submitted on its own, 3 the GPU idled after each pass (Execute),
+        // 4 stencil off, 5 depth test off. PC replay of #164 with 5: black car and a big white haze, as on the phones.
+        // From a test report (rr_touch::hwTestMode) or PS2_HW_TESTMODE (replays on PC).
+        if (const int tm = TestMode(); tm && !(key >> 12 & 1))
+        {
+            const uint32_t bl = key >> 1 & 15;
+            if (tm == 1 && (bl == 3 || bl == 6)) return nullptr;
+            if (tm == 4 && (key >> 9 & 7)) return Pso(key & ~(7u << 9));
+            if (tm == 5 && (key >> 5 & 3) >= 2) return Pso((key & ~(3u << 5)) | 1u << 5);
+        }
+        if (!dropped.empty() && dropped.contains(key & BaseKey)) return nullptr; // before the cache: pipelines made in the background are in it
         if (const auto it = psos.find(key); it != psos.end()) return it->second;
-        if (dropped.contains(key & BaseKey)) return nullptr;
         if (key >> 13)
         {
             if (spec && specAsked.insert(key).second)
@@ -1058,8 +1228,13 @@ class GSHwBackend final : public GSRasterBackend
         const bool pal = IsPalette(t.psm);
         const uint32_t csize = pal ? t.cpsm : t.psm;
         const uint64_t texa = csize == GS_PSM_CT32 ? 0 : uint64_t(s.texa.ta0) | uint64_t(s.texa.aem) << 8 | uint64_t(s.texa.ta1) << 16 | 1ull << 24;
+        // Wide menu pictures. With the wide pictures from files any 512x448 or larger texture may be matched against them (the
+        // main menu's own picture is not drawn as sprites; the car paint matches none). Made on the phone (a player's ISO without
+        // them) only a flat picture (sprites) is widened: the 512x512 car paint on the car select screen was widened too, its
+        // sides blurred and darkened (black patches on the car, #167/#172/#174).
+        const bool menuShape = s.textureWidth == 512 && s.textureHeight >= 448 && (s.prim.type == GS_PRIM_SPRITE || rr_touch::menuFiles.load(std::memory_order_relaxed));
         const std::array<uint64_t, 4> key{
-            uint64_t(t.tbp0) | uint64_t(t.tbw) << 14 | uint64_t(t.psm) << 20 | uint64_t(s.textureWidth) << 28 | uint64_t(s.textureHeight) << 40 | uint64_t(mip) << 52,
+            uint64_t(t.tbp0) | uint64_t(t.tbw) << 14 | uint64_t(t.psm) << 20 | uint64_t(s.textureWidth) << 28 | uint64_t(s.textureHeight) << 40 | uint64_t(mip) << 52 | uint64_t(menuShape) << 53,
             pal ? uint64_t(t.cbp) | uint64_t(t.cpsm) << 14 | uint64_t(t.csm) << 20 | uint64_t(t.csa) << 24 : 0,
             pal ? uint64_t(s.texclut.cbw) | uint64_t(s.texclut.cou) << 8 | uint64_t(s.texclut.cov) << 16 : 0, texa};
         auto &e = textures[key];
@@ -1077,17 +1252,22 @@ class GSHwBackend final : public GSRasterBackend
         // jumbled paint, #49/#78/#81). Named in the log and drawn from VRAM again. PS2_HW_STALECHECK=0 turns it off.
         const uint32_t w = s.textureWidth, h = s.textureHeight;
         bool recheck = false;
-        if (!fresh && staleCheck && e.verified + 120 <= presents)
+        // Test (PS2_HW_TEXFRESH=1): every texture read again from VRAM each frame it is used, no cache trusted.
+        static const bool everyFrame = [] { const char *v = std::getenv("PS2_HW_TEXFRESH"); return v && *v == '1'; }();
+        if (!fresh && everyFrame && e.verified != presents) recheck = true;
+        else if (!fresh && staleCheck && e.verified + 120 <= presents)
         {
             if (checkAt != presents) { checkAt = presents; checkLeft = 65536; } // texels read again per frame, at most
+            // A texture over the limit (512x512 car and menu sheets) was never checked: it may take a whole frame's turn.
             if (w * h <= checkLeft) { checkLeft -= w * h; recheck = true; }
+            else if (checkLeft == 65536) { checkLeft = 0; recheck = true; }
         }
         uint8_t lo = 255, hi = 0;
         std::array<uint64_t, 3> sum{};
         if (fresh || recheck)
         {
             Decode(s, w, h, lo, hi);
-            sum = Hash(w, h, mip);
+            sum = Hash(w, h, mip); sum[2] |= uint64_t(menuShape) << 41;
             if (recheck && sum != e.image->hash)
             {
                 if (++staleSeen <= 20)
@@ -1107,7 +1287,7 @@ class GSHwBackend final : public GSRasterBackend
                 auto made = std::make_shared<Texture>();
                 made->amin = lo; made->amax = hi; made->hash = sum;
                 std::vector<uint32_t> wider; uint32_t ww = 0, wh = 0;
-                const auto menu = w == 512 && h >= 448 && rr_gfx::get(rr_gfx::gScreen) < 3 ? rr_touch::menuPicture.load() : nullptr;
+                const auto menu = menuShape && rr_gfx::get(rr_gfx::gScreen) < 3 ? rr_touch::menuPicture.load() : nullptr;
                 if (menu && menu(decoded, w, h, wider, ww, wh)) { MakeTexture(*made, ww, wh, std::move(wider), mip); made->wide = true; }
                 else if (hd && w * h <= 65536 && w >= 8 && h >= 8) MakeTexture(*made, w * 2, h * 2, Upscale(decoded, w, h), mip);
                 else MakeTexture(*made, w, h, decoded, mip);
@@ -1139,6 +1319,7 @@ class GSHwBackend final : public GSRasterBackend
             }
         e.image->used = presents + 1;
         if (e.image->wide) rr_touch::wideShown = rr_touch::now();
+        if (e.image->wide || (s.textureWidth == 512 && s.textureHeight >= 448)) rr_touch::fullShown = rr_touch::now(); // a whole-screen picture (loading)
         keepAlive.push_back(e.image);
         return e.image.get();
     }
@@ -1190,6 +1371,51 @@ class GSHwBackend final : public GSRasterBackend
                 images.size(), (unsigned long long)(total >> 20), (unsigned long long)(budget >> 20), targets.size(), depths.size(),
                 (unsigned long long)behindMost, (unsigned long long)paceWaits, (unsigned long long)staleSeen, 10);
             behindMost = 0; paceWaits = 0;
+#if defined(__ANDROID__)
+            // Every third note (about 30 s), on its own thread (smaps can be long): where the memory is, the app's own (anon),
+            // files, shared, and the GPU driver's mappings (Mali phones grew to 800 MB in a race, #114, pictures only 20-30 MB).
+            static int notes = 0; static std::atomic<bool> busy{false};
+            if ((stage >= 9 || ++notes % 3 == 1) && !busy.exchange(true)) // every note on the PowerVR steps 9-11
+                std::thread([] {
+                    long anon = 0, file = 0, shmem = 0, driver = 0;
+                    if (FILE *f = std::fopen("/proc/self/status", "r"))
+                    {
+                        char l[160];
+                        while (std::fgets(l, sizeof l, f)) { std::sscanf(l, "RssAnon: %ld", &anon); std::sscanf(l, "RssFile: %ld", &file); std::sscanf(l, "RssShmem: %ld", &shmem); }
+                        std::fclose(f);
+                    }
+                    if (FILE *f = std::fopen("/proc/self/smaps", "r"))
+                    {
+                        char l[512]; bool ours = false; long kb;
+                        while (std::fgets(l, sizeof l, f))
+                            if (std::isxdigit(uint8_t(l[0])) && std::strchr(l, '-')) ours = std::strstr(l, "mali") || std::strstr(l, "kgsl") || std::strstr(l, "dmabuf") || std::strstr(l, "dma_buf") || std::strstr(l, "pvr");
+                            else if (ours && std::sscanf(l, "Rss: %ld", &kb) == 1) driver += kb;
+                        std::fclose(f);
+                    }
+                    std::fprintf(stderr, "[mem] split: anon %ld MB, files %ld MB, shared %ld MB, driver mappings %ld MB%c", anon >> 10, file >> 10, shmem >> 10, driver >> 10, 10);
+                    // #186 (PowerVR): killed at pss 1.3 GB with rss near 200 MB: the GPU's memory is not in rss. Pss, dma-buf handles
+                    // (their size from fdinfo), PowerVR driver handles and the phone's free memory.
+                    long pss = 0, avail = 0, dmabuf = 0, dmaCount = 0, pvrCount = 0;
+                    if (FILE *f = std::fopen("/proc/self/smaps_rollup", "r")) { char l[160]; while (std::fgets(l, sizeof l, f)) std::sscanf(l, "Pss: %ld", &pss); std::fclose(f); }
+                    if (FILE *f = std::fopen("/proc/meminfo", "r")) { char l[160]; while (std::fgets(l, sizeof l, f)) std::sscanf(l, "MemAvailable: %ld", &avail); std::fclose(f); }
+                    if (DIR *d = opendir("/proc/self/fd"))
+                    {
+                        while (dirent *e = readdir(d))
+                        {
+                            if (e->d_name[0] == '.') continue;
+                            char path[64], link[256]; std::snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
+                            const ssize_t n = readlink(path, link, sizeof link - 1); if (n <= 0) continue; link[n] = 0;
+                            if (std::strstr(link, "pvr")) ++pvrCount;
+                            if (!std::strstr(link, "dmabuf") && !std::strstr(link, "dma_buf")) continue;
+                            ++dmaCount; std::snprintf(path, sizeof path, "/proc/self/fdinfo/%s", e->d_name);
+                            if (FILE *f = std::fopen(path, "r")) { char l[160]; long size = 0; while (std::fgets(l, sizeof l, f)) std::sscanf(l, "size: %ld", &size); dmabuf += size; std::fclose(f); }
+                        }
+                        closedir(d);
+                    }
+                    std::fprintf(stderr, "[mem] gpu: pss %ld MB, dma-buf %ld MB in %ld, pvr handles %ld, phone free %ld MB%c", pss >> 10, dmabuf >> 20, dmaCount, pvrCount, avail >> 10, 10);
+                    busy = false;
+                }).detach();
+#endif
         }
     }
 
@@ -1423,7 +1649,8 @@ class GSHwBackend final : public GSRasterBackend
             if (wu > 1 || wv > 1) Warn("region clamp", c.clamp);
             const uint32_t sampler = uint32_t(s.linearFilter && rr_gfx::get(rr_gfx::gFilter)) | (wu & 1) << 1 | (wv & 1) << 2 | (wu == 2 ? 2 : 0) | (wv == 2 ? 4 : 0);
             Target *source = nullptr; bool maskSource = false;
-            if (t.psm == GS_PSM_T8H && (t.tbp0 & 31) == 0)
+            if (noReads) {}
+            else if (t.psm == GS_PSM_T8H && (t.tbp0 & 31) == 0)
             {
                 auto it = lastMask.find(t.tbp0 >> 5 | uint32_t(std::max<uint32_t>(t.tbw, 1)) << 16);
                 if (it != lastMask.end()) { source = it->second; maskSource = true; }
@@ -1462,6 +1689,11 @@ class GSHwBackend final : public GSRasterBackend
 
     void BeginState(const GSPrimitiveBatch &b)
     {
+        if (!b.state.prim.tme && b.state.prim.abe && b.state.prim.type == GS_PRIM_SPRITE && std::abs(b.vertices[1].x - b.vertices[0].x) > 300) // a black sheet over the screen: the game's fade
+        {
+            const auto &k = b.vertices[1];
+            if (!k.r && !k.g && !k.b) { rr_touch::coverAlpha = k.a; rr_touch::coverShown = rr_touch::now(); }
+        }
         if (!lastValid || std::memcmp(&b.state, &lastState, sizeof lastState) != 0)
         {
             CloseRun();
@@ -1641,7 +1873,7 @@ class GSHwBackend final : public GSRasterBackend
             static const bool passFlush = [] { const char *v = std::getenv("PS2_PASS_FLUSH"); return v && *v == '1'; }();
             for (auto *list : {&masks, &mains})
             {
-                for (auto &p : *list) { RunPass(p, vb.buf, vb.idx); if (passFlush) ctx->Flush(); }
+                for (auto &p : *list) { RunPass(p, vb.buf, vb.idx); Probe("pass"); const int tm = TestMode(); if (passFlush || tm == 2) ctx->Flush(); if (tm == 3) ctx->WaitForIdle(); }
                 if (maskFlush && list == &masks && !masks.empty()) ctx->Flush();
             }
         }
@@ -1768,7 +2000,7 @@ public:
     bool SubmitVertexRun(const GSPrimitiveBatch &first, const VertexRun &r) override
     {
         std::lock_guard lock(mutex);
-        return !vram || DrawRun(first, r);
+        return !vram || (runs && !rr_touch::hwNoRuns.load(std::memory_order_relaxed) && DrawRun(first, r));
     }
     void BeginTransfer(const GSTransferCommand &c) override
     {
@@ -1931,10 +2163,12 @@ public:
                     ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
                     ctx->CopyTexture(a);
                     ctx->EnqueueSignal(fence, s.serial = ++serial);
+                    Probe("copy");
                     s.fbp = f.fbp; s.pending = true;
                     lastDrawn = t->drawn; lastFbp = f.fbp;
                     break;
                 }
+        Probe("end");
 #if defined(__ANDROID__)
         EndGpuTimer(); // the GPU line of the overlay, with shared pictures off as well
 #endif

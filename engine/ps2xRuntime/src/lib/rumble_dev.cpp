@@ -835,6 +835,15 @@ namespace
                 if (k == 0) { ram[car + 0x134] = ram[car + 0x135]; put(ram, car + 0x124, word(ram, car + 0x128)); put(ram, car + 0x12c, word(ram, car + 0x130)); }
                 ram[car + 0x135] = 0xff; put(ram, car + 0x128, 0); put(ram, car + 0x130, 0);
             }
+        // Unlimited Nitro on a gamepad (no Nitro button, the two slots as on the PS2): slot 1 is always a Nitro. Used, the game
+        // moves slot 2 up into slot 1: that one goes back to slot 2 (if empty), and slot 1 gets a Nitro again. Without the cheat
+        // nothing changes.
+        if (on & rr_touch::cNitro && !rr_touch::nitroSlot.load() && ram[car + 0x134] != 6)
+        {
+            if (ram[car + 0x134] != 0xff && ram[car + 0x135] == 0xff)
+                { ram[car + 0x135] = ram[car + 0x134]; put(ram, car + 0x128, word(ram, car + 0x124)); put(ram, car + 0x130, word(ram, car + 0x12c)); }
+            ram[car + 0x134] = 6; put(ram, car + 0x124, 36000); put(ram, car + 0x12c, 0);
+        }
         for (int k = 0; on & rr_touch::cPowerUps && k < 2; ++k) // both slots: the list's oldest, else a random one, after each use (the game moves 2 up into 1)
             if (ram[car + 0x134 + k] == 0xff)
             {
@@ -862,6 +871,14 @@ namespace
         else if (fire < 0 && on & rr_touch::cInvincible && !isActive(ram, car, 8)) fire = 8;
         else if (fire < 0 && on & rr_touch::cGrip && !isActive(ram, car, 10)) fire = 10;
         if (forced) { static uint32_t n = 0; float t, v; std::memcpy(&t, ram + car + 0x114, 4); std::memcpy(&v, ram + car + 0xd8, 4); if (n++ % (word(ram, 0x1f22b8) < 16000 ? 12 : 60) == 0) std::fprintf(stderr, "[cheat] clock %u held %d,%d active %d: %d/%d %d/%d fire %d top %.3f speed %.2f\n", word(ram, 0x1f22b8), int8_t(ram[car + 0x134]), int8_t(ram[car + 0x135]), ram[car + 0x136], int8_t(ram[car + 0x138]), int(word(ram, car + 0x13c)), int8_t(ram[car + 0x140]), int(word(ram, car + 0x144)), fire, t, v); }
+        // Test (PS2_TEST_FIRE_EVERY=n, with PS2_TEST_CHEAT=2): the use button pressed every n frames, as a thumb tapping
+        // the power-up button with Endless Power-Ups (report #151: one every 0.2 s for a minute, then VU1 XGKICK failures).
+        static const int fireEvery = [] { const char *v = std::getenv("PS2_TEST_FIRE_EVERY"); return v ? std::atoi(v) : 0; }(); static int fireTick = 0;
+        if (fire < 0 && fireEvery > 0 && ++fireTick % fireEvery == 0 && ram[car + 0x134] != 0xff)
+        {
+            static uint32_t fired = 0; std::fprintf(stderr, "[cheat] fire %u kind %d clock %u\n", ++fired, ram[car + 0x134], word(ram, 0x1f22b8));
+            SET_GPR_U32(ctx, 6, getRegU32(ctx, 6) | 1u);
+        }
         if (fire < 0) { cheatNext(ram, ctx, runtime); return; }
         const uint8_t had = ram[car + 0x134]; const uint32_t hadTime = word(ram, car + 0x124), hadHold = word(ram, car + 0x12c);
         ram[car + 0x134] = uint8_t(fire); put(ram, car + 0x124, 36000); put(ram, car + 0x12c, 0);
@@ -925,17 +942,19 @@ namespace
         }
         if (on & rr_touch::cSpeed) // on the road and in the air (the climb and fall stay as they are)
         {
-            const float dx = now[0] - was[0], dz = now[2] - was[2];
-            if (const float step = std::hypot(dx, dz); step > 0.08f && step < 1.0f) // moving (about 5 units a second and more), not a reset
+            // This run's time: the frame's step (1/1200 s; with 120 FPS or a split frame, 10-20). The limits were for 1/60 s a run
+            // (0.08 and 1.0 units): with shorter runs the push went on and off run by run (reports #145 120 FPS, #158 split frames).
+            const float dx = now[0] - was[0], dz = now[2] - was[2], dt = std::clamp(float(word(ram, 0x1f22b4)), 1.0f, 120.0f) / 1200.0f;
+            if (const float step = std::hypot(dx, dz), fast = step / dt; fast > 4.8f && fast < 60.0f) // moving (about 5 units a second and more), not a reset
             {
                 for (uint32_t at : {0xd0u, 0x100u}) { float p[3]; std::memcpy(p, ram + body + at, 12); p[0] += dx * 0.7f; p[2] += dz * 0.7f; std::memcpy(ram + body + at, p, 12); }
                 float shown; std::memcpy(&shown, ram + car + 0xd8, 4); // the speedometer's speed: as far as the car really goes
-                if (const float real = step * 1.7f * 60; real > shown)
+                if (const float real = fast * 1.7f; real > shown)
                 {
                     std::memcpy(ram + car + 0xd8, &real, 4);
                     // (body +154, +74 and +60 are not what the speedometer shows: written, they stop the car or grow in the air)
                 }
-                if (forced) { static uint32_t n = 0; if (n++ % 30 == 0) std::fprintf(stderr, "[super] step %.3f (x1.7 = %.2f a second) racer %.2f\n", step, step * 1.7f * 60, shown); }
+                if (forced) { static uint32_t n = 0; if (n++ % 30 == 0) std::fprintf(stderr, "[super] step %.3f in %u (x1.7 = %.2f a second) racer %.2f\n", step, word(ram, 0x1f22b4), fast * 1.7f, shown); }
             }
         }
         if (on & rr_touch::cStunt && spinning)
@@ -1014,12 +1033,105 @@ namespace
     {
         ((runtime.hasFunction(kClampTried[I]) ? (clampNext[I] = runtime.lookupFunction(kClampTried[I]), runtime.replaceFunction(kClampTried[I], clampWatch<I>), 0) : 0), ...);
     }
+    // Race object lists (the power-up freeze, #151 garbage). G = *(gp-0x6648) (word 1EB0A8); viewports at G+8, 0x119C
+    // apart, *(G+0x2340) of them; *(G+4) is the current one. Per viewport V: V+818 count A and V+81C its array, filled by
+    // 16B160 (race update 166110) with NO capacity check; V+CCC count B and V+CD4 its 300 pointers, filled by 16BA20
+    // (stops at exactly 300) and drawn by 16B4C0 through 168580. 16B120 clears both counts first. So the 301st object in
+    // list A lands on count B as a pointer. Tested (PC, PS2_TEST_CHEAT=2 + PS2_TEST_FIRE_EVERY=6, Flip Out): count B
+    // became 0x163A350 at race 105.8 s, 16BA20 kept adding past it (pointers written all over RAM) and 16B4C0 looped
+    // over 23 million objects: the freeze. Fix: after 16B160, a list A over 300 is cut to 300 and what it wrote past its
+    // array is put back. Second guard: a count B over 300 is cleared before 16BA20 or 16B4C0 use it.
+    PS2Runtime::RecompiledFunction listFillNext, drawListNext, addListNext;
+    constexpr uint32_t kViewSize = 0x119c, kListMax = 300, kKeep = 0x4000;
+    uint32_t viewRoot(uint8_t *ram)
+    {
+        const uint32_t root = word(ram, 0x1eb0a8) & 0x1ffffff;
+        return root >= 0x100000 && root < 0x1f00000 ? root : 0;
+    }
+    int listTold = 0;
+    void listFillGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t root = viewRoot(ram);
+        const uint32_t views = root ? std::min<uint32_t>(word(ram, root + 0x2340), 4) : 0;
+        static std::vector<uint8_t> before;
+        const uint32_t from = root + 8 + 0xccc, to = std::min<uint32_t>(root + 8 + views * kViewSize + kKeep, 0x2000000);
+        if (views) before.assign(ram + from, ram + to);
+        listFillNext(ram, ctx, runtime);
+        for (uint32_t k = 0; k < views; ++k)
+        {
+            const uint32_t view = root + 8 + k * kViewSize, count = word(ram, view + 0x818);
+            if (count <= kListMax) continue;
+            const uint32_t end = std::min<uint32_t>(view + 0x81c + 4 * count, to);
+            std::memcpy(ram + view + 0xccc, before.data() + (view + 0xccc - from), end - (view + 0xccc));
+            put(ram, view + 0x818, kListMax);
+            if (listTold++ < 8) std::fprintf(stderr, "[drawlist] viewport %u: %u objects, cut to %u (clock %u)%s\n", k, count, kListMax,
+                word(ram, 0x1f22b8), view + 0x81c + 4 * count > to ? ", wrote past what was kept" : "");
+        }
+    }
+    void listCheck(uint8_t *ram, const char *where)
+    {
+        const uint32_t root = viewRoot(ram);
+        const uint32_t view = root ? word(ram, root + 4) & 0x1ffffff : 0;
+        if (view < 0x100000 || view > 0x1f00000 || word(ram, view + 0xccc) <= kListMax) return;
+        if (listTold++ < 8) std::fprintf(stderr, "[drawlist] %s: count %x cleared (clock %u)\n", where, word(ram, view + 0xccc), word(ram, 0x1f22b8));
+        put(ram, view + 0xccc, 0);
+    }
+    void drawListGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { listCheck(ram, "draw"); drawListNext(ram, ctx, runtime); }
+    void addListGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { listCheck(ram, "add"); addListNext(ram, ctx, runtime); }
+    // Particle emitters (a second freeze, owner phone): 173C10(dt) runs 172A30(emitter, dt) for each emitter on the list at
+    // word 1F273C (1CD740 calls it too). 172A30 takes f20 = emitter+18 * dt and, while f20 >= emitter+6C, takes f20 -= +6C,
+    // asks the pool at emitter+4 for a particle (155F50, returning to 172EFC) and sets it up (172800). Tested (owner phone,
+    // 0.6 test APKs, PS2_TEST_CHEAT=2 + PS2_TEST_FIRE_EVERY=12, inspector): twice the main thread stayed at 172EEC with the
+    // same registers for 10 s (166110 > 1358F0 > 173C10 > 172A30; race 100.5 s, then 214 s with the object list guard on).
+    // The second time a check of +18, +6C and dt on entry saw nothing wrong, so the loop is counted instead: more than
+    // 2000 pool calls from 172EFC in one 172A30 sets what is left (f20, compared with +6C right after the call) to -1, so
+    // the loop ends, and logs the values. Only if +6C itself is NaN or <= -1 (no f20 can end the loop) is it set to 1.
+    // Told 8 times. Result (owner phone, test3): 4 stops, emitters 19CFAC0/19CFB80 with rate -0.3125, every 0.0625, dt
+    // 1/60 or 1/80, f20 NaN by then; the race went on to 341 s and finished.
+    PS2Runtime::RecompiledFunction emitNext, poolNext;
+    struct { uint32_t emitter = 0, calls = 0; float rate = 0, every = 0, dt = 0; int told = 0; } emit;
+    void emitGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t e = getRegU32(ctx, 4) & 0x1ffffff;
+        const auto before = emit;
+        emit.emitter = e < 0x100000 || e > 0x2000000 - 0x80 ? 0 : e; emit.calls = 0; emit.dt = ctx->f[12];
+        if (emit.emitter) { std::memcpy(&emit.rate, ram + e + 0x18, 4); std::memcpy(&emit.every, ram + e + 0x6c, 4); }
+        emitNext(ram, ctx, runtime);
+        const int told = emit.told; emit = before; emit.told = told; // 172A30 does not nest, but keep the outer state if it ever does
+    }
+    void poolGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const bool ours = emit.emitter && getRegU32(ctx, 31) == 0x172efc;
+        const uint32_t pool = getRegU32(ctx, 4);
+        poolNext(ram, ctx, runtime);
+        if (ours && ++emit.calls > 2000)
+        {
+            const uint32_t e = emit.emitter;
+            float rate, every; std::memcpy(&rate, ram + e + 0x18, 4); std::memcpy(&every, ram + e + 0x6c, 4);
+            if (emit.calls == 2001 && emit.told++ < 8)
+                std::fprintf(stderr, "[emitter] %x: 2000 particles in one update, stopped. On entry rate %g every %g dt %g; now rate %g every %g left %g, pool %x (clock %u)\n",
+                    e, emit.rate, emit.every, emit.dt, rate, every, ctx->f[20], pool, word(ram, 0x1f22b8));
+            ctx->f[20] = -1.0f;
+            if (!(every > -1.0f)) { const float one = 1.0f; std::memcpy(ram + e + 0x6c, &one, 4); }
+        }
+    }
     void applyCheats(PS2Runtime &runtime)
     {
         static PS2Runtime *done = nullptr;
         if (done == &runtime || !runtime.hasFunction(0x17f790)) return;
         done = &runtime; cheatNext = runtime.lookupFunction(0x17f790); runtime.replaceFunction(0x17f790, cheatUpdate);
         if (runtime.hasFunction(0x180c00)) { orbNext = runtime.lookupFunction(0x180c00); runtime.replaceFunction(0x180c00, orbUpdate); }
+        if (runtime.hasFunction(0x16b160) && runtime.hasFunction(0x16b4c0) && runtime.hasFunction(0x16ba20)) // the object list guards, for everyone
+        {
+            listFillNext = runtime.lookupFunction(0x16b160); runtime.replaceFunction(0x16b160, listFillGuard);
+            drawListNext = runtime.lookupFunction(0x16b4c0); runtime.replaceFunction(0x16b4c0, drawListGuard);
+            addListNext = runtime.lookupFunction(0x16ba20); runtime.replaceFunction(0x16ba20, addListGuard);
+        }
+        if (runtime.hasFunction(0x172a30) && runtime.hasFunction(0x155f50)) // the particle loop guard, for everyone
+        {
+            emitNext = runtime.lookupFunction(0x172a30); runtime.replaceFunction(0x172a30, emitGuard);
+            poolNext = runtime.lookupFunction(0x155f50); runtime.replaceFunction(0x155f50, poolGuard);
+        }
         if (runtime.hasFunction(0x143150)) { moveNext = runtime.lookupFunction(0x143150); runtime.replaceFunction(0x143150, moveUpdate); } // before the clamp test wraps it
         if (std::getenv("PS2_TEST_CLAMP")) clampHooks(runtime, std::make_index_sequence<std::size(kClampTried)>{});
     }

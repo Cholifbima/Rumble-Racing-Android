@@ -152,7 +152,7 @@ namespace android_setup
         for (int i = -4; i < 14; ++i) { const float x = W * float(i) / 9; DrawLineEx({x, H}, {x + H * 0.6f, 0}, 28 * k, Color{255, 255, 255, 6}); }
         DrawRectangle(0, int(H * 0.235f), int(W), int(3 * k), Color{255, 230, 0, 160});
         float my = H * 0.50f; // the open-test mark, as in the game, behind everything else
-        for (const char *t : {"OPEN TEST", "YANPEI", "POTATO RECOMP"}) { const float sz = my < H * 0.51f ? H * 0.11f : H * 0.07f; DrawTextEx(uiFont(), t, {W / 2 - textWidth(t, sz) / 2, my}, sz, sz * 0.02f, Color{255, 255, 255, 22}); my += sz * 1.15f; }
+        for (const char *t : std::initializer_list<const char *>{}) { const float sz = my < H * 0.51f ? H * 0.11f : H * 0.07f; DrawTextEx(uiFont(), t, {W / 2 - textWidth(t, sz) / 2, my}, sz, sz * 0.02f, Color{255, 255, 255, 22}); my += sz * 1.15f; }
         text("RUMBLE RACING", W / 2, H * 0.045f, H * 0.095f, kGold);
         if (!lines.empty()) text(T(lines[0].c_str()), W / 2, H * 0.155f, H * 0.055f, kWords);
         const float size = H * 0.046f, gap = size * 1.35f, wide = std::min(W * 0.86f, H * 1.55f);

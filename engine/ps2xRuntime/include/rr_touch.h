@@ -8,6 +8,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <functional>
 namespace rr_touch
 {
     // The renderer's own lines ([gs] [gpu] [mem] [pso]), kept for bug reports: on some phones (MediaTek, report #96/#99)
@@ -56,6 +57,13 @@ namespace rr_touch
     inline std::atomic<bool> menuFiles{false}; // the wide pictures come from files (their painted words taken out)
     inline std::atomic<uint32_t> introTime{0}; inline std::atomic<bool> introGo{false}; // the opening screen: on now; left by the player
     inline std::atomic<uint32_t> wideShown{0}; // when one was last drawn
+    inline std::function<std::string()> eeState; // freeze reports: the game's threads (pc, what each waits for), set by PS2Runtime::run
+    inline std::atomic<uint64_t> gpuFrames{0}, gpuWaits{0}; // frames paced, and those that had to wait for the GPU (auto resolution)
+    inline std::atomic<int> hwTestMode{0}; // a test report's picture (round 3, #172): 1-5 leave out or change draws by blending, stencil, depth
+    inline std::atomic<bool> hwNoSpec{false}, hwNoRuns{false}; // a test report's pictures (PS2_REPORT_MODES): shader variants / vertex runs left off for a moment
+    inline std::atomic<bool> captureWanted{false}, captureDone{false}; // a GS capture of two frames for a Visual report (gs_capture.inl)
+    inline std::atomic<uint32_t> fullShown{0}; // a whole-screen picture was last drawn
+    inline std::atomic<uint32_t> coverShown{0}, coverAlpha{0}; // the game's black fade sheet: when last drawn, its alpha (128 = black)
     inline std::atomic<uint32_t> busy{0}; // the player did something, or one of our own pages is open: no demo race now
     inline std::atomic<uint32_t> gameShown{0}; // now() when the GPU last gave a new game picture
     inline std::atomic<uint64_t> gpuDone{0}, gpuSent{0}; // the picture fence: reached, asked for

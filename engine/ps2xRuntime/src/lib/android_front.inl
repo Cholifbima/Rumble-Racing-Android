@@ -102,6 +102,9 @@
     }
     static void groove(Rectangle r) { DrawRectangleRounded(r, 0.7f, 10, Color{4, 4, 26, 130}); DrawRectangleRoundedLinesEx(r, 0.7f, 10, 2, Color{120, 124, 60, 190}); }
 #include "android_save.inl"
+    // The menus' pictures are wide whenever wide pictures are on (from files or made here, the screen not set to 4:3): the words
+    // take the wide places from the first frame, so they do not jump from the 4:3 middle when the attract film hands back.
+    static bool menuWide() { return rr_touch::fresh(rr_touch::wideShown) || (rr_touch::menuFiles.load() && rr_gfx::get(rr_gfx::gScreen) < 3); }
     // The list as the game shows it: slanted words straight on the picture, the chosen one yellow. Only the rows are further apart.
     static void listMenu(uint32_t fe, int id)
     {
@@ -117,7 +120,7 @@
         if (id == 400) { rows.push_back(-3); rows.push_back(-7); rows.push_back(-1); }
         const int n = int(rows.size()), chosen = peek<uint8_t>(fe + 8);
         // Laid out on the picture as it is shown: the whole width for a wide one, else the 4:3 middle.
-        const Rectangle pic = rr_touch::fresh(rr_touch::wideShown) ? whole : screen; const float L = pic.x, PW = pic.width;
+        const Rectangle pic = menuWide() ? whole : screen; const float L = pic.x, PW = pic.width;
         const float rowH = std::min(0.094f * H, (id == 100 ? 0.66f : 0.60f) * H / n), top = (id == 100 ? 0.545f : 0.515f) * H - rowH * n / 2, x = L + 0.155f * PW, size = std::min(0.068f * H, rowH * 0.80f);
         // Labels first: the value boxes start past the widest label beside one, so long names never run under them.
         std::vector<std::string> labels; float wideName = 0;
@@ -125,6 +128,7 @@
         {
             labels.push_back(i == -1 ? std::string(indo() ? "Pengaturan Game" : "Game Settings") : i == -2 ? std::string(indo() ? "Muat dan Simpan" : "Load and Save") : i == -3 ? std::string(indo() ? "Kode Cheat" : "Cheat Codes") : i == -4 ? std::string(indo() ? "Bahasa" : "Language") : i == -5 ? std::string("Gamepad") : i == -7 ? std::string(indo() ? "Kontrol" : "Controls") : i == -6 ? std::string(indo() ? "Atur Tata Letak" : "Edit Layout") : spoken(peek<uint32_t>(list + i * 0x20)));
             const bool beside = i == -4 || (i >= 0 && ((id == 500 && i < 4) || (m.values >> i & 1)));
+            if (id == 100 && i == 1) labels.back() = indo() ? "Mabar" : "Multiplayer"; // 2 Players, inside Multiplayer
             if (beside) wideName = std::max(wideName, wordWidth(labels.back().c_str(), size));
         }
         const float right = L + 0.97f * PW, least = 0.42f * H, gapName = 0.05f * H;
@@ -174,6 +178,7 @@
             {
                 lastPick = i; pickedAt = GetTime();
                 if (id == 800 && i < 2) { openSaves(i == 1); return; } // the memory card's Load and Save
+                if (id == 100 && i == 1) { openSettings(spMabar); press.armed = false; return; } // Multiplayer: 2 Players or Online
                 if (i == -1) { openSettings(spRoot); return; }
                 else if (i == -7) { openSettings(spControls); return; }
                 else if (i == -5) { padPage = true; press.armed = false; return; }
@@ -403,15 +408,57 @@
         publish((GetTime() < tapUntil ? tapMask : 0) | (ours ? 0 : padNative()));
         return true;
     }
+    // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
+    // Keep kNotesVersion in step with kVersion (android_report.inl).
+    static constexpr const char *kNotesVersion = "0.6";
+    static bool notesDue()
+    {
+        static int due = -1;
+        if (due < 0) { const auto seen = readFile(rr_path::file("notes_seen.txt").c_str(), 64); due = std::string(seen.begin(), seen.end()).rfind(kNotesVersion, 0) != 0; }
+        return due == 1;
+    }
+    static void notesDone()
+    {
+        if (FILE *f = std::fopen(rr_path::file("notes_seen.txt").c_str(), "wb")) { std::fputs(kNotesVersion, f); std::fclose(f); }
+    }
+    static void notesPage()
+    {
+        static const char *const notes[2][8] = {
+            {"Black or striped cars on the car select screen: fixed.", "Freezes with many power-ups on the road: fixed.",
+             "Shaking cars on slow phones and with Super Speed: fixed.", "PowerVR phones (vivo and others) draw the game right.",
+             "Auto resolution: lowered by itself after a race that ran slow.", "The APK is much smaller: about 13 MB.",
+             "Multiplayer menu: 2 Players on one phone; Online is coming.", "Mod Loader in the settings: coming soon."},
+            {"Mobil hitam atau belang di layar pilih mobil: diperbaiki.", "Macet saat banyak power-up di jalan: diperbaiki.",
+             "Mobil kejang di HP lambat dan saat Super Ngebut: diperbaiki.", "HP PowerVR (vivo dan lainnya) tampil benar.",
+             "Resolusi otomatis: turun sendiri setelah balapan yang tersendat.", "APK jauh lebih kecil: sekitar 13 MB.",
+             "Menu Mabar: 2 Pemain di satu HP; Online segera hadir.", "Mod Loader di Pengaturan: segera hadir."}};
+        const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
+        const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});
+        DrawRectangleRec(box, Color{4, 4, 10, 200}); silver(box);
+        DrawRectangleRec({box.x, box.y, box.width, 0.11f * H}, Color{6, 6, 46, 140});
+        say((std::string(indo() ? "Yang baru di versi " : "What's new in version ") + kNotesVersion).c_str(), W / 2, box.y + 0.055f * H, 0.062f * H, kYellow, true);
+        float y = box.y + head + rowH / 2; const float x = box.x + 0.09f * H;
+        for (const char *t : notes[indo()])
+        {
+            DrawCircleV({x - 0.035f * H, y}, 0.010f * H, kYellow);
+            float s = 0.042f * H; if (const float w = wordWidth(t, s), room = wide - 0.16f * H; w > room) s *= room / w;
+            say(t, x, y, s, WHITE); y += rowH;
+        }
+        const float w = 0.40f * H, h = 0.10f * H;
+        if (pill({W / 2 - w / 2, box.y + high - h - 0.04f * H, w, h}, indo() ? "Lanjut" : "Continue", true) || padBack()) { notesDone(); press.armed = false; rr_touch::introGo = true; }
+    }
     static bool introMenu()
     {
         if (!rr_touch::fresh(rr_touch::introTime)) return false;
         focusPage(3200); feel(); publish(0); rr_touch::front = 0; broad = 1.10f; italic = true;
+        static bool notesUp = false;
+        if (notesUp) { notesPage(); broad = 1; italic = false; return true; }
         say("Port by PotatoRecomp", W / 2, 0.255f * H, 0.046f * H, kText, true);
         say("Yanpei (Cholifbima)", W / 2, 0.335f * H, 0.080f * H, kYellow, true);
-        static const char *const about[2][3] = {
-            {"This is a fan-made project, just for fun. It is not an official EA product.", "We do not support piracy. Bring your own disc (BYOD): play with your own legal copy of the game.", "Rumble Racing and all of its content belong to Electronic Arts."},
-            {"Ini proyek penggemar yang dibuat untuk seru-seruan, bukan produk resmi EA.", "Kami tidak mendukung pembajakan. Gunakan salinan game asli milikmu sendiri (BYOD).", "Rumble Racing dan seluruh isinya adalah milik Electronic Arts."}};
+        static const char *const about[2][4] = {
+            {"This is a fan-made project, just for fun. It is not an official EA product.", "We do not support piracy. Bring your own disc (BYOD): play with your own legal copy of the game.", "Rumble Racing and all of its content belong to Electronic Arts.", "This port is free. Anyone selling it is misusing it. If you like it, a donation (Support) makes the developer happy :)"},
+            {"Ini proyek penggemar yang dibuat untuk seru-seruan, bukan produk resmi EA.", "Kami tidak mendukung pembajakan. Gunakan salinan game asli milikmu sendiri (BYOD).", "Rumble Racing dan seluruh isinya adalah milik Electronic Arts.", "Port ini GRATIS. Kalau ada yang menjualnya, itu penyalahgunaan. Kalau suka, donasi lewat Dukung bikin developer senang :)"}};
         // Kept inside the picture as shown (the 4:3 middle unless a wide one is up), shrinking the words until they clear the buttons.
         // The game's own dark box is about 72% of the 4:3 picture (small phones show no wide one): the words stay inside it.
         // Only a picture from files has its box stretched; one made on the phone keeps the 4:3 box in the middle.
@@ -425,9 +472,9 @@
             if (0.44f * H + need <= y - 0.02f * H) break;
         }
         float line = 0.44f * H;
-        for (const char *t : about[indo()]) { for (const auto &r : wrap(t, size, room)) { say(r.c_str(), W / 2, line, size, WHITE, true); line += size * 1.27f; } line += 0.014f * H; }
+        for (const char *t : about[indo()]) { const Color c = t == about[indo()][3] ? kYellow : WHITE; for (const auto &r : wrap(t, size, room)) { say(r.c_str(), W / 2, line, size, c, true); line += size * 1.27f; } line += 0.014f * H; }
         if (pill({W / 2 - w - gap / 2, y, w, h}, "Support", false)) { press.armed = false; OpenURL("https://sociabuzz.com/cholif28"); }
-        if (pill({W / 2 + gap / 2, y, w, h}, indo() ? "Lanjut" : "Continue", true)) rr_touch::introGo = true;
+        if (pill({W / 2 + gap / 2, y, w, h}, indo() ? "Lanjut" : "Continue", true)) { if (notesDue() && !hw_share::testRunning) { notesUp = true; press.armed = false; focusPage(3210); } else rr_touch::introGo = true; }
 #if defined(__ANDROID__)
         // The GPU test opens the app again and again: the opening screen goes on by itself after two seconds.
         { static double since = 0; if (!hw_share::testRunning) since = 0; else if (!since) since = GetTime(); else if (GetTime() - since > 2) rr_touch::introGo = true; }
@@ -478,10 +525,13 @@
     // Our settings over the front menus, laid out as the game's own lists (Game Options): words on the picture, values in
     // grooves with silver arrows. Pages: the settings (graphics) and the controls, each opening smaller ones; Back goes up.
     // Steering in three ways: the arrows, the PS2's way (the stunt button held and the stick leant, a tester's wish), or a tilt.
+    static double mabarLeave = 0; // 2 Players chosen: the Multiplayer page stays up until the game has left the main menu
     static void settingsList()
     {
         using namespace rr_gfx;
         feel(); publish(0);
+        if (mabarLeave > 0)
+            if (const uint32_t fe = peek<uint32_t>(0x1f28fc); (fe && peek<int16_t>(fe) != 100) || GetTime() - mabarLeave > 3) { frontSettings = false; mabarLeave = 0; return; }
         struct Row { std::string label, value; const char *help; int kind; std::function<void(int)> act; }; // kind 0 a page or a screen, 1 a value
         std::vector<Row> rows;
         const auto pick = [&](Id id, const char *help) {
@@ -495,18 +545,20 @@
         case spRoot:
         {
             const int now = preset();
-            rows.push_back({spoken("Preset"), spoken(now < 0 ? "Custom" : kPresetName[now]), "Graphics for your phone, from very low to ultra.", 1,
+            rows.push_back({spoken("Preset"), spoken(now < 0 ? "Custom" : kPresetName[now]), now > std::min(tierRes(), kPresets - 1) ? "Heavy for this phone. Graphics from very low to ultra." : "Graphics for your phone, from very low to ultra.", 1,
                             [now](int d) { usePreset(now < 0 ? (d < 0 ? 0 : 3) : (now + d + kPresets) % kPresets); save(); }});
             page("Display", "Resolution, screen shape and frame rate.", spDisplay);
             page("Quality", "World detail and textures.", spQuality);
             page("Effects", "Shadows, dust, glow and blur.", spEffects);
             page("Controls", "Layout, steering, stunts and gamepad.", spControls);
+            page("Mod Loader", "Cars, tracks and looks from mods. Coming soon.", spMods);
             pick(gLang, "The game's language.");
             pick(gReport, "Send bug reports and crash logs.");
+            pick(gUpdate, "Tells you on the main menu when a new version is out.");
             break;
         }
         case spDisplay: title = "Display";
-            pick(gRes, "Sharper costs more power."); pick(gScreen, "Wide fills the phone's screen."); pick(gFps, "30 FPS saves battery and heat."); pick(gCounter, "Shows the frame rate in a corner.");
+            pick(gRes, get(gRes) > tierRes() ? "Heavy for this phone. Sharper costs more power." : "Sharper costs more power."); pick(gAutoRes, "Lowers the resolution after a race that ran slow."); pick(gScreen, "Wide fills the phone's screen."); pick(gFps, "30 FPS saves battery and heat."); pick(gCounter, "Shows the frame rate in a corner."); pick(gVersion, "Shows the version and build in a corner.");
             break;
         case spQuality: title = "Quality";
             pick(gDetail, "How far and how much of the world is drawn."); pick(gHd, "Sharper pictures on the cars and roads."); pick(gAniso, "Keeps the road sharp in the distance.");
@@ -534,11 +586,17 @@
             pick(gAutoSteer, "The car drives and steers itself; stunts and power-ups stay yours.");
             pick(gPedalSlide, "A thumb slides between gas, brake and drift without lifting.");
             break;
+        case spMabar: title = indo() ? "Mabar" : "Multiplayer"; // the main menu's 2 Players row opens it
+            rows.push_back({indo() ? "2 Pemain" : "2 Players", "", "One phone, split screen: the touch screen and a gamepad.", 0, [](int) { if (mabarLeave == 0) { mabarLeave = GetTime(); ask(1, 1, 0x40); } press.armed = false; }});
+            page("Online", "Race other players over the internet. Coming soon.", spOnline);
+            break;
+        case spOnline: title = "Online"; break;  // not made yet: the page says so
+        case spMods: title = "Mod Loader"; break;
         }
         // Laid out as listMenu does on the picture: the whole width for a wide one, else the 4:3 middle.
-        const Rectangle pic = rr_touch::fresh(rr_touch::wideShown) ? whole : screen; const float L = pic.x, PW = pic.width;
+        const Rectangle pic = menuWide() ? whole : screen; const float L = pic.x, PW = pic.width;
         const int n = int(rows.size());
-        const float rowH = std::min(0.094f * H, 0.60f * H / std::max(n, 1)), top = 0.545f * H - rowH * n / 2, x = L + 0.155f * PW, size = std::min(0.068f * H, rowH * 0.80f);
+        const float rowH = std::min(0.094f * H, 0.60f * H / std::max(n, 1)), top = 0.545f * H - rowH * std::max(n, 2) / 2, x = L + 0.155f * PW, size = std::min(0.068f * H, rowH * 0.80f);
         float wideName = 0; for (const auto &r : rows) if (r.kind == 1) wideName = std::max(wideName, wordWidth(r.label.c_str(), size));
         const float right = L + 0.97f * PW, least = 0.42f * H, gapName = 0.05f * H;
         float px = std::max(L + 0.475f * PW, x + wideName + gapName), nameSize = size;
@@ -547,6 +605,11 @@
         focusPage(12000 + setPage);
         static int shown = 0; static SetPage shownOn = spRoot; if (shownOn != setPage) { shownOn = setPage; shown = 0; }
         say(spoken(title).c_str(), x - 0.02f * H, top - rowH * 0.75f, size * 0.9f, kYellow);
+        if (setPage == spOnline || setPage == spMods)
+        {
+            say(indo() ? "Segera hadir" : "Coming soon", x, top + rowH * 0.5f, size, WHITE);
+            say(spoken(setPage == spOnline ? "Race other players over the internet." : "Cars, tracks and looks from mods.").c_str(), x, top + rowH * 1.5f, size * 0.62f, Color{200, 204, 220, 255});
+        }
         for (int line = 0; line < n; ++line)
         {
             const auto &r = rows[line]; const float y = top + rowH * (line + 0.5f);
@@ -570,7 +633,6 @@
             }
             else
             {
-                arrowhead(L + 0.60f * PW, y, 0.016f * H, true, on ? kYellow : WHITE); // more behind it
                 if (clicked(name)) { shown = line; r.act(0); return; }
             }
         }
@@ -583,7 +645,7 @@
         if (backKnob())
         {
             if (setPage == setTop) frontSettings = false;
-            else setPage = setPage == spGameplay ? spControls : spRoot;
+            else setPage = setPage == spGameplay ? spControls : setPage == spOnline ? spMabar : spRoot;
             press.armed = false;
         }
     }

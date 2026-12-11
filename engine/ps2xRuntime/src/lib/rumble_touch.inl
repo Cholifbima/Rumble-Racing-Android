@@ -193,6 +193,13 @@
                 }
                 std::fprintf(stderr, "%c", 10);
             }
+            // PS2_TEST_ORIENT=file (tests): each racing frame, clock, step and the player car's matrix (3x3 at *1F1CA8) and place, as text.
+            if (static std::FILE *orient = [] { const char *v = std::getenv("PS2_TEST_ORIENT"); return v ? std::fopen(v, "w") : nullptr; }(); orient && word(ram, 0x1f22b8))
+                if (const uint32_t o = word(ram, 0x1f1ca8); o >= 0x100000 && o < 0x1fff000)
+                {
+                    const float *m = reinterpret_cast<const float *>(ram + o);
+                    std::fprintf(orient, "%u %u %g %g %g %g %g %g %g %g %g %g %g %g\n", word(ram, 0x1f22b8), word(ram, 0x1f22b4), m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]);
+                }
             if (const uint32_t racer = word(ram, 0x1f2280); dump && racer && dumped < 1200)
             {
                 static uint32_t frames = 0; ++frames;
@@ -225,18 +232,26 @@
     // the race clock 1F22B8 (1200 a second, from 0 at the countdown) passes PS2_COUNTDOWN_SPLIT (default 6000: the countdown
     // and about 1.5 s after GO), a step over 20 runs 166110 twice with half steps: same real time, no slow motion. The
     // rule reads only the clock and the step, so a replay plays it the same way. PS2_COUNTDOWN_SPLIT=0 turns it off.
+    // The whole race too (report #114, video of a car "twitching" in the air): a step over 20 is cut into pieces of at most 20.
+    // Measured on the PC (PS2_TEST_STEP, the player car's matrix at *1F1CA8 every frame, Flip Out, Thor with the dev AI): the
+    // share of frames whose turn reverses the one before was 0.1% at a step of 20, 1.4% at 30, 13% at 40 (the game's own
+    // limit, 4 degrees) and 60-64% at 50-60 (16-20 degrees), the steps a phone drawing 20-30 frames gets from onStepStart.
+    // The car's physics (143150) keeps one call to 1/60 s while the rest moves the whole step. PS2_RACE_SPLIT=0: only the countdown.
     PS2Runtime::RecompiledFunction raceUpdate;
     bool raceSplitting = false; // guest thread only
     void onRaceUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const uint32_t until = [] { const char *v = std::getenv("PS2_COUNTDOWN_SPLIT"); return uint32_t(v ? std::max(0, std::atoi(v)) : 6000); }();
+        static const bool whole = [] { const char *v = std::getenv("PS2_RACE_SPLIT"); return !(v && *v == '0'); }();
         const uint32_t step = word(ram, 0x1f22b4);
-        if (raceSplitting || until == 0 || step <= 20 || step > 120 || word(ram, 0x1f22b8) >= until) { raceUpdate(ram, ctx, runtime); return; }
+        if (raceSplitting || step <= 20 || step > 120 || !(whole || (until && word(ram, 0x1f22b8) < until))) { raceUpdate(ram, ctx, runtime); return; }
         // Both halves run as guest calls the scheduler takes to the end, even when 166110 leaves for the dispatcher midway
         // (calls through pointers do), then the frame goes on at its return address.
         raceSplitting = true;
         const uint32_t ret = getRegU32(ctx, 31);
-        put(ram, 0x1f22b4, step / 2);
+        const uint32_t parts = (step + 19) / 20; // pieces of at most 20, as even as they go: 45 = 15 + 15 + 15, 50 = 17 + 17 + 16
+        const auto piece = [step, parts](uint32_t i) { return step / parts + (i < step % parts ? 1u : 0u); };
+        put(ram, 0x1f22b4, piece(0));
         const auto half = [&](std::function<void(const R5900Context &, R5900Context &)> done) {
             GuestInvocation call{};
             call.kind = GuestInvocationKind::HleCall; call.tag = 0x166110;
@@ -247,7 +262,8 @@
             return call;
         };
         std::vector<GuestInvocation> calls;
-        calls.push_back(half([ram, step](const R5900Context &, R5900Context &) { put(ram, 0x1f22b4, step - step / 2); }));
+        for (uint32_t i = 0; i + 1 < parts; ++i)
+            calls.push_back(half([ram, next = piece(i + 1)](const R5900Context &, R5900Context &) { put(ram, 0x1f22b4, next); }));
         calls.push_back(half([ram, step, ret](const R5900Context &, R5900Context &resume) { put(ram, 0x1f22b4, step); raceSplitting = false; resume.pc = ret; }));
         ctx->pc = ret;
         runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
@@ -342,7 +358,7 @@
             float scale; std::memcpy(&scale, ram + view + 0x478, 4);
             if (scale == 1 || scale == given)
             {
-                const float inverse = word(ram, 0x1f28fc) ? rr_touch::hud.load() : word(ram, 0x1f21d0) <= 1 ? rr_touch::wide.load() : 1.0f;
+                const float inverse = word(ram, 0x1f28fc) ? rr_touch::hud.load() : word(ram, 0x1f21d0) <= 2 ? rr_touch::wide.load() : 1.0f;
                 scale = given = 1 / inverse;
                 std::memcpy(ram + view + 0x478, &scale, 4); std::memcpy(ram + view + 0x480, &inverse, 4);
             }
@@ -464,6 +480,32 @@
     // 183C10 runs the front end once a frame; 19D4D0(width, height, text) shows a row's help; 1B2FA0 the race results (1F2131 row, 1F2130 answer).
 #include "rumble_save.inl"
     PS2Runtime::RecompiledFunction frontCycle, rowHelp, results, padHints; // 1A27A0: the line of pad buttons
+    // 191A80 draws the car select screen, once for each player (loop 191E28-193B00, $s1 = player). The words (class list,
+    // car name) go through 1A32F0 (it picks the 2D layer: 12C1B0, at 0x1A334C) into the font queue at [gp-7C40], which
+    // goes out once, at the end of the frame (12B700 from 0x1846D4), into the layer chosen last: player 2's. So player 1's
+    // words came out under player 2's scissor (y 112-223) and were cut (owner phone log and captures, PC replay: all font
+    // sprites in player 2's part, half at player 1's y 19-64). Now, when player 2's turn starts (0x193258), the queue goes
+    // out first into the layer player 1's words picked (12C1B0's layer is [gp-7C3C] +0xC, +0x10, +0x14; pointer +0x8).
+    PS2Runtime::RecompiledFunction viewLayer; static uint32_t wordsLayer[4]; static bool wordsSeen = false;
+    void onViewLayer(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t back = getRegU32(ctx, 31), table = word(ram, getRegU32(ctx, 28) - 0x7c3c);
+        const bool good = ctx->pc == 0x12c1b0 && table >= 0x100000 && table < 0x1fff000;
+        if (good && back == 0x193260 && getRegU32(ctx, 17) == 0) wordsSeen = false;
+        if (good && back == 0x193260 && getRegU32(ctx, 17) > 0 && wordsSeen && runtime->hasFunction(0x12b700))
+        {
+            uint32_t now[4]; for (int k = 0; k < 4; ++k) now[k] = word(ram, table + 8 + 4 * k);
+            for (int k = 0; k < 4; ++k) put(ram, table + 8 + 4 * k, wordsLayer[k]);
+            const R5900Context saved = *ctx;
+            ctx->pc = 0x12b700; ctx->r[31] = _mm_set_epi64x(0, 0x193260);
+            runtime->lookupFunction(0x12b700)(ram, ctx, runtime);
+            *ctx = saved;
+            for (int k = 0; k < 4; ++k) put(ram, table + 8 + 4 * k, now[k]);
+            wordsSeen = false;
+        }
+        viewLayer(ram, ctx, runtime);
+        if (good && back == 0x1a3354) { for (int k = 0; k < 4; ++k) wordsLayer[k] = word(ram, table + 8 + 4 * k); wordsSeen = true; }
+    }
     void onFrontCycle(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == 0x183c10) { rr_touch::menu.frontTime = rr_touch::now(); save::tick(ram, ctx, runtime);
@@ -508,7 +550,7 @@
         };
         hook(0x12b3a0, lang::Draw::own, lang::Draw::run); hook(0x12b890, lang::Width::own, lang::Width::run); hook(0x12b8b0, lang::Lines::own, lang::Lines::run);
         hook(0x129ee0, lang::Pictures::own, lang::Pictures::run); hook(0x1a75a0, lang::fetch, lang::onFetch); hook(0x1676c0, lang::card, lang::onCard);
-        hook(0x167c20, cardScreen, onCardScreen);
+        hook(0x167c20, cardScreen, onCardScreen); hook(0x12c1b0, viewLayer, onViewLayer);
         hook(0x183c10, frontCycle, onFrontCycle); hook(0x19d4d0, rowHelp, onRowHelp); hook(0x1b2fa0, results, onResults); hook(0x1a27a0, padHints, onPadHints);
         hook(0x19f880, touchList, onTouchList); hook(0x19be70, touchValue, onTouchValue);
         hook(0x15c1e0, cameraUpdate, onCameraUpdate); hook(0x154750, cameraDerive, onCameraDerive);

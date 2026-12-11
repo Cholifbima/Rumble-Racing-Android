@@ -28,7 +28,15 @@ int RunGSReplay(const char *file)
         {
             switch (op.kind)
             {
-            case 1: gs->SubmitBatch({reinterpret_cast<const GSPrimitiveBatch *>(op.data.data()), op.data.size() / sizeof(GSPrimitiveBatch)}); break;
+            case 1:
+                if (static FILE *dump = std::getenv("PS2_GS_REPLAY_DUMP") ? std::fopen(std::getenv("PS2_GS_REPLAY_DUMP"), "w") : nullptr; dump && loop == 0) // PS2_GS_REPLAY_DUMP=file: one line per primitive of the first pass (context, scissor, offset, place, texture)
+                    for (size_t i = 0; i < op.data.size() / sizeof(GSPrimitiveBatch); ++i)
+                    {
+                        const auto &b = reinterpret_cast<const GSPrimitiveBatch *>(op.data.data())[i]; const auto &c = b.state.context;
+                        std::fprintf(dump, "p%llu ctx%d prim%d tme%d fbp%x sc %u-%u,%u-%u of %u,%u xy %.0f,%.0f-%.0f,%.0f tbp%x %ux%u rgba %u,%u,%u,%u\n", (unsigned long long)presents, int(b.state.prim.ctxt), int(b.state.prim.type), b.state.prim.tme, c.frame.fbp, c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1, c.xyoffset.ofx >> 4, c.xyoffset.ofy >> 4,
+                            b.vertices[0].x, b.vertices[0].y, b.vertices[1].x, b.vertices[1].y, c.tex0.tbp0, b.state.textureWidth, b.state.textureHeight, b.vertices[1].r, b.vertices[1].g, b.vertices[1].b, b.vertices[1].a);
+                    }
+                gs->SubmitBatch({reinterpret_cast<const GSPrimitiveBatch *>(op.data.data()), op.data.size() / sizeof(GSPrimitiveBatch)}); break;
             case 2: gs->BeginTransfer(*reinterpret_cast<const GSTransferCommand *>(op.data.data())); break;
             case 3: gs->UploadImage(op.data.data(), uint32_t(op.data.size())); break;
             case 4: gs->Flush(); break;

@@ -141,3 +141,7 @@ addr,name,status,evidence
 0x001cb780,PN_boTextureLookupCallback,identified,Ghidra + skrip Ehren1337
 0x001cb860,PN_vBuildPlayerNameTextureCLUT,identified,Ghidra + skrip Ehren1337
 0x0017f790,powerupUpdateDriver,identified,hook PS2_RUMBLE_DEV_SKILLS: mengisi +0x134 membuat mobil memakai skill di HP
+0x00191a80,fe_carSelectDraw,named,pilih mobil: loop per pemain 191E28-193B00 ($s1); teks kelas/nama mobil lewat 1A32F0 (log HP 12-11)
+0x001a32f0,fe_drawTextItem,named,satu teks menu: pilih layer 12C1B0 lalu 12B3A0 ke antrean huruf; dipanggil per teks (log HP 12-11)
+0x0012b700,font_flushQueue,named,kirim 10 antrean huruf [gp-7C40]+0xC ke layer aktif (12C340) lalu reset 12B0F0; sekali per frame dari 1846D4 (log HP 12-11)
+0x0012c1b0,gfx_setLayer,named,layer 2D = a0 + [t+0x14]*4 + [t+0x10] (t=[gp-7C3C])

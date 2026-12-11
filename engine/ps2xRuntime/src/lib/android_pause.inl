@@ -98,7 +98,7 @@
         if (on) DrawRectangleRec(r, Color{16, 16, 84, 235});
         else DrawRectangle(int(r.x + r.width * 0.02f), int(r.y + r.height) - 1, int(r.width * 0.96f), 1, Color{255, 255, 255, 28});
         say(label, r.x + 0.035f * H, r.y + r.height / 2, 0.050f * H, on ? kYellow : kText);
-        if (link) arrowhead(r.x + r.width - 0.05f * H, r.y + r.height / 2, 0.016f * H, true, on ? kYellow : Color{255, 255, 255, 150});
+        (void)link; // no arrow on a row that opens a page: only rows with a value carry arrows
         return clicked(r);
     }
     // A row with "< value >": -1 / +1 when an arrow (or either half of the value) is tapped.
@@ -169,7 +169,7 @@
         if (replay) items.push_back({"Restart Replay", 5, row++});
         items.push_back({replay ? "Quit Replay" : series ? "Quit Series" : "Quit Race", 5, row++});
 
-        const float rowH = (pausePage == pGraphics ? (tab == 3 ? 0.595f / 8 : 0.085f) : std::min(0.094f, 0.76f / float(items.size()))) * H, head = 0.115f * H;
+        const float rowH = (pausePage == pGraphics ? (tab == 3 || tab == 0 ? 0.595f / 8 : 0.085f) : std::min(0.094f, 0.76f / float(items.size()))) * H, head = 0.115f * H;
         float wide = 1.10f * H, high = head + rowH * float(items.size()) + 0.015f * H;
         if (pausePage == pAudio) { wide = 1.30f * H; high = head + rowH * 6 + 0.015f * H; }
         if (pausePage == pGraphics) { wide = 1.50f * H; high = head + 0.095f * H + 0.595f * H + 0.015f * H; } // 7 rows; Gameplay fits 9 in them
@@ -306,7 +306,7 @@
                 if (const int d = choice(at(0), "Preset", now < 0 ? "Custom" : kPresetName[now], 0.66f * H))
                     { usePreset(now < 0 ? (d < 0 ? 0 : 3) : (now + d + kPresets) % kPresets); changed = true; }
                 option(1, gRes); option(2, gScreen); option(3, gFps); option(4, gCounter);
-                option(5, gLang);
+                option(5, gLang); option(6, gAutoRes); option(7, gVersion);
             }
             else if (tab == 1) { option(0, gDetail); option(1, gHd); option(2, gAniso); option(3, gFilter); option(4, gFog); }
             else if (tab == 3) { option(0, gStick); option(1, gFixedStick); option(2, gGyro); option(3, gTilt); option(4, gStuntAssist); option(5, gAutoSteer); option(6, gPedalSlide); option(7, gReport); }

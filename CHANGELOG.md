@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6
+
+- **Multiplayer menu:** 2 Players on one phone (touch is player 1, a gamepad is player 2), split screen in wide format with sound. Online is coming
+- Black or striped cars on the car select screen (Adreno 8xx and phones without wide menu pictures): fixed
+- Freezes with many power-ups on the road: fixed
+- Shaking cars on slow phones and with Super Speed: fixed
+- PowerVR phones (GE8320 and others) draw the game right; a GPU self-test picks a safe way to draw when the picture stops
+- **Auto resolution** (on by default): lowered by itself after a race that ran slow. Choices too heavy for the phone are marked
+- Phones locked to 60 Hz ask for 90/120 Hz when that option is on
+- **Check for updates** (Settings, on by default): the main menu says when a newer version is on GitHub
+- What's new screen, no test watermark, build version optional (Display), Mod Loader page (coming soon)
+- The APK is much smaller: about 13 MB
+
+Tested: the development phone (Adreno 710), a Galaxy S25 Ultra (Adreno 830, rented test phone), and reports from 14 tester phones. Not tested: 2 Players with a real gamepad, OPPO phones with PowerVR GE8320 (still being worked on).
+
+## 0.5 (open test)
+
+Cheats, a Nitro slot, the power-up list, Fast Stunts 5x, 90/120 FPS, right stick jobs, slide gas/brake/drift, save names, bug form kinds, Adreno 8xx shadow fix.
+
+## 0.4 (open test)
+
+Controls menu (Buttons, PS2 style, Gyro), Auto steer, 2x/3x power-ups, wide menus made from your own ISO, videos, low-memory and PowerVR fixes, logs in bug reports.
+
 ## 0.3 (open test)
 
 - Gyro steering, with five sensitivities

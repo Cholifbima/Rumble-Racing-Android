@@ -15,7 +15,7 @@ namespace rr_hud
         {"Active effects", 0.7751f, 0.1126f, 1, 0.12f, 0.12f}, {"Reset car", 0.4630f, 0.8100f, 1, 0.12f, 0.12f}, {"Change camera", 0.5370f, 0.8100f, 1, 0.12f, 0.12f},
         {"Horn", 0.1891f, 0.4354f, 1, 0.14f, 0.14f}, {"Auto steer", 0.0968f, 0.5750f, 1, 0.13f, 0.13f},
         {"Nitro", 0.9512f, 0.5343f, 1.11f, 0.17f, 0.17f},
-        {"Power-up list", 0.7380f, 0.2975f, 1, 0.13f, 0.13f}}; // eKept: power-ups kept past the two slots (cheat), a row to the left; horn on the left, the Nitro slot where it was
+        {"Power-up list", 0.7058f, 0.2975f, 1, 0.17f, 0.17f}}; // eKept: power-ups kept past the two slots (cheat), a row to the left; horn on the left, the Nitro slot where it was
     struct Place { std::atomic<float> x{0}, y{0}, s{1}, a{1}; std::atomic<bool> off{false}; }; // a = opacity, off = hidden by the player
     inline Place place[eCount];
     inline void reset(int e) { place[e].x = kBase[e].x; place[e].y = kBase[e].y; place[e].s = kBase[e].s; place[e].a = 0.82f; place[e].off = false; }

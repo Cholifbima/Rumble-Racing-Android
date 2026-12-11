@@ -2715,6 +2715,23 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 void PS2Runtime::run()
 {
     m_stopRequested.store(false, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+    rr_touch::eeState = [this] // local: where the game stands, for a freeze report (#108: the picture stopped, sound went on)
+    {
+        static const char *status[] = {"running", "ready", "waiting", "waiting+suspended", "suspended", "dormant"};
+        static const char *reason[] = {"-", "sleep", "semaphore", "event flag", "vsync", "external", "mpeg"};
+        const EeKernelSnapshot k = eeScheduler().snapshot();
+        char line[200]; std::string o;
+        std::snprintf(line, sizeof line, "ee pc %x ra %x, snapshot %llu, running thread %d\n", m_debugPc.load(), m_debugRa.load(), (unsigned long long)k.sequence, k.runningThreadId); o += line;
+        for (const auto &t : k.threads)
+        {
+            std::snprintf(line, sizeof line, "thread %d pc %x entry %x prio %d %s %s %d\n", t.id, t.pc, t.entry, t.currentPriority, status[std::min<int>(int(t.status), 5)], reason[std::min<int>(int(t.waitReason), 6)], t.waitId);
+            o += line;
+        }
+        for (const auto &s : k.semaphores) if (s.waiters) { std::snprintf(line, sizeof line, "semaphore %d count %d/%d waiters %u\n", s.id, s.count, s.maxCount, s.waiters); o += line; }
+        return o;
+    };
+#endif
     ps2_stubs::resetSifState();
     resetIop();
     ps2_stubs::resetAudioStubState();
@@ -2853,7 +2870,7 @@ void PS2Runtime::run()
             const uint8_t phase = m_memory.getRDRAM()[0x1f21e4];
             static bool loading = false; // the loading pictures are wide too
             loading = loading || rr_touch::menuPicture.load() || rr_touch::fresh(rr_touch::wideShown);
-            frames = wide && !menu && (phase == 4 || phase == 13) && m_memory.getRDRAM()[0x1f21d0] <= 1 ? frames + 1 : (menu && rr_touch::fresh(rr_touch::menu.frontTime)) || (loading && (menu || (phase != 4 && phase != 13))) ? 4 : 0;
+            frames = wide && !menu && (phase == 4 || phase == 13) && m_memory.getRDRAM()[0x1f21d0] <= 2 ? frames + 1 : (menu && rr_touch::fresh(rr_touch::menu.frontTime)) || (loading && (menu || (phase != 4 && phase != 13))) ? 4 : 0;
             static constexpr float shapes[] = {0, 21.0f / 9, 16.0f / 9, 4.0f / 3, 4.0f / 3};
             rr_gfx::load();
             const int shape = rr_gfx::get(rr_gfx::gScreen);

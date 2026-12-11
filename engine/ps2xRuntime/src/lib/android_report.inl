@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "0.5";
+    static constexpr const char *kVersion = "0.6";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -110,6 +110,43 @@
     }
     static std::string reportServer() { const char *v = std::getenv("PS2_REPORT_URL"); return v && *v ? v : kReportServer; }
     static std::mutex sendMutex;
+    // The GS capture (report.gscap, about 20 MB for two race frames) as an LZMA "alone" file, about 1.7 MB:
+    // reports/<token>.cap. python: lzma.decompress(data, format=lzma.FORMAT_ALONE) (tools/gscap.py).
+    static void packCapture(const std::string &token)
+    {
+        const auto raw = readFile(rr_path::file("report.gscap").c_str(), 64u << 20); std::remove(rr_path::file("report.gscap").c_str());
+        if (raw.empty()) return;
+        CLzmaEncProps p; LzmaEncProps_Init(&p); p.level = 5; p.dictSize = 4u << 20; p.writeEndMark = 0; p.numThreads = 1;
+        std::vector<uint8_t> z(raw.size() + raw.size() / 2 + 4096); SizeT length = z.size(); Byte props[5]; SizeT propsSize = 5;
+        if (LzmaEncode(z.data(), &length, raw.data(), raw.size(), &p, props, &propsSize, 0, nullptr, &rr_pack_make::kAlloc, &rr_pack_make::kAlloc) != SZ_OK) return;
+        std::vector<uint8_t> out(props, props + 5); for (int b = 0; b < 8; ++b) out.push_back(uint8_t(uint64_t(raw.size()) >> 8 * b));
+        out.insert(out.end(), z.begin(), z.begin() + length);
+        const std::string dir = rr_path::dir() + "reports/"; mkdir(dir.c_str(), 0770);
+        writeFile(dir + token + ".cap", out.data(), out.size());
+        RUNTIME_LOG("[report] capture " << raw.size() << " bytes, packed " << out.size() << std::endl);
+    }
+    static void sendCaptures(const std::string &dir, const std::string &server) // after the reports: "RRC1", token, part, parts, bytes
+    {
+        std::vector<std::string> files;
+        if (DIR *d = opendir(dir.c_str())) { while (const dirent *e = readdir(d)) if (std::string n = e->d_name; n.size() == 20 && n.substr(16) == ".cap") files.push_back(n); closedir(d); }
+        for (const auto &f : files)
+        {
+            const auto d = readFile((dir + f).c_str(), 32u << 20); constexpr size_t kPart = 1800000;
+            const uint16_t parts = uint16_t((d.size() + kPart - 1) / kPart); bool gone = d.empty() || parts > 12, ok = !gone;
+            for (uint16_t i = 0; ok && i < parts; ++i)
+            {
+                std::vector<uint8_t> body{'R', 'R', 'C', '1'}; body.insert(body.end(), f.begin(), f.begin() + 16);
+                body.push_back(uint8_t(i)); body.push_back(uint8_t(i >> 8)); body.push_back(uint8_t(parts)); body.push_back(uint8_t(parts >> 8));
+                const size_t from = size_t(i) * kPart; body.insert(body.end(), d.begin() + from, d.begin() + std::min(d.size(), from + kPart));
+                const int code = post(server + "/api/capture", body);
+                RUNTIME_LOG("[report] " << f << " part " << i + 1 << "/" << parts << ", answer " << code << std::endl);
+                if (code == 400 || code == 404 || code == 413) gone = true;
+                ok = code == 200;
+            }
+            if (ok || gone) std::remove((dir + f).c_str());
+            else break;
+        }
+    }
     static void sendReports() // on a thread: everything still waiting in files/reports
     {
         std::lock_guard lock(sendMutex); const std::string dir = rr_path::dir() + "reports/", server = reportServer(); std::vector<std::string> files;
@@ -123,9 +160,29 @@
             if (code == 200 || code == 400 || code == 413) { std::remove((dir + f).c_str()); --left; } // taken, or never will be
             else break;
         }
+        if (!left && !server.empty()) sendCaptures(dir, server);
         if (reportState == 1) reportState = left ? 3 : 2;
     }
     // A crash, a freeze (ANR) or Android ending the game for memory becomes a report by itself, the next time the game
+    static std::string readable(const std::string &t) // the printable runs of a binary tombstone, one per line
+    {
+        std::string o; bool gap = false;
+        for (const unsigned char c : t)
+            if (c >= 0x20 && c < 0x7f) { if (gap && !o.empty()) o += '\n'; o += char(c); gap = false; }
+            else if (c == '\n' || c == '\t') { o += char(c); gap = false; }
+            else gap = true;
+        return o;
+    }
+    static std::string base64(const std::string &t)
+    {
+        static const char *k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; std::string o;
+        for (size_t i = 0; i < t.size(); i += 3)
+        {
+            const uint32_t n = uint32_t(uint8_t(t[i])) << 16 | (i + 1 < t.size() ? uint32_t(uint8_t(t[i + 1])) << 8 : 0) | (i + 2 < t.size() ? uint8_t(t[i + 2]) : 0);
+            o += k[n >> 18 & 63]; o += k[n >> 12 & 63]; o += i + 1 < t.size() ? k[n >> 6 & 63] : '='; o += i + 2 < t.size() ? k[n & 63] : '=';
+        }
+        return o;
+    }
     // starts with reports on. Android keeps those ends (11 and newer), with the native crash's tombstone or the ANR's traces.
     static void crashReports() // on a thread
     {
@@ -157,7 +214,9 @@
             const std::string what = names[std::min(reason, 16)];
             std::string s = "{\"version\":" + jsonText(kVersion) + ",\"build\":" + jsonText(buildStamp()) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what) + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model"))
                 + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")") + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform"))
-                + ",\"ends\":" + jsonText(j.text(j.call(x, "toString", "()Ljava/lang/String;"))) + ",\"crash\":" + jsonText(trace.empty() ? output("logcat -b crash -d -v time 2>/dev/null", 30000) : trace);
+                + ",\"ends\":" + jsonText(j.text(j.call(x, "toString", "()Ljava/lang/String;"))) + ",\"crash\":" + jsonText(trace.empty() ? output("logcat -b crash -d -v time 2>/dev/null", 30000) : readable(trace));
+            // A native crash's tombstone is protobuf: as text its addresses are lost, so the bytes go too (tools/tomb.py).
+            if (!trace.empty() && readable(trace).size() != trace.size()) s += ",\"crash_b64\":\"" + base64(trace) + "\"";
             std::string settings; for (const char *f : {"graphics.cfg", "rumble.cfg"}) settings += std::string("[") + f + "]\n" + fileText(f) + "\n";
             s += ",\"settings\":" + jsonText(settings);
             // The game's last lines before this end (kept by main.cpp's log reader): only for the newest end, the one just before this start.
@@ -196,9 +255,16 @@
         s += ",\"samples\":[";
         for (size_t i = 0; i < samples.size(); ++i) { const auto &a = samples[i]; std::snprintf(t, sizeof t, "%s[%d,%d,%d,%d,%ld,%d,%d,%d,%d]", i ? "," : "", int(a.at), a.fps, a.worst, a.heat, a.memory, a.mode, a.shown, a.race, a.step); s += t; }
         s += "]"; const Image image = reportShot; reportShot = {};
+        // Visual: the GS capture taken when the form opened goes too, after the report (sendReports), joined by a token.
+        std::string capture;
+        if (reportKind == 1 && rr_touch::captureDone)
+        {
+            std::random_device rd; std::snprintf(t, sizeof t, "%08x%08x", unsigned(rd()), unsigned(rd())); capture = t;
+            s += ",\"capture\":\"" + capture + "\"";
+        }
         std::string settings; for (const char *n : {"graphics.cfg", "layout.cfg", "gamepad.cfg", "rumble.cfg", "gpu.cfg"}) settings += std::string("[") + n + "]\n" + fileText(n) + "\n";
         reportState = 1;
-        std::thread([s, settings, image] {
+        std::thread([s, settings, image, capture] {
             std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"game\":" + jsonText(rr_touch::gameLines());
             { const auto d = readFile((rr_path::dir() + kStepsFile).c_str(), 60000); if (!d.empty()) all += ",\"steps\":" + jsonText(std::string(d.begin(), d.end())); }
             all += ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + ",\"crash\":" + jsonText(output("logcat -b crash -d -v time 2>/dev/null", 30000)) + "}";
@@ -210,6 +276,7 @@
             if (image.data) UnloadImage(image);
             const std::string dir = rr_path::dir() + "reports/"; mkdir(dir.c_str(), 0770);
             if (!writeFile(dir + std::to_string(std::time(nullptr)) + ".rpt", body.data(), body.size())) RUNTIME_ERROR("[report] cannot write" << std::endl);
+            if (!capture.empty()) packCapture(capture);
             sendReports();
         }).detach();
     }
@@ -235,7 +302,8 @@
             auto rows = wrap(reportText, 0.036f * H, field.width - 0.07f * H); const size_t from = rows.size() > 5 ? rows.size() - 5 : 0;
             for (size_t i = from; i < rows.size(); ++i) say((rows[i] + (i + 1 == rows.size() ? "_" : "")).c_str(), field.x + 0.03f * H, field.y + 0.04f * H + 0.048f * H * float(i - from), 0.036f * H, WHITE);
         }
-        say(indo() ? "Yang dikirim: gambar di atas, tulisanmu, log game, tipe HP, dan pengaturan game." : "Sent: this picture, your words, the game's log, the phone's model and the game's settings.", W / 2, y0 + ph + 0.037f * H, 0.032f * H, Color{190, 196, 210, 255}, true);
+        say(reportKind == 1 && rr_touch::captureDone ? (indo() ? "Yang dikirim: gambar di atas, tulisanmu, log game, tipe HP, pengaturan, dan rekaman 2 frame gambar game (~1 MB)." : "Sent: this picture, your words, the game's log, the phone's model, the settings and 2 frames of the game's drawing (~1 MB).")
+            : indo() ? "Yang dikirim: gambar di atas, tulisanmu, log game, tipe HP, dan pengaturan game." : "Sent: this picture, your words, the game's log, the phone's model and the game's settings.", W / 2, y0 + ph + 0.037f * H, 0.032f * H, Color{190, 196, 210, 255}, true);
         // The phone's own keyboard; it covers the lower half, so the buttons sit beside the title.
         const auto key = [&](Rectangle r, const char *t, bool bright = false) {
             r.x += 4; r.y += 4; r.width -= 8; r.height -= 8; const bool on = held(r);
@@ -383,9 +451,9 @@
         {
             if (gpuTest) return;
             std::this_thread::sleep_for(std::chrono::seconds(2)); // the notes of the stop reach the log first
-            static constexpr const char *kDepth[] = {"24-bit depth", "32-bit float depth", "16-bit depth, no stencil", "no depth"};
-            appendSteps("== step " + std::to_string(step) + " (" + kDepth[std::clamp(step, 0, 3)] + "): GPU stopped ==\n" + lastLines(rr_touch::gameLines(), 40));
-            if (next <= 3) { RUNTIME_LOG("[gs] GPU test: opening again at step " << next << std::endl); openAgain(); }
+            static constexpr const char *kDepth[] = {"24-bit depth", "32-bit float depth", "16-bit depth, no stencil", "no depth", "without 1a0 1c0 1ac", "without 1a0", "without 1c0", "without 1ac", "no picture reads", "probes", "each pass submitted", "probe signals only"};
+            appendSteps("== step " + std::to_string(step) + " (" + kDepth[std::clamp(step, 0, 11)] + "): GPU stopped ==\n" + lastLines(rr_touch::gameLines(), 40));
+            if (next <= 11) { RUNTIME_LOG("[gs] GPU test: opening again at step " << next << std::endl); openAgain(); }
             appendSteps("== every step stopped ==\nfinished\n"); gpuTest = 2; return;
         }
         // A test going on (the file is there, not finished): a minute of new pictures at this step ends it.
@@ -421,7 +489,7 @@
             }
             if (told || rr_touch::away || (still < limit && gameStill < limit + 10) || !reporting() || hw_share::ladderNext >= 0) continue;
             told = true;
-            const std::string where = stuckWhere();
+            const std::string where = (rr_touch::eeState ? "=== game (EE) ===\n" + rr_touch::eeState() : std::string()) + stuckWhere();
             const std::string what = still >= limit ? "gambar berhenti " + std::to_string(int(still)) + " detik" : "gambar game tidak berganti " + std::to_string(int(gameStill)) + " detik";
             RUNTIME_LOG("[watch] " << what << "; gpu fence " << rr_touch::gpuDone.load() << " of " << rr_touch::gpuSent.load() << "; the drawing thread is at:\n" << where << std::flush);
             std::string s = "{\"version\":" + jsonText(kVersion) + ",\"build\":" + jsonText(buildStamp()) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what)
@@ -469,14 +537,14 @@
     static void watermark()
     {
         const Color c{255, 255, 255, 34}; const float sizes[] = {0.080f * H, 0.052f * H, 0.052f * H}; float y = H / 2 - 0.10f * H;
-        for (int i = 0; i < 3; ++i, y += sizes[i - 1] * 1.25f)
+        for (int i = 0; i < 3 && false; ++i, y += sizes[i - 1] * 1.25f) // releases carry no mark
             if (font.id) word(kMark[i], W / 2, y + sizes[i] / 2, sizes[i], c, true);
             else DrawText(kMark[i], int(W / 2 - float(MeasureText(kMark[i], int(sizes[i]))) / 2), int(y), int(sizes[i]), c);
         // The version, always (not hidden before the release): top left, right of where the small FPS counter sits (android_overlay).
         // Not over the gamepad and layout pages, whose titles sit there.
-        if (padPage || editing) return;
+        if (padPage || editing || !rr_gfx::get(rr_gfx::gVersion)) return;
         const int small = std::max(16, int(H) / 40), vx = int(H) / 11 + MeasureText("FPS 60", small) + small, vy = int(H) / 60;
-        const std::string v = std::string("Open Test ") + kVersion + "  " + buildStamp(); const int vw = MeasureText(v.c_str(), small);
+        const std::string v = std::string("v") + kVersion + "  " + buildStamp(); const int vw = MeasureText(v.c_str(), small);
         DrawRectangleRounded({float(vx - small / 2), float(vy), float(vw + small), float(small + small / 2)}, 0.4f, 6, Color{0, 0, 0, 90});
         DrawText(v.c_str(), vx, vy + small / 4, small, Color{235, 235, 235, 200});
     }
@@ -525,7 +593,40 @@
             else word(s == 1 ? (indo() ? "Mengirim laporan..." : "Sending the report...") : s == 2 ? (indo() ? "Laporan terkirim, terima kasih!" : "Report sent, thank you!") : (indo() ? "Laporan disimpan, dikirim lagi nanti." : "Report kept, it will be sent later."), W / 2, 0.115f * H, 0.042f * H, kYellow, true);
         }
         static int lastCount = 0; const int count = GetTouchPointCount(); const bool more = count > lastCount; lastCount = count;
-        if (reportWanted) { reportWanted = false; shootReport(); reportText.clear(); reportKind = -1; reportWarnAt = -10; reportTrack = g.racing ? guestText(0x228724) : ""; reportPage = true; reportSince = GetTime(); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; return; }
+        // PS2_REPORT_MODES (a test APK, rr_test_env.h): before the form opens, the screen is taken six times, each after half a
+        // second drawn another way, and the six go as one picture (3x2) in the report, so one report tells which one draws right
+        // (black cars on Adreno 8xx, #161 #164; #167 and #172: variants, runs, anisotropic, shadows, fog, effects, filter, HD and
+        // resolution all still black). Round 3 (Pso and Execute in gs_hw_backend.inl): 1 as set, 2 darkening blends left out,
+        // 3 each pass submitted on its own, 4 the GPU idled after each pass, 5 stencil off, 6 depth test off.
+        static const bool modes = std::getenv("PS2_REPORT_MODES") != nullptr; static int modeStep = -1, modeWait = 0; static Image modeShots[6]{};
+        static const auto setMode = [](int m) { rr_touch::hwTestMode = m; };
+        if (reportWanted && modes && modeStep < 0) { reportWanted = false; modeStep = 0; modeWait = 0; }
+        if (modeStep >= 0)
+        {
+            if (modeWait > 0) { --modeWait; return; }
+            shootReport(); if (modeShots[modeStep].data) UnloadImage(modeShots[modeStep]); modeShots[modeStep] = reportShot.data ? ImageCopy(reportShot) : Image{};
+            std::fprintf(stderr, "[test] report picture %d (draw test %d)%c", modeStep, rr_touch::hwTestMode.load(), 10);
+            ++modeStep; setMode(modeStep < 6 ? modeStep : 0); modeWait = 30; // new pipelines are made while drawing
+            if (modeStep < 6) return;
+            modeStep = -1;
+            if (modeShots[0].data)
+            {
+                const int w = modeShots[0].width, h = modeShots[0].height, cw = w / 3, ch = h / 2; Image grid = GenImageColor(w, h, BLACK); ImageFormat(&grid, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
+                static constexpr const char *names[6] = {"1 as set", "2 no darken", "3 pass submit", "4 pass idle", "5 stencil off", "6 depth off"};
+                for (int i = 0; i < 6; ++i) if (modeShots[i].data)
+                {
+                    const Rectangle to{float(i % 3 * cw), float(i / 3 * ch), float(cw), float(ch)};
+                    ImageDraw(&grid, modeShots[i], Rectangle{0, 0, float(modeShots[i].width), float(modeShots[i].height)}, to, WHITE);
+                    ImageDrawRectangle(&grid, int(to.x) + 4, int(to.y) + 4, 190, 28, BLACK); ImageDrawText(&grid, names[i], int(to.x) + 10, int(to.y) + 8, 20, YELLOW);
+                    UnloadImage(modeShots[i]); modeShots[i] = {};
+                }
+                if (reportShot.data) UnloadImage(reportShot);
+                reportShot = grid; if (reportPicture.id) UnloadTexture(reportPicture);
+                reportPicture = LoadTextureFromImage(reportShot); SetTextureFilter(reportPicture, TEXTURE_FILTER_BILINEAR);
+            }
+            reportWanted = true; // opens the form below, with the grid as its picture
+        }
+        if (reportWanted) { reportWanted = false; if (!modes) shootReport(); rr_touch::captureDone = false; rr_touch::captureWanted = true; /* two frames of the game's drawing, for a Visual report */ reportText.clear(); reportKind = -1; reportWarnAt = -10; reportTrack = g.racing ? guestText(0x228724) : ""; reportPage = true; reportSince = GetTime(); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; return; }
         if (!reporting() || reportPage || padPage || editing || rr_touch::fresh(rr_touch::introTime)) return;
         const float x = W / 2, y = 0.042f * H, s = 0.070f * H; const Color c{255, 255, 255, uint8_t(g.racing && !g.paused ? 150 : 220)};
         for (int i = 0; more && i < count; ++i) { const Vector2 p = GetTouchPosition(i); if (std::abs(p.x - x) < 0.06f * H && p.y < 0.085f * H) { reportWanted = true; for (auto &f : fingers) f.role = kDead; press.armed = false; return; } }

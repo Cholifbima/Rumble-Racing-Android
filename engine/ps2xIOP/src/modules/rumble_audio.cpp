@@ -609,7 +609,7 @@ namespace ps2x::iop::detail
                         // 0x5C28 owns position and the 3x3 Q16 listener matrix.
                         // 43C ignores preset bytes >=4 while position/matrix
                         // still update. Actual selections require original tables.
-                        idle = m_retail && players == 1 &&
+                        idle = m_retail && players <= 2 &&
                             (record[0x3c] >= 4 || loadRetailReverbTables());
                         if (idle)
                         {
@@ -792,7 +792,10 @@ namespace ps2x::iop::detail
                                     engineAliasesReady = false;
                                     for (unsigned engine = 0; engine < record[3]; ++engine)
                                     {
-                                        engines[engine][0] = record[7 + engine * 4];
+                                        // Engine type = the listener it belongs to (0xC788: player 1, 2), negative = opponent. Split
+                                        // screen is mixed from player 1's listener only (local, not the original two-listener mix):
+                                        // player 2's car is heard as an opponent.
+                                        engines[engine][0] = static_cast<int8_t>(record[7 + engine * 4]) > 0 ? 0xff : record[7 + engine * 4];
                                         engines[engine][2] = record[6 + engine * 4];
                                         engines[engine][0x7a] = 0xff;
                                         writeWord(engines[engine].data() + 0x94, 1);
@@ -1772,7 +1775,7 @@ namespace ps2x::iop::detail
                     if (!(flags & 0x200)) continue;
                     // A41C/C788 select playback by engine/listener state;
                     // the level environment selects reverb, not this loop.
-                    if (status[2] != 1 || static_cast<int8_t>(state[0]) > 0) return false;
+                    if (status[2] < 1 || status[2] > 2 || static_cast<int8_t>(state[0]) > 0) return false;
                     const auto &listener = listeners[0];
                     const auto distance = engineDistance(state.data() + 0x28, listener.data());
                     if (distance < 0) return false;
@@ -2593,7 +2596,7 @@ namespace ps2x::iop::detail
                 const auto background = soundDefinitionForAlias(12), spatial = soundDefinitionForAlias(10);
                 // D35C does nothing until both aliases have been registered.
                 if (background == m_soundDefinitions.size() || spatial == m_soundDefinitions.size()) return true;
-                if (status[2] != 1) return false; // Preserve the split-screen contract guard.
+                if (status[2] < 1 || status[2] > 2) return false; // Split screen: player 1's listener (see the engine types).
                 const auto fixedVolume = [](int64_t value) -> int16_t {
                     const uint32_t bits = uint32_t(value) & 0x7fff;
                     return int16_t(int32_t(bits) - ((bits & 0x4000) ? 0x8000 : 0));
@@ -2762,7 +2765,7 @@ namespace ps2x::iop::detail
                     };
                     if (close) emitter.active = false;
                     if (!emitter.active || !enabled) { stop(); continue; }
-                    if (status[2] != 1) return (m_rejectLine = __LINE__, false); // Split-screen spatial mixing is not implemented.
+                    if (status[2] < 1 || status[2] > 2) return (m_rejectLine = __LINE__, false); // Split screen: player 1's listener.
                     const auto definition = soundDefinitionForAlias(emitter.alias);
                     if (definition == m_soundDefinitions.size()) { stop(); continue; } // Original alias lookup = 0xFF.
                     const auto &sound = m_soundDefinitions[definition];

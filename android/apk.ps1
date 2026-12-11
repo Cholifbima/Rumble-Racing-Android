@@ -17,7 +17,8 @@ Remove-Item -Recurse -Force "$o\java", "$o\dex" -ErrorAction SilentlyContinue; N
 & "$bt\d8.bat" --release --min-api 29 --lib "$sdk\platforms\android-34\android.jar" --output "$o\dex" (Get-ChildItem -Recurse "$o\java" -Filter *.class).FullName; if ($LASTEXITCODE) { exit 1 }
 Copy-Item "$o\dex\classes.dex" "$o\classes.dex" -Force
 Push-Location $o
-& "$env:JAVA_HOME\bin\jar.exe" u0f raw.apk lib/arm64-v8a/libps2EntryRunner.so lib/arm64-v8a/libavcodec.so lib/arm64-v8a/libavutil.so lib/arm64-v8a/libswscale.so classes.dex
+# Compressed (extractNativeLibs="true"): a 13 MB download instead of 43; the phone unpacks the libraries once at install.
+& "$env:JAVA_HOME\bin\jar.exe" uf raw.apk lib/arm64-v8a/libps2EntryRunner.so lib/arm64-v8a/libavcodec.so lib/arm64-v8a/libavutil.so lib/arm64-v8a/libswscale.so classes.dex
 Pop-Location
 & "$bt\zipalign.exe" -f -p 4 "$o\raw.apk" "$o\aligned.apk"
 & "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android --out "$o\rumble.apk" "$o\aligned.apk"

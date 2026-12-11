@@ -24,6 +24,21 @@ async function tooMany(env, request, kind, limit) {
   return false;
 }
 
+// A GS capture for a Visual report (the game's drawing of two frames, LZMA), sent after its report in parts:
+// "RRC1", 16-letter token (the report's "capture"), part, parts (u16 each), then the bytes. Kept one row per part.
+const MAX_PART = 1_900_000, MAX_PARTS = 12;
+async function takeCapture(request, env) {
+  if (Number(request.headers.get('content-length') || 0) > MAX_PART + 64) return plain('too large', 413);
+  if (await tooMany(env, request, 'capture', 60)) return plain('slow down', 429);
+  const body = new Uint8Array(await request.arrayBuffer());
+  if (body.length < 25 || body.length > MAX_PART + 64 || dec.decode(body.subarray(0, 4)) !== 'RRC1') return plain('bad', 400);
+  const token = dec.decode(body.subarray(4, 20)), v = new DataView(body.buffer), part = v.getUint16(20, true), parts = v.getUint16(22, true);
+  if (!/^[0-9a-f]{16}$/.test(token) || !parts || parts > MAX_PARTS || part >= parts) return plain('bad', 400);
+  const r = await env.DB.prepare("SELECT id FROM reports WHERE json_extract(data, '$.capture') = ? ORDER BY id DESC LIMIT 1").bind(token).first();
+  if (!r) return plain('no report', 404);
+  await env.DB.prepare('INSERT OR REPLACE INTO captures (id, part, parts, bytes) VALUES (?, ?, ?, ?)').bind(r.id, part, parts, body.slice(24).buffer).run();
+  return plain('ok');
+}
 async function take(request, env) {
   if (Number(request.headers.get('content-length') || 0) > MAX_BODY) return plain('too large', 413);
   if (await tooMany(env, request, 'report', PER_HOUR)) return plain('slow down', 429);
@@ -176,7 +191,7 @@ async function one(env, id) {
   const d = JSON.parse(r.data), block = (name, v) => v ? `<h3>${name}</h3><pre>${esc(v)}</pre>` : '';
   const rows = [['Waktu', date(r.created)], ['Jenis', d.label ? labelName(d.label) : '-'], ['Versi', d.version], ['HP', d.phone], ['Android', d.android], ['Chip', d.chip], ['GPU', d.gpu], ['Layar', d.screen], ['Inti / RAM', `${d.cores} / ${d.memoryMB} MB`], ['Trek', d.track], ['Menu / fase', `${d.menu} / ${d.phase}`], ['Jam balapan', d.raceClock], ['Lama main', `${d.upSeconds} detik`]];
   return page(`Laporan #${id}`, `<header><a href="/">&larr; Semua laporan</a><div><form method="post" action="/done/${id}"><button class="main">${r.done ? 'Buka lagi' : 'Tandai selesai'}</button></form> <form method="post" action="/delete/${id}"><button>Hapus</button></form></div></header>
-<h1>#${id} ${esc(d.text || 'Tanpa deskripsi')}</h1>${r.shot ? `<p><a href="/shot/${id}"><img class="shot" src="/shot/${id}" alt="Layar saat dilaporkan"></a></p>` : ''}
+<h1>#${id} ${esc(d.text || 'Tanpa deskripsi')}</h1>${d.capture ? `<p><a href="/capture/${id}">Unduh rekaman GS</a> <span class="muted">(tools/gscap.py, lalu PS2_GS_REPLAY)</span></p>` : ''}${r.shot ? `<p><a href="/shot/${id}"><img class="shot" src="/shot/${id}" alt="Layar saat dilaporkan"></a></p>` : ''}
 <table>${rows.map(([a, b]) => `<tr><td class="muted">${a}</td><td>${esc(b)}</td></tr>`).join('')}</table>${fpsChart(d.samples)}${block('Crash', d.crash)}${block('Cara game terakhir berhenti', d.ends)}${block('Pengaturan', d.settings)}${block('Log', d.log)}`);
 }
 
@@ -185,6 +200,7 @@ export default {
     if (!env.ADMIN_KEY) return plain('ADMIN_KEY is not set', 500);
     const url = new URL(request.url), path = url.pathname, posting = request.method === 'POST';
     if (path === '/api/report') return posting ? take(request, env) : plain('POST only', 405);
+    if (path === '/api/capture') return posting ? takeCapture(request, env) : plain('POST only', 405);
     if (posting && request.headers.get('origin') !== url.origin) return plain('bad origin', 403);
     if (path === '/login' && posting) {
       if (await tooMany(env, request, 'login', 10)) return plain('Terlalu banyak percobaan, coba lagi nanti.', 429);
@@ -197,14 +213,21 @@ export default {
     if (!until || Number(until) < now() || !await same(env.ADMIN_KEY, mac, await hmac(env.ADMIN_KEY, 'session' + until)))
       return page('Masuk', '<h1>Rumble Racing: laporan bug</h1><form method="post" action="/login"><p><input type="password" name="key" placeholder="Kata sandi" autocomplete="current-password" required> <button class="main">Masuk</button></p></form>');
     if (path === '/logout' && posting) return go('/', 's=; Path=/; Max-Age=0');
-    const [, what, id] = path.match(/^\/(r|shot|done|delete)\/(\d+)$/) || [];
+    const [, what, id] = path.match(/^\/(r|shot|capture|done|delete)\/(\d+)$/) || [];
+    if (what === 'capture' && !posting) { // the parts joined: tools/gscap.py makes the file for PS2_GS_REPLAY
+      const { results } = await env.DB.prepare('SELECT part, parts, bytes FROM captures WHERE id = ? ORDER BY part').bind(id).all();
+      if (!results.length || results.length !== results[0].parts) return plain(results.length ? 'parts missing' : 'not found', 404);
+      const all = new Uint8Array(results.reduce((n, p) => n + p.bytes.byteLength, 0)); let at = 0;
+      for (const p of results) { all.set(new Uint8Array(p.bytes), at); at += p.bytes.byteLength; }
+      return new Response(all, { headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="report-${id}.rrcap"`, 'cache-control': 'private, no-store' } });
+    }
     if (what === 'r' && !posting) return one(env, Number(id));
     if (what === 'shot' && !posting) {
       const s = await env.DB.prepare('SELECT png FROM shots WHERE id = ?').bind(id).first();
       return s ? new Response(new Uint8Array(s.png), { headers: { 'content-type': 'image/png', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' } }) : plain('not found', 404);
     }
     if (what === 'done' && posting) { await env.DB.prepare('UPDATE reports SET done = 1 - done WHERE id = ?').bind(id).run(); return go('/'); }
-    if (what === 'delete' && posting) { await env.DB.batch([env.DB.prepare('DELETE FROM shots WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM reports WHERE id = ?').bind(id)]); return go('/'); }
+    if (what === 'delete' && posting) { await env.DB.batch([env.DB.prepare('DELETE FROM shots WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM captures WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM reports WHERE id = ?').bind(id)]); return go('/'); }
     if (path === '/devices' || path === '/devices.csv') return devices(env, url);
     if (path === '/perf' || path === '/reports.csv') return perfPage(env, url);
     if (path === '/issues') return issues(env);

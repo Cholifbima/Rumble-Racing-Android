@@ -13,7 +13,7 @@
 #include <cstdint>
 namespace rr_gfx
 {
-    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gStuntAssist, gStick, gAutoSteer, gFixedStick, gPedalSlide, gCount };
+    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gStuntAssist, gStick, gAutoSteer, gFixedStick, gPedalSlide, gAutoRes, gVersion, gUpdate, gCount };
     struct Option { const char *key, *label; int count, first; const char *names[6]; };
     // Defaults: the owner's own settings for the open test (gyro and bug reports stay off until the player turns them on).
     inline constexpr Option kOption[gCount] = {
@@ -41,7 +41,10 @@ namespace rr_gfx
         {"steer_stick", "Steering", 2, 0, {"Arrows", "Analog stick"}},
         {"auto_steer", "Auto steer", 2, 0, {"Off", "On"}},
         {"fixed_stick", "Fixed stick", 2, 0, {"Off", "On"}},
-        {"slide_pedals", "Slide gas, brake and drift", 2, 1, {"Off", "On"}}}; // was pedal_slide (off by default)
+        {"slide_pedals", "Slide gas, brake and drift", 2, 1, {"Off", "On"}}, // was pedal_slide (off by default)
+        {"auto_res", "Auto resolution", 2, 1, {"Off", "On"}}, // lowers gRes after a race the GPU could not keep up with
+        {"build_version", "Build version", 2, 0, {"Off", "On"}}, // the version and build in the top left corner
+        {"update_check", "Check for updates", 2, 1, {"Off", "On"}}}; // a newer release on GitHub, told on the main menu (android_update.inl)
     struct Scale { unsigned x, y; };
     inline constexpr Scale kScale[6] = {{1, 1}, {2, 2}, {3, 2}, {3, 3}, {4, 3}, {5, 4}};
     // Everything a preset decides; the screen shape, the fps limit and the counter stay the player's.
@@ -72,6 +75,9 @@ namespace rr_gfx
         }();
         return small;
     }
+    inline std::atomic<int> tier{-1}; // the phone's tier (android_touch.inl phoneTier, 0..5), -1 not known yet
+    // The highest resolution the phone's tier would pick (choose(): the presets' index equals the tier, 5 the owner's).
+    inline int tierRes() { const int t = tier.load(); return t < 0 ? 5 : t; }
     inline std::atomic<bool> fresh{false}; // no settings file yet: the first start picks them from the phone
     inline void load()
     {

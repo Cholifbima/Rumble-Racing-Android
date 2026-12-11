@@ -18,6 +18,7 @@
 #include <deque>
 #include <GLES2/gl2.h>
 #include "android_native_app_glue.h"
+#include "rr_pack_make.h" // LZMA, for the GS capture of a Visual report
 extern "C" struct android_app *GetAndroidApp(void);
 extern ALooper *gRumbleUiLooper; // main.cpp
 #include <fcntl.h>
@@ -383,13 +384,42 @@ namespace android_touch
     }
     static void autoGraphics()
     {
+        static int tier = -1; static std::string gpu; static long memory = 0;
+        if (tier < 0)
+        {
+            const char *r = reinterpret_cast<const char *>(glGetString(GL_RENDERER)); gpu = r ? r : "";
+            memory = long(sysconf(_SC_PHYS_PAGES) / 256); tier = phoneTier(gpu, memory); rr_gfx::tier = tier;
+        }
         if (!rr_gfx::fresh.exchange(false)) return;
-        const char *r = reinterpret_cast<const char *>(glGetString(GL_RENDERER)); const std::string gpu = r ? r : "";
-        const long memory = long(sysconf(_SC_PHYS_PAGES) / 256);
-        const int tier = phoneTier(gpu, memory);
         if (tier <= 0) rr_gfx::value[rr_gfx::gFps] = 1; // the weakest (a PowerVR GE8320 with 3 GB) start at 30 FPS: half the GPU work and memory
         rr_gfx::choose(tier);
         RUNTIME_LOG("[gfx] first start: " << gpu << ", " << memory << " MB -> tier " << tier << std::endl);
+    }
+    // Auto resolution (option, on by default): testers' slow phones (Adreno 610 #140/#149, Mali-G72 #114) ran 2048x1344 and
+    // waited for the GPU in most frames (CPU done early). Over a race (mode 1, pauses left out) the frames paced and the frames
+    // that waited for the GPU are counted; back in the menus, a race of 20 s or more with 30% or more frames waiting and under
+    // 95% of the frame rate asked lowers the resolution one step (not under 1024x896), never during a race (the targets are
+    // remade at a new size) and never up. PS2_AUTO_RES_TEST=1: decides after 5 s of race, whatever the counts (a test).
+    static std::string autoNote; static double autoNoteAt = -10;
+    static void autoResolution(int mode)
+    {
+        using namespace rr_gfx;
+        static uint64_t lastFrames = 0, lastWaits = 0, frames = 0, waits = 0; static double lastTime = 0, raced = 0;
+        static const bool test = [] { const char *e = std::getenv("PS2_AUTO_RES_TEST"); return e && *e == '1'; }();
+        const uint64_t f = rr_touch::gpuFrames.load(std::memory_order_relaxed), w = rr_touch::gpuWaits.load(std::memory_order_relaxed); const double t = GetTime();
+        if (mode == 1 && t - lastTime < 0.5) { frames += f - lastFrames; waits += w - lastWaits; raced += t - lastTime; }
+        lastFrames = f; lastWaits = w; lastTime = t;
+        if (mode != 0 || raced < (test ? 5 : 20)) { if (mode == 0) frames = waits = 0, raced = 0; return; }
+        static constexpr int kTarget[4] = {60, 30, 90, 120};
+        const double fps = frames / raced, share = frames ? double(waits) / frames : 0; const int target = kTarget[get(gFps)], res = get(gRes);
+        const bool slow = test || (share >= 0.30 && fps < target * 0.95);
+        RUNTIME_LOG("[gfx] auto resolution: race " << int(raced) << " s, " << int(share * 100) << "% frames waited for the GPU, " << int(fps) << " of " << target << " fps"
+                    << (slow && get(gAutoRes) && res > 1 ? ", lowered" : ", kept") << " (res " << res << (test ? ", test" : "") << ")" << std::endl);
+        frames = waits = 0; raced = 0;
+        if (!slow || !get(gAutoRes) || res <= 1) return;
+        value[gRes] = res - 1; save();
+        autoNote = std::string(rr_lang::indonesian() ? "Resolusi diturunkan ke " : "Resolution lowered to ") + kOption[gRes].names[res - 1] + (rr_lang::indonesian() ? " supaya lancar. Bisa diubah di Pengaturan." : " for smoother play. Change it in Settings.");
+        autoNoteAt = t;
     }
     // Auto steer (option): the car follows the game's own racing line, the path its drivers use (from an AI driver's brain,
     // car+158, path at +10: nodes of 32 bytes, x y z at +4, the next node in the low half of +14, the count in the high half
@@ -790,8 +820,9 @@ namespace android_touch
             for (int i = 0; i < rr_touch::keptCount(list); ++i)
             {
                 float size; const Vector2 c = keptSpot(i, size);
-                DrawCircleV(c, size * 0.5f, dim(i == chosen ? Color{255, 212, 0, 170} : Color{12, 14, 20, 150}));
-                show(skillPicture(rr_touch::keptAt(list, i)), {}, c.x, c.y, size * 0.82f, 0, 255);
+                const float r = size * 0.5f; // drawn as Skill 1 and 2 are: the same size, a ring (yellow: the one tapped) and the picture
+                DrawRing(c, r * 0.90f, r, 0, 360, 64, dim(i == chosen ? Color{255, 212, 0, 255} : Color{12, 14, 20, 150}));
+                show(skillPicture(rr_touch::keptAt(list, i)), {}, c.x, c.y, size * 0.84f, 0, 255);
             }
         }
         const float turn = stunt ? 0 : lx;
@@ -925,7 +956,7 @@ namespace android_touch
     }
     static bool frontSettings = false;
     // The settings' pages over the front menus (settingsList in android_front.inl); setTop: the page it was opened at, where Back closes it.
-    enum SetPage { spRoot, spDisplay, spQuality, spEffects, spControls, spGameplay };
+    enum SetPage { spRoot, spDisplay, spQuality, spEffects, spControls, spGameplay, spMabar, spOnline, spMods };
     static SetPage setPage = spRoot, setTop = spRoot;
     static void openSettings(SetPage at) { frontSettings = true; setPage = setTop = at; }
     static void gear(float x, float y, float size)
@@ -1198,6 +1229,7 @@ namespace android_touch
 #include "android_front.inl"
 #include "android_padpage.inl"
 #include "android_report.inl"
+#include "android_update.inl"
     static void draw(uint8_t *memory, Rectangle picture)
     {
         static const bool off = [] { const char *v = std::getenv("PS2_TOUCH"); return v && *v == '0'; }();
@@ -1229,7 +1261,7 @@ namespace android_touch
         if (g.racing || rr_touch::fresh(rr_touch::menu.listTime)) rr_lang::loading = 0;
         if (static int shown = -1; shown != rr_gfx::get(rr_gfx::gCounter)) android_overlay::mode = shown = rr_gfx::get(rr_gfx::gCounter);
         if (mode != 1) rr_touch::stunt = 0;
-        autoGraphics();
+        autoGraphics(); autoResolution(mode);
         gyro::tick(mode == 1 && rr_gfx::get(rr_gfx::gGyro));
         if (reportPage && (mode != 1 || GetTime() - reportSince > 1.5)) reportScreen();
         else if (mode == 1) raceControls(g);
@@ -1237,7 +1269,7 @@ namespace android_touch
         else if (padPage) padScreen();
         else if (mode == 2) { broad = 1.16f; pauseMenu(); broad = 1; } // the game's pixels are wider than high
         else if (frontSettings) { broad = 1.10f; italic = true; settingsList(); broad = 1; italic = false; }
-        else if (reportQuestion() || introMenu() || frontMenu() || resultMenu()) {} // the question first: a game stuck at the opening can still send its freeze
+        else if (reportQuestion() || updateQuestion() || introMenu() || frontMenu() || resultMenu()) {} // the question first: a game stuck at the opening can still send its freeze
         else
         {
             broad = 1.10f; loadingWords(); broad = 1;
@@ -1245,6 +1277,12 @@ namespace android_touch
             menuControls(false);
         }
         if (mode) rr_touch::front = 0;
+        if (mode == 0 && GetTime() - autoNoteAt < 6) // above the result screen's buttons, on its own dark strip (they were under it)
+        {
+            const float size = 0.040f * H, wide = wordWidth(autoNote.c_str(), size) + 0.06f * H;
+            DrawRectangleRounded({W / 2 - wide / 2, 0.035f * H, wide, size * 1.6f}, 0.4f, 8, Color{0, 0, 0, 200});
+            say(autoNote.c_str(), W / 2, 0.035f * H + size * 0.3f, size, kYellow, true);
+        }
         focusDone(); reportButton(g); watermark();
         if (static double next = 0; mode == 1 && std::getenv("PS2_TOUCH_LOG") && GetTime() > next)
         {

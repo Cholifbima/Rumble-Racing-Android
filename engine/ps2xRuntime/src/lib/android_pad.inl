@@ -189,19 +189,45 @@
             if (android_app *app = GetAndroidApp(); app && app->onInputEvent && app->onInputEvent != padEvent) { padLoad(); padNext = app->onInputEvent; app->onInputEvent = padEvent; appNext = app->onAppCmd; app->onAppCmd = appEvent; }
         if (cameBack) { cameBack = false; for (auto &p : pads) std::fill(std::begin(p.key), std::end(p.key), false); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; }
         std::fill(std::begin(padNow), std::end(padNow), 0.0f);
-        const bool two = g.racing && peek<uint32_t>(0x1f21d0) == 2 && pads.size() > 1;
-        for (size_t i = 0; i < pads.size(); ++i) if (!two || i == 0) padRead(pads[i], padNow);
+        // Two players (0x1f21d0 = players): the last pad is player 2 (port 1), in the menus and the race; player 1 keeps the
+        // touch screen and the other pads. With one pad: touch = player 1, pad = player 2.
+        const bool two = peek<uint32_t>(0x1f21d0) == 2 && !pads.empty();
+        const size_t second2 = pads.size() > 1 ? 1 : 0;
+        for (size_t i = 0; i < pads.size(); ++i) if (!two || i != second2) padRead(pads[i], padNow);
+        if (static bool told = false; two != told) { told = two; RUNTIME_LOG("[pad] two players: " << (two ? "pad " + std::to_string(second2) + " is player 2" : std::string("off")) << " (" << pads.size() << " pads, racing " << g.racing << ")" << std::endl); }
         for (auto &p : pads) std::fill(std::begin(p.brief), std::end(p.brief), false);
         if (static double next = 0; GetTime() > next && !padWizard) { next = GetTime() + 1; std::erase_if(pads, [](const Pad &p) { return !padThere(GetAndroidApp(), p.id); }); }
         uint64_t second = rr_touch::kIdle;
-        if (two && pads.size() > 1)
+        if (two && !g.racing)
         {
-            float v[bAll]{}; uint32_t mask = 0; padRead(pads[1], v);
+            float v[bAll]{}; uint32_t mask = 0; padRead(pads[second2], v); // the game's own menus: the pad as a PS2 pad
+            auto down = [&](int b) { return v[b] > 0.45f; };
+            const float x = v[bLX], y = v[bLY]; // padRead has taken the dead zone off
+            if (down(bUp) || y < -0.55f) mask |= 0x1000; else if (down(bDown) || y > 0.55f) mask |= 0x4000;
+            else if (down(bRight) || x > 0.55f) mask |= 0x2000; else if (down(bLeft) || x < -0.55f) mask |= 0x8000;
+            if (down(bA)) mask |= 0x40; if (down(bB) || down(bSelect)) mask |= 0x10; if (down(bX) || down(bY)) mask |= 0x80; if (down(bStart)) mask |= 0x800;
+            second = uint64_t(mask & 0xffff) | 0x80808080ull << 16;
+        }
+        else if (two)
+        {
+            float v[bAll]{}; uint32_t mask = 0; padRead(pads[second2], v);
             static constexpr struct { int action, slot; } jobs[] = {{aGas, 3}, {aDrift, 4}, {aBrake, 5}, {aReset, 6}, {aSkill1, 7}, {aSkill2, 8}, {aRear, 9}, {aStunt, 10}, {aCamera, 11}, {aHorn, 0}};
             for (const auto &j : jobs) if (padDoes(v, j.action)) mask |= g.masks[j.slot];
             if (padDoes(v, aPause)) mask |= 0x800;
             second = uint64_t(mask & 0xffff) | uint64_t(wheel(padSteer(v))) << 16 | uint64_t(axis(v[bLY])) << 24 | 0x80ull << 32 | uint64_t(padStickJobs() || v[bRY] == 0 ? 0x80 : axis(v[bRY])) << 40;
         }
+        // Test without a gamepad: with /sdcard/RumbleRacing/test_p2.txt, two players and no pad, player 2 copies player 1
+        // (touch) in the race and confirms by itself in the menus, so a 2-player race can be reached and seen on one phone.
+        static const bool copyP1 = [] { if (FILE *f = std::fopen(rr_path::file("test_p2.txt").c_str(), "rb")) { std::fclose(f); return true; } return false; }();
+        // In the menus touch goes to the game as requests for player 1, not as pad bits, so there player 2 presses X once a second.
+        // 0x1F21D0 is 2 only from the race on (not yet on the car screen); port 2 is unused with one player.
+        // Not on the main menu (screen 100): there the game answers port 2's X with "the controller in port 1 is needed".
+        const uint32_t feNow = peek<uint32_t>(0x1f28fc); const int screenNow = feNow >= 0x100000 && feNow < 0x1fff000 ? peek<int16_t>(feNow) : -1;
+        if (static int told = -2; copyP1 && screenNow != told) { told = screenNow; RUNTIME_LOG("[pad] test: screen " << screenNow << std::endl); }
+        if (copyP1 && pads.empty())
+            second = g.racing ? peek<uint32_t>(0x1f21d0) == 2 ? rr_touch::state.load(std::memory_order_relaxed) : rr_touch::kIdle
+                   : screenNow == 100 || screenNow < 0 ? rr_touch::kIdle : (std::fmod(GetTime(), 1.0) < 0.15 ? 0x40u : 0u) | 0x80808080ull << 16;
+        if (static bool told = false; copyP1 && !told) { told = true; RUNTIME_LOG("[pad] test: player 2 copies player 1" << std::endl); }
         rr_touch::second = second;
         bool used = false; static int lastDir = -1; static double nextStep = 0;
         for (int b = 0; b < bButtons; ++b)

@@ -18,6 +18,7 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include "rr_path.h"
+#include "rr_test_env.h"
 #include "rr_touch.h"
 #include <unistd.h>
 #include <thread>
@@ -236,6 +237,11 @@ int main(int argc, char *argv[])
                 if (char *equals = std::strchr(line, '=')) { *equals = 0; setenv(line, equals + 1, 1); }
             }
             std::fclose(config);
+        }
+        for (std::string rest = rr_test_env::kText; !rest.empty();) // a test APK's own settings (rr_test_env.h)
+        {
+            const size_t end = rest.find(';'); const std::string one = rest.substr(0, end); rest = end == std::string::npos ? "" : rest.substr(end + 1);
+            if (const size_t eq = one.find('='); eq != std::string::npos) { setenv(one.substr(0, eq).c_str(), one.substr(eq + 1).c_str(), 1); std::fprintf(stderr, "[test] %s%c", one.c_str(), 10); }
         }
     }
     android_profiler::Start();
