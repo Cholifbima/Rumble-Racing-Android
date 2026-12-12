@@ -29,7 +29,7 @@
 
 <p align="center">
   <a href="https://github.com/Cholifbima/Rumble-Racing-Android/releases/download/v1.0/rumble-racing-android.mp4">
-    <img src="media/preview.webp" width="100%" alt="Rumble Racing running on an Android phone">
+    <img src="https://raw.githubusercontent.com/Cholifbima/Rumble-Racing-Android/main/media/preview.webp" width="100%" alt="Rumble Racing running on an Android phone">
   </a>
 </p>
 
