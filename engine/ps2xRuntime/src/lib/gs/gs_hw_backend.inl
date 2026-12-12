@@ -280,7 +280,11 @@ class GSHwBackend final : public GSRasterBackend
     std::array<Shot, 3> shots;
     bool sharing = false; // Android only: pictures handed to the UI without a copy
 #if defined(__ANDROID__)
-    struct Shared { RefCntAutoPtr<ITexture> tex; hw_share::Frame frame; uint64_t serial = 0; };
+    struct Shared { RefCntAutoPtr<ITexture> tex; hw_share::Frame frame; uint64_t serial = 0; VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; };
+    // Replaced shared images wait here until the GPU finished the work that used them (fence) and Diligent let go of its views.
+    struct Retired { VkImage image; VkDeviceMemory memory; uint64_t serial; uint64_t presents; };
+    std::vector<Retired> retiredShared;
+    uint64_t sharedFreed = 0;
     std::array<Shared, hw_share::Slots> shared;
     uint32_t sharedGeneration = 0;
     std::array<RefCntAutoPtr<IQuery>, 8> gpuQueries; // frame durations for the overlay
@@ -2058,7 +2062,10 @@ public:
                 if (!s.tex || s.frame.width != pw || s.frame.height != ph)
                 {
                     if (s.frame.buffer) AHardwareBuffer_release(s.frame.buffer);
-                    s.frame = {}; s.tex = hw_share::createShared(device, pw, ph, s.frame.buffer);
+                    s.tex.Release();
+                    if (s.image || s.memory) retiredShared.push_back({s.image, s.memory, serial, presents});
+                    s.image = VK_NULL_HANDLE; s.memory = VK_NULL_HANDLE;
+                    s.frame = {}; s.tex = hw_share::createShared(device, pw, ph, s.frame.buffer, s.image, s.memory);
                     if (!s.tex) { sharing = false; Warn("shared frame"); return false; }
                     s.frame.width = pw; s.frame.height = ph; s.frame.slot = i; s.frame.generation = ++sharedGeneration;
                 }
@@ -2080,6 +2087,18 @@ public:
         ctx->FinishFrame();
         BeginGpuTimer();
         device->ReleaseStaleResources();
+        if (!retiredShared.empty())
+        {
+            const uint64_t done = fence->GetCompletedValue();
+            for (size_t i = 0; i < retiredShared.size();)
+                if (retiredShared[i].serial <= done && presents >= retiredShared[i].presents + 4)
+                {
+                    hw_share::destroyShared(device, retiredShared[i].image, retiredShared[i].memory);
+                    retiredShared[i] = retiredShared.back(); retiredShared.pop_back();
+                    if (++sharedFreed <= 3 || sharedFreed % 50 == 0) std::fprintf(stderr, "[mem] shared picture freed (%llu so far)%c", (unsigned long long)sharedFreed, 10);
+                }
+                else ++i;
+        }
         Pace();
         if (presents % 300 == 0)
             DropOldTextures();

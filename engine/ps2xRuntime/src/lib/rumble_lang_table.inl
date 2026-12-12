@@ -41,7 +41,7 @@
 {"Fog", "Kabut"},
 {"Car shadows", "Bayangan mobil"},
 {"Skid marks", "Bekas ban"},
-{"Dust and debris", "Debu dan serpihan"},
+{"Dust, debris and fire", "Debu, serpihan dan api"},
 {"Light glow", "Pendar cahaya"},
 {"Sun glare", "Silau matahari"},
 {"Motion blur", "Motion blur"},

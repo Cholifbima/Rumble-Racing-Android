@@ -8,6 +8,8 @@
 #include "ps2_runtime_macros.h"
 
 #include <algorithm>
+#include <string>
+std::string ps2DispatchHistory(); // ps2_runtime.cpp
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -272,6 +274,11 @@ void EeScheduler::run()
                 }
                 continue;
             }
+            // A thread reaching pc 0 with nothing to return to has run off the end of guest code (a lost return address).
+            // Say where it came from: without this the game just stops (#208 on PC, Passing Through, clock 74040).
+            if (static int told = 0; told++ < 4)
+                std::fprintf(stderr, "[ee] thread %d reached pc 0 (ra %x sp %x), stopped; trace=%s\n", running->id,
+                             getRegU32(&context, 31), getRegU32(&context, 29), ps2DispatchHistory().c_str());
             makeDormant(*running);
             advanceCop0Count(0);
             m_currentThreadId = 0;
@@ -304,6 +311,9 @@ void EeScheduler::run()
                                                 context.pc,
                                                 PS2Runtime::GuestBranchKind::DirectJump,
                                                 "EE scheduler");
+                if (static int told = 0; told++ < 4)
+                    std::fprintf(stderr, "[ee] thread %d reached pc %x with no code there (ra %x sp %x), stopped; trace=%s\n", running->id, context.pc,
+                                 getRegU32(&context, 31), getRegU32(&context, 29), ps2DispatchHistory().c_str());
                 makeDormant(*running);
                 advanceCop0Count(0);
                 m_currentThreadId = 0;

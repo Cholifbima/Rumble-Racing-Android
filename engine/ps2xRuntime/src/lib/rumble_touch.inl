@@ -371,10 +371,148 @@
     struct Skip { uint32_t at; rr_gfx::Id setting; PS2Runtime::RecompiledFunction own; };
     Skip skips[] = {{0x1ba530, rr_gfx::gShadow}, {0x1cf7d0, rr_gfx::gSkid}, {0x134890, rr_gfx::gDust}, {0x162290, rr_gfx::gGlow}, {0x1bf100, rr_gfx::gGlow},
         {0x1b6c70, rr_gfx::gGlow}, {0x1bd2e0, rr_gfx::gSun}, {0x1bd270, rr_gfx::gSun}, {0x15d200, rr_gfx::gBlur}};
+    bool skidRingsBroken(uint8_t *ram);
     template <int I> void onSkip(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == skips[I].at && !rr_gfx::get(skips[I].setting)) { ctx->pc = getRegU32(ctx, 31); return; }
+        if (skips[I].at == 0x1cf7d0 && ctx->pc == 0x1cf7d0 && skidRingsBroken(ram)) { ctx->pc = getRegU32(ctx, 31); return; }
         skips[I].own(ram, ctx, runtime);
+    }
+    // 1624A0 (out a0, radius f12, point a2) copies every non-empty cell of the track grid in a square around a point into out and
+    // returns how many, with no limit. 1CE6E0 (drawing, from 1CEC10 for each object of 16B4C0) gives it a struct with room for 80
+    // (0x140 bytes; a matrix at +140, the list pointer at +170 and its count at +174 follow). With up to 139 cells, the rest spill
+    // over those, and 1CEB00 then loops over wild memory (PC Passing Through with power-up spam: frozen at clock 67360, the count
+    // written by pc 16262C). Wrapping the original and putting back what spilled is not enough: the scheduler can stop it midway
+    // and run the rest outside the hook. So this is 1624A0 itself, from its disassembly, stopping at 80 for that caller.
+    PS2Runtime::RecompiledFunction gridGather;
+    int32_t gridCell(float value, uint32_t size)
+    {
+        // cvt.w.s truncates; the EE saturates out-of-range values. Below 0 gives 0, above size-1 gives size-1.
+        int32_t at = value >= 2147483520.0f ? INT32_MAX : value <= -2147483648.0f ? INT32_MIN : value == value ? int32_t(value) : INT32_MAX;
+        const int32_t last = int32_t(size) - 1;
+        return at < 0 ? 0 : last < at ? last : at;
+    }
+    float gridFloat(uint8_t *ram, uint32_t at) { const uint32_t bits = word(ram, at); float value; std::memcpy(&value, &bits, 4); return value; }
+    void onGridGather(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const uint32_t out = getRegU32(ctx, 4), point = getRegU32(ctx, 6), ra = getRegU32(ctx, 31);
+        float radius; std::memcpy(&radius, &ctx->f[12], 4);
+        const uint32_t grid = word(ram, word(ram, 0x1f16f0 + 0x7cc) + 0xc);
+        const uint32_t w = word(ram, grid + 0x10) & 0xffff, h = word(ram, grid + 0x10) >> 16;
+        const float dx = gridFloat(ram, point) - gridFloat(ram, grid + 0x20), dz = gridFloat(ram, point + 8) - gridFloat(ram, grid + 0x28);
+        const int32_t x1 = gridCell(dx + radius, w), z1 = gridCell(dz + radius, h), x0 = gridCell(dx - radius, w), z0 = gridCell(dz - radius, h);
+        const uint32_t cap = ra >= 0x1ce6e0 && ra < 0x1ceafc ? 0x140 / 4 : UINT32_MAX;
+        uint32_t n = 0, more = 0;
+        for (int32_t z = z0; z <= z1; ++z)
+            for (int32_t x = x0; x <= x1; ++x)
+                if (const uint32_t cell = word(ram, grid + 0x50 + (uint32_t(z) * w + uint32_t(x)) * 4))
+                {
+                    if (n < cap) put(ram, out + n++ * 4, cell);
+                    else ++more;
+                }
+        if (more)
+            if (static int told = 0; told++ < 10)
+                std::fprintf(stderr, "[grid] %u cells for room of %u at clock %u, kept %u (radius %g)%c", n + more, cap, word(ram, 0x1f22b8), n, radius, 10);
+        SET_GPR_U32(ctx, 2, n);
+        ctx->pc = ra;
+    }
+    // 1CE570 closes a drawing packet: +608 qwords are added to +610 and +574 moves on, inside one of two 160000-byte buffers at +570.
+    // 16B4C0 walks the entities listed at s6+CD4 (s1 points at the slot) and draws each one's +7C through 1CEC10.
+    PS2Runtime::RecompiledFunction drawObject;
+    // 1CEC10 (object a0, 0x25E0 bytes) writes drawing packets into the object. On PC (Passing Through, clock 68880) a draw list
+    // still held an entity whose memory 164D80 had reused for floats, so the "object" was 465D7880 and the packets landed in
+    // read-only data (vfprintf's jump table at 1E7410: jump to FF at clock 92080). Draw only objects inside game memory.
+    void onDrawObject(uint8_t *ram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t object = getRegU32(ctx, 4);
+        if (object < 0x24b010 || object + 0x25e0 > 0x1fef000 || (object & 0xf))
+        {
+            static int told = 0, skipped = 0;
+            ++skipped;
+            if (told < 4 || (skipped & (skipped - 1)) == 0)
+            {
+                ++told;
+                const uint32_t slot = getRegU32(ctx, 17), entity = slot < 0x2000000 ? word(ram, slot) : 0;
+                std::fprintf(stderr, "[draw] 1CEC10 object %x is not game memory (entity %x, slot %x), clock %u: not drawn (%d so far)%c", object, entity, slot, word(ram, 0x1f22b8), skipped, 10);
+            }
+            ctx->pc = getRegU32(ctx, 31);
+            return;
+        }
+        drawObject(ram, ctx, rt);
+    }
+    // The game's allocator (120E60) keeps its free-space boundaries in a table that 120B10 allocates once with 1201F0(0x1010):
+    // room for 1028 words. Nothing ever checks that size (the 0x403/0x302 it stores are never read). With heavy fragmentation
+    // (power-ups fired back to back) the table grew to 1921 entries on PC, ran into the arena, and the allocator then handed
+    // out blocks inside the main stack (1FEF000..1FFF000): drawing into them overwrote return addresses and the game jumped
+    // to 0 (PC Passing Through, clock 74040). Give the table 16K entries instead.
+    PS2Runtime::RecompiledFunction allocTable;
+    void onAllocTable(uint8_t *ram, R5900Context *ctx, PS2Runtime *rt)
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        if (ra >= 0x120b10 && ra < 0x120ba4 && getRegU32(ctx, 4) == 0x1010) SET_GPR_U32(ctx, 4, 0x10010);
+        allocTable(ram, ctx, rt);
+    }
+    // 1CEB00 walks the +174 entries of 0x80 bytes at +170 of the same struct (the scratchpad, 70000000: 0x80 of them fill it); 1CE6E0 stops at 0x80 of them. Anything else means
+    // the struct was overwritten: skip that frame's walk and say so, rather than loop over wild memory.
+    PS2Runtime::RecompiledFunction gridShift;
+    void onGridShift(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t s = word(ram, 0x1f16f0 - 0x3bf0), at = word(ram, s + 0x170), n = word(ram, s + 0x174);
+        if (n <= 0x80 && ((at < 0x2000000 && at + n * 0x80 <= 0x2000000) || (at >= 0x70000000 && at + n * 0x80 <= 0x70004000))) { gridShift(ram, ctx, runtime); return; }
+        if (static int told = 0; told++ < 10) std::fprintf(stderr, "[grid] list at %x+170 broken at clock %u: %x entries at %x, skipped%c", s, word(ram, 0x1f22b8), n, at, 10);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+    // Skid marks (#208): each car keeps a pool of 30 marks (0x1330 bytes each; made by 1CFD00, freed by 1CFC50; pools chained at
+    // +23FA0/+23FA4, the first at heads+0x3EC). A mark joins one of 251 shared rings heads[i] (array at *(gp-0x3BC4); next +1320,
+    // prev +1324, its head slot +132C). 1CFC50 frees a pool without taking its marks out of those rings; a pool made later in the
+    // same memory turns such a mark into a ring of its own (1CF6E0) while its neighbours still point at it, and the skid drawing
+    // 1CF7D0 then walks that ring for ever (the freeze in #207/#208). Take the pool's marks out first. PS2_SKID_FIX=0: only log.
+    PS2Runtime::RecompiledFunction skidDrop;
+    void onSkidDrop(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool off = [] { const char *v = std::getenv("PS2_SKID_FIX"); return v && *v == '0'; }();
+        const uint32_t pool = getRegU32(ctx, 4), heads = word(ram, 0x1edb2c);
+        int linked = 0;
+        for (int i = 0; i < 30; ++i)
+        {
+            const uint32_t n = pool + uint32_t(i) * 0x1330, next = word(ram, n + 0x1320), prev = word(ram, n + 0x1324), head = word(ram, n + 0x132c);
+            // A mark never used in this pool holds old bytes there: only links that agree both ways count.
+            const bool inRing = next != n && next && prev && next < 0x2000000 && prev < 0x2000000 && word(ram, next + 0x1324) == n && word(ram, prev + 0x1320) == n;
+            const bool isHead = head >= heads && head < heads + 251 * 4 && word(ram, head) == n;
+            if (!inRing && !isHead) continue;
+            ++linked;
+            if (off) continue;
+            if (isHead) put(ram, head, inRing ? next : 0);
+            if (inRing) { put(ram, prev + 0x1320, next); put(ram, next + 0x1324, prev); }
+            put(ram, n + 0x1320, n); put(ram, n + 0x1324, n);
+        }
+        if (static int told = 0; told++ < 4)
+            std::fprintf(stderr, "[skid] pool %x freed at clock %u with %d marks still in rings%s%c", pool, word(ram, 0x1f22b8), linked, off ? " (left there)" : ", taken out", 10);
+        skidDrop(ram, ctx, runtime);
+    }
+    // Before 1CF7D0 walks the rings: one that does not come back to its head would never end (#207/#208). Log it, skip the frame.
+    bool skidRingsBroken(uint8_t *ram)
+    {
+        const uint32_t heads = word(ram, 0x1edb2c);
+        if (!heads || heads >= 0x2000000) return false;
+        for (uint32_t i = 0; i < 251; ++i)
+        {
+            const uint32_t head = word(ram, heads + i * 4);
+            if (!head) continue;
+            uint32_t n = head, steps = 0;
+            do { n = word(ram, n + 0x1320); } while (n && n < 0x2000000 && n != head && ++steps < 4000);
+            if (n == head) continue;
+            if (static int told = 0; told++ < 10)
+            {
+                // where it went round: walk again and print the first nodes
+                std::string path; uint32_t m = head;
+                for (int k = 0; k < 8 && m && m < 0x2000000; ++k) { char b[64]; std::snprintf(b, sizeof b, " %x(n%x p%x h%x)", m, word(ram, m + 0x1320), word(ram, m + 0x1324), word(ram, m + 0x132c)); path += b; m = word(ram, m + 0x1320); }
+                std::fprintf(stderr, "[skid] ring %u (slot %x) does not close at clock %u, head %x, ends at %x after %u:%s%c", i, heads + i * 4, word(ram, 0x1f22b8), head, n, steps, path.c_str(), 10);
+            }
+            return true;
+        }
+        return false;
     }
     // The game lowers its own detail when a frame takes too long: 1F08CC (0 none .. 1 most) and 1F4B1C (load, 50 = easy).
     PS2Runtime::RecompiledFunction frame;
@@ -557,7 +695,7 @@
         hook(0x1bb8f0, sunGlare, onSunGlare); hook(0x17f500, powerUp, onPowerUp);
         hook(0x166480, frame, onFrame); hook(0x1b3210, pauseBox, onPauseBox); hook(0x173d30, stepStart, onStepStart); hook(0x166110, raceUpdate, onRaceUpdate);
         [&]<int... I>(std::integer_sequence<int, I...>) { (hook(skips[I].at, skips[I].own, onSkip<I>), ...); }(std::make_integer_sequence<int, int(std::size(skips))>{});
-        hook(0x1a2240, touchPopup, onTouchPopup); hook(0x1b3cd0, touchPause, onTouchPause);
+        hook(0x1cfc50, skidDrop, onSkidDrop); hook(0x1624a0, gridGather, onGridGather); hook(0x1ceb00, gridShift, onGridShift); hook(0x1cec10, drawObject, onDrawObject); hook(0x1201f0, allocTable, onAllocTable); hook(0x1a2240, touchPopup, onTouchPopup); hook(0x1b3cd0, touchPause, onTouchPause);
         return;
     }
 #if !defined(__ANDROID__)

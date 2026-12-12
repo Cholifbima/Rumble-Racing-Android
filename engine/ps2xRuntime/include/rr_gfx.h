@@ -28,7 +28,7 @@ namespace rr_gfx
         {"fog", "Fog", 2, 1, {"Off", "On"}},
         {"shadows", "Car shadows", 2, 1, {"Off", "On"}},
         {"skid_marks", "Skid marks", 2, 1, {"Off", "On"}},
-        {"dust", "Dust and debris", 2, 1, {"Off", "On"}},
+        {"dust", "Dust, debris and fire", 2, 1, {"Off", "On"}},
         {"glow", "Light glow", 2, 1, {"Off", "On"}},
         {"sun", "Sun glare", 2, 1, {"Off", "On"}},
         {"motion_blur", "Motion blur", 2, 1, {"Off", "On"}},

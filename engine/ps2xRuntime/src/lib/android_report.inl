@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "0.6";
+    static constexpr const char *kVersion = "1.0";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()

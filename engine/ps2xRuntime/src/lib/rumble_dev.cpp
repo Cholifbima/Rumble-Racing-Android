@@ -849,7 +849,8 @@ namespace
             {
                 if (const uint8_t next = takePowerUp(0); next != 0xff) { ram[car + 0x134 + k] = next; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0); continue; }
                 static constexpr uint8_t kinds[] = {0, 1, 2, 3, 5, 7, 8, 9, 10, 11}; static uint32_t turn = 0; // no Nitro: that has its own slot
-                ram[car + 0x134 + k] = kinds[(turn++ * 7 + word(ram, 0x1f22b8)) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
+                static const int only = [] { const char *v = std::getenv("PS2_TEST_KIND"); return v ? std::atoi(v) : -1; }(); // test: always this kind
+                ram[car + 0x134 + k] = only >= 0 ? uint8_t(only) : kinds[(turn++ * 7 + word(ram, 0x1f22b8)) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
             }
         static int refused = 0; bool tapped = false; // a tap the game did not take (in the air?) is tried again for 3/4 s
         int fire = -1; bool kept = false; // one kept power-up a frame; kept: one of the Nitro slot's

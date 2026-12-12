@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0
+
+- More protection against freezes in long races: the game's track grid, memory table and drawing list are kept in bounds (found with a stress test that fires a power-up ten times a second; ordinary races on PC did not hit them)
+- Memory that grew with every screen change on some phones (dma-buf, seen on Mali-G52): fixed
+- Back and Continue no longer blink on the new car screen
+- The freeze watch also sees shared pictures
+- "Dust and debris" is now "Dust, debris and fire": power-up flames (Super Traction) are particles and turn off with it
+- A little less work for the phone on every track (profile-guided build recorded on all 15 tracks, about 2% less CPU)
+- New README, with a video and screenshots recorded on a phone
+
+Tested: PC test races (a 9-lap race with no cheats, and the stress test), and the 1.0 APK on the development phone (moto g57 power): menus, settings, almost two laps of True Grits on Ultra at 60 fps, the pause menu and the layout editor. Not tested on the testers' phones yet: whether the OPPO A3x freeze (#208) and the Mali texture noise (#204) are gone.
+
 ## 0.6
 
 - **Multiplayer menu:** 2 Players on one phone (touch is player 1, a gamepad is player 2), split screen in wide format with sound. Online is coming

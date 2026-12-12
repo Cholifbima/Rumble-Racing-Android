@@ -381,18 +381,27 @@
         if (menuThumbs.size() >= 192) { rr_touch::menuFiles = true; rr_touch::menuPicture = menuPictureFor; }
         else { RUNTIME_LOG("[menu] no wide pictures beside the disc: made from the 4:3 ones" << std::endl); rr_touch::menuPicture = menuMade; }
     }
-    static int frontLast = 0; static double frontShown = 0;
+    static int frontLast = 0; static double frontShown = 0, pictureSeen = 0; static uint32_t pictureFe = 0;
     static bool frontMenu()
     {
         auto &m = rr_touch::menu; const uint32_t fe = peek<uint32_t>(0x1f28fc);
-        if (!fe || !rr_touch::fresh(m.frontTime)) { rr_touch::front = 0; return false; }
+        // #195: on the new car screen (1800) the screen number reads -1 now and then for a few frames (log [front], 12-11);
+        // each time the Back and Continue buttons waited 0.25 s again (a blink). -1 counts as between screens, and for
+        // up to 0.8 s the buttons of the picture screen last seen stay.
+        const auto keepPicture = [&] {
+            if (!pictureSeen || GetTime() - pictureSeen > 0.8 || !pictureFe) return false;
+            press.armed = false; broad = 1.10f; italic = true; pictureMenu(pictureFe, frontLast); broad = 1; italic = false; // shown only: a tap now could land on the next screen
+            publish((GetTime() < tapUntil ? tapMask : 0)); return true;
+        };
+        if (!fe || !rr_touch::fresh(m.frontTime)) { if (keepPicture()) return true; rr_touch::front = 0; return false; }
         const int id = peek<int16_t>(fe);
-        if (id == 0 || id == 1974 || id == 2000) { rr_touch::front = 1; return false; } // between screens
+        if (id == 0 || (id < 0 && !rr_touch::fresh(m.listTime) && !rr_touch::fresh(m.popupTime)) || id == 1974 || id == 2000) { if (keepPicture()) return true; rr_touch::front = 1; return false; } // between screens
         feel(); m.slider = -1;
         const bool list = rr_touch::fresh(m.listTime), popup = rr_touch::fresh(m.popupTime);
         const bool ours = list || popup || id == 100 || id == 200 || id == 300 || id == 400 || id == 500 || id == 1100;
         rr_touch::front = ours ? 2 : 1;
         if (frontLast != id) { frontLast = id; frontShown = GetTime(); press.armed = false; }
+        pictureSeen = 0;
         broad = 1.10f; italic = true;
         if (popup) popupBox();
         else if (GetTime() - frontShown > 0.25)
@@ -401,7 +410,7 @@
             else if (list && frontPage == fpCode) codeMenu();
             else if (list) listMenu(fe, id);
             else if (id == 1100) nameMenu(fe);
-            else if (!ours) pictureMenu(fe, id);
+            else if (!ours) { pictureMenu(fe, id); pictureSeen = GetTime(); pictureFe = fe; }
         }
         broad = 1; italic = false;
         if (tapMore && GetTime() > tapUntil + 0.30) { --tapMore; tapUntil = GetTime() + 0.09; }
@@ -410,7 +419,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "0.6";
+    static constexpr const char *kNotesVersion = "1.0";
     static bool notesDue()
     {
         static int due = -1;
@@ -424,13 +433,13 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"Black or striped cars on the car select screen: fixed.", "Freezes with many power-ups on the road: fixed.",
-             "Shaking cars on slow phones and with Super Speed: fixed.", "PowerVR phones (vivo and others) draw the game right.",
-             "Auto resolution: lowered by itself after a race that ran slow.", "The APK is much smaller: about 13 MB.",
+            {"Version 1.0: thank you to every tester!", "More protection against freezes in long races.",
+             "Memory that grew with every screen change: fixed.", "Back and Continue no longer blink on the car screen.",
+             "Setting renamed: Dust, debris and fire (power-up flames).", "A little less work for the phone on every track.",
              "Multiplayer menu: 2 Players on one phone; Online is coming.", "Mod Loader in the settings: coming soon."},
-            {"Mobil hitam atau belang di layar pilih mobil: diperbaiki.", "Macet saat banyak power-up di jalan: diperbaiki.",
-             "Mobil kejang di HP lambat dan saat Super Ngebut: diperbaiki.", "HP PowerVR (vivo dan lainnya) tampil benar.",
-             "Resolusi otomatis: turun sendiri setelah balapan yang tersendat.", "APK jauh lebih kecil: sekitar 13 MB.",
+            {"Versi 1.0: terima kasih untuk semua tester!", "Perlindungan lebih dari macet di balapan panjang.",
+             "Memori yang naik tiap ganti layar: diperbaiki.", "Tombol Kembali dan Lanjut tidak berkedip lagi di layar mobil.",
+             "Setelan berganti nama: Debu, serpihan dan api (api power-up).", "Beban HP sedikit lebih ringan di semua trek.",
              "Menu Mabar: 2 Pemain di satu HP; Online segera hadir.", "Mod Loader di Pengaturan: segera hadir."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};

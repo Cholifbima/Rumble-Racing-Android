@@ -4,6 +4,7 @@
 #include "runtime/gs/hw_share.h"
 #include "pace_log.h"
 #include "rr_gfx.h"
+#include "rr_touch.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
@@ -129,7 +130,7 @@ namespace android_display
             e.generation = f.generation;
         }
         int &lastSlot = shownSlot;
-        if (f.slot != lastSlot) { lastSlot = f.slot; ++shownFrames; ++newPictures; }
+        if (f.slot != lastSlot) { lastSlot = f.slot; ++shownFrames; ++newPictures; rr_touch::gameShown = rr_touch::now(); } // #194: the freeze watch saw no game picture on this path
         out = e.tex;
         return true;
     }

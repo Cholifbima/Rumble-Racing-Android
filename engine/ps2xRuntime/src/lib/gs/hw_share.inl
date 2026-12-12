@@ -44,8 +44,9 @@ bool latest(Frame &f)
     return g_current.slot >= 0;
 }
 // Allocate a shareable image and wrap it as a Diligent texture. Null on any failure.
-static RefCntAutoPtr<ITexture> createShared(IRenderDevice *device, uint32_t w, uint32_t h, AHardwareBuffer *&buffer)
+static RefCntAutoPtr<ITexture> createShared(IRenderDevice *device, uint32_t w, uint32_t h, AHardwareBuffer *&buffer, VkImage &madeImage, VkDeviceMemory &madeMemory)
 {
+    madeImage = VK_NULL_HANDLE; madeMemory = VK_NULL_HANDLE;
     RefCntAutoPtr<ITexture> texture;
     RefCntAutoPtr<IRenderDeviceVk> vk(device, IID_RenderDeviceVk);
     if (!vk) return texture;
@@ -75,9 +76,10 @@ static RefCntAutoPtr<ITexture> createShared(IRenderDevice *device, uint32_t w, u
         VkImportAndroidHardwareBufferInfoANDROID import{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &dedicated, buffer};
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, props.allocationSize, uint32_t(__builtin_ctz(props.memoryTypeBits))};
         ok = vkAllocateMemory(d, &ai, nullptr, &memory) == VK_SUCCESS && vkBindImageMemory(d, image, memory, 0) == VK_SUCCESS;
-        // The image and its memory live until exit; the size changes only a few times.
+        // Diligent does not destroy an image it did not make: destroyShared frees both once the GPU is done (#204: 11 a race leaked).
         if (ok)
         {
+            madeImage = image; madeMemory = memory;
             TextureDesc t; t.Name = "HW GS shared frame"; t.Type = RESOURCE_DIM_TEX_2D; t.Width = w; t.Height = h;
             t.Format = TEX_FORMAT_RGBA8_UNORM; t.Usage = USAGE_DEFAULT; t.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
             vk->CreateTextureFromVulkanImage(image, t, RESOURCE_STATE_UNDEFINED, &texture);
@@ -86,6 +88,20 @@ static RefCntAutoPtr<ITexture> createShared(IRenderDevice *device, uint32_t w, u
     }
     if (!texture) { AHardwareBuffer_release(buffer); buffer = nullptr; }
     return texture;
+}
+// Free an image createShared made, and the memory that holds its shared buffer. Only after the GPU stopped using it.
+static void destroyShared(IRenderDevice *device, VkImage image, VkDeviceMemory memory)
+{
+    RefCntAutoPtr<IRenderDeviceVk> vk(device, IID_RenderDeviceVk);
+    if (!vk) return;
+    const VkDevice d = vk->GetVkDevice();
+    static void *lib = dlopen("libvulkan.so", RTLD_NOW);
+    const auto proc = lib ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(lib, "vkGetDeviceProcAddr")) : nullptr;
+    if (!proc) return;
+    static const auto destroyImage = reinterpret_cast<PFN_vkDestroyImage>(proc(d, "vkDestroyImage"));
+    static const auto freeMemory = reinterpret_cast<PFN_vkFreeMemory>(proc(d, "vkFreeMemory"));
+    if (image && destroyImage) destroyImage(d, image, nullptr);
+    if (memory && freeMemory) freeMemory(d, memory, nullptr);
 }
 // Hand a finished picture to the display's GL. Adreno shows it without this; the Vulkan rules want it,
 // and compressed pictures on Mali or PowerVR may need it. The next copy starts from discarded contents.

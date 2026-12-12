@@ -1,28 +1,76 @@
-# Rumble Racing for Android
+<p align="center">
+  <img src="media/banner.png" alt="Rumble Racing for Android" width="100%">
+</p>
 
-A fan-made native Android port of **Rumble Racing** (PlayStation 2, 2001, USA release SLUS-20174), made by static recompilation. It is not an emulator: the game's own program is translated to C++ ahead of time, compiled for ARM64, and run on a small PS2 runtime with a Vulkan renderer.
+<p align="center">
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/Cholifbima/Rumble-Racing-Android?label=download&color=ff7a1a&style=for-the-badge" alt="Download"></a>
+  <a href="../../releases"><img src="https://img.shields.io/github/downloads/Cholifbima/Rumble-Racing-Android/total?color=2ea043&style=for-the-badge" alt="Downloads"></a>
+  <img src="https://img.shields.io/badge/Android-10%2B-3ddc84?style=for-the-badge&logo=android&logoColor=white" alt="Android 10+">
+  <img src="https://img.shields.io/badge/Vulkan-ARM64-ac162c?style=for-the-badge&logo=vulkan&logoColor=white" alt="Vulkan, ARM64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge" alt="GPL-3.0"></a>
+</p>
 
-**Status: 0.6.** [Download](../../releases) · [How to play](docs/PLAYING.md) · [Bahasa Indonesia](#bahasa-indonesia)
+<p align="center">
+  Rumble Racing (PS2, 2001) as a native Android app. The game's program is recompiled to ARM64 ahead of time and drawn with Vulkan; it does not run in an emulator.
+</p>
 
-> This project contains no game data. You need your own copy of the game. It is not affiliated with or endorsed by Electronic Arts. Rumble Racing and its content belong to their owners.
+<p align="center">
+  <a href="../../releases/latest"><b>Download 1.0</b></a> ·
+  <a href="docs/PLAYING.md"><b>How to play</b></a> ·
+  <a href="#tested-phones"><b>Tested phones</b></a> ·
+  <a href="#bahasa-indonesia"><b>Bahasa Indonesia</b></a>
+</p>
 
-## What works
+> This project contains **no game data**. You need your own copy of the USA disc (SLUS-20174). It is a fan project, not affiliated with or endorsed by Electronic Arts. Rumble Racing and its content belong to their owners.
 
-- Every track, at about 60 fps on most tested phones (see the table below), 90/120 fps where the screen allows
-- Widescreen races and menus, and higher resolution than the PS2
-- Touch controls with a layout editor, tilt (gyro) steering, and gamepads with remappable buttons
-- Autosave, save slots, and import of PS2 saves
-- English and Indonesian
-- 2 Players on one phone: touch for player 1, a gamepad for player 2
-- Auto resolution, and a check for new versions on GitHub (both can be turned off)
-- Optional bug reports, off by default ([what they contain](PRIVACY.md))
+---
 
-## What does not, or is untested
+## Watch
 
-- 2 Players with a real gamepad (tested with a simulated player 2 only); Online play
-- Some PowerVR phones (OPPO with GE8320) still stop or run out of memory; Xclipse (Samsung Exynos) is untested
-- Mods: the Mod Loader is planned
-- See [CHANGELOG](CHANGELOG.md) for what was and was not tested in each version
+<p align="center">
+  <a href="https://github.com/Cholifbima/Rumble-Racing-Android/releases/download/v1.0/rumble-racing-android.mp4">
+    <img src="media/preview.webp" width="100%" alt="Rumble Racing running on an Android phone">
+  </a>
+</p>
+
+<p align="center"><sub>Recorded on the phone itself. Click for the full video (47 seconds).</sub></p>
+
+## Screenshots
+
+<p align="center">
+  <img src="media/race-1.jpg" width="32%" alt="Three cars drifting through a turn on True Grits">
+  <img src="media/race-2.jpg" width="32%" alt="A power-up glowing on the car">
+  <img src="media/race-3.jpg" width="32%" alt="Racing through town">
+</p>
+<p align="center">
+  <img src="media/layout-editor.jpg" width="48%" alt="The touch layout editor">
+  <img src="media/settings.jpg" width="48%" alt="Display settings">
+</p>
+
+<p align="center"><sub>Captured on a moto g57 power (Adreno 710): Ultra preset, 2048 x 1344, 60 fps.</sub></p>
+
+## Features
+
+**The game.** Every track and car of the PS2 game. About 60 fps on most tested phones, and 90 or 120 fps where the screen allows it. Widescreen races and menus, rendered at up to 2560 x 1792 (the PS2 draws 512 x 448). Autosave, save slots, and import of your PS2 saves.
+
+**Touch controls.** The whole game plays on the touchscreen, no gamepad needed. Every button can be moved and resized. You can slide between gas, brake and drift, use a PS2 style stick, or turn on auto gas and auto steer. Gyro steering has five sensitivities.
+
+**Gamepads.** Any button can be remapped, with a picture of the pad and a calibration screen. Two players can race on one phone: touch for player 1, a gamepad for player 2.
+
+**Settings.** Presets from Very low to Ultra, and each effect can be turned on or off on its own. Auto resolution lowers the resolution after a race that ran slow. There are cheats (endless power-ups, super speed, fast stunts), and the menus are in English or Indonesian.
+
+**Setup.** Choose your own `.bin` or `.iso` on screen, then compress it to about 310 MB or keep it plain for a faster setup. The APK is about 13 MB.
+
+**Bug reports.** Optional and off by default. A report sends a picture and a log ([what they contain](PRIVACY.md)). Most fixes in this project came from them.
+
+## Quick start
+
+1. Download the APK from [Releases](../../releases/latest) and install it.
+2. Open it once and allow **All files access**. The game keeps its files in the `RumbleRacing` folder of your phone's storage.
+3. Put your own `.bin` or `.iso` in `RumbleRacing` or `Download`, then choose it on the game's screen.
+4. Choose **Compress** (about 310 MB, a few minutes) or **Plain** (about 520 MB, faster). Afterwards the disc image can be deleted.
+
+**Requirements:** Android 10 or newer, a 64-bit ARM phone with Vulkan, and about 1 GB free during setup. More in [PLAYING](docs/PLAYING.md).
 
 ## Tested phones
 
@@ -45,21 +93,68 @@ From bug reports sent by testers (races only, frames per second; the target is 6
 | Samsung SM-A075F | Mali-G57 MC2 | 1 | 60 | 100% |
 | OPPO CPH2641 | Adreno 610 | 2 | 59 | 100% |
 
-## Plans
+**Known issues:** some PowerVR phones (OPPO with GE8320) can still stop or run out of memory; Xclipse (Samsung Exynos) is untested; 2 Players was tested with a simulated player 2 only. Each version's tested and untested parts are in the [CHANGELOG](CHANGELOG.md).
 
-Online play, a Mod Loader for cars, tracks and looks, and more phones. Ideas and reports are welcome in [Issues](../../issues).
+## By the numbers
 
-## Requirements
+**All of the game's main program runs as native code.** None of the main CPU's code is emulated or interpreted; only some small vector unit programs still go through an interpreter. The same translated program is built for ARM64 (Android) and x86-64 (the PC build we test on).
 
-Android 10 or newer, a 64-bit ARM phone with Vulkan, about 1 GB free during setup, and an image (`.bin` or `.iso`) of your own USA disc.
+| The game's program | |
+|---|---|
+| Functions | 2,312 (852 KB of MIPS code) |
+| Translated to C++ and compiled native | 2,148 (93%) |
+| Replaced by native runtime code (PS2 libraries: kernel, video decoder, pad, disc, memory card) | 164 (7%) |
+| Interpreted at run time | 0 |
+| Game functions patched or rewritten by hand | about 53 |
+| Vector unit programs rewritten as native code | 7 (the rest run in a VU interpreter) |
+| Functions understood and named so far | 140 |
 
-## Documentation
+Where the code is, by part of the game (names are ours; the game ships without symbols):
+
+| Part | Functions | Size | Share |
+|---|---:|---:|---:|
+| Game code not sorted yet (A) | 418 | 232,532 B | 26.7% |
+| Game code not sorted yet (B) | 221 | 109,704 B | 12.6% |
+| Front end and menus | 88 | 102,480 B | 11.7% |
+| Rendering | 265 | 101,664 B | 11.7% |
+| C library and math | 133 | 45,596 B | 5.2% |
+| Loading and movies | 27 | 34,916 B | 4.0% |
+| HUD and results | 48 | 29,252 B | 3.4% |
+| MPEG video (IPU) | 128 | 28,428 B | 3.3% |
+| Kernel and IOP link | 275 | 21,620 B | 2.5% |
+| Other game code (resources, audio, saves, ...) | 560 | 126,804 B | 14.5% |
+| Other PS2 libraries (memory card, disc, graphics, pad) | 149 | 39,504 B | 4.5% |
+
+Memory of the PS2's main CPU (32 MB), read from the program and its start-up code:
+
+| Start | End | Contents |
+|---|---|---|
+| `0x00100000` | `0x001D7BB8` | Code (entry `0x00100008`, main `0x00121620`) |
+| `0x001D7BB8` | `0x001EEF80` | Data and constants (GP `0x001F16F0`) |
+| `0x001EEF80` | `0x0024B010` | Zeroed data |
+| `0x0024B010` | top | Heap, then a 64 KB stack |
+
+A few addresses found while porting, each checked in the running game:
+
+| Address | Meaning |
+|---|---|
+| `0x1F2280` | The racers, 8 pointers (count at `0x1F2270`) |
+| `0x1F22B8` | Race clock, 1200 ticks per second |
+| `0x1F22B4` | Race step per frame (20 = 1/60 s) |
+| `0x1F2170` | Starting grid, 8 entries |
+| `0x228875` | Difficulty: 0 Forgiving, 1 Intense, 2 No Mercy |
+| `0x2288B0` | Track and its variant |
+| racer + `0x134` | Power-ups held |
+
+## How it works
+
+The PS2's MIPS program is translated to C++ ahead of time and compiled for ARM64, then runs on a small PS2 runtime: the Emotion Engine's threads and system calls, the vector units, and a Graphics Synthesizer drawn with Vulkan. Touch controls, menus and settings are written for the phone around the game's own code. The full story, with the numbers and the mistakes, is in the documentation:
 
 | | |
 |---|---|
 | [PLAYING](docs/PLAYING.md) | Install, set up, control, report problems |
 | [HOW_IT_WORKS](docs/HOW_IT_WORKS.md) | From PS2 program to Android app |
-| [JOURNAL](docs/JOURNAL.md) | The road from a black window to 60 fps, with the numbers and the mistakes |
+| [JOURNAL](docs/JOURNAL.md) | The road from a black window to 60 fps |
 | [REVERSE_ENGINEERING](docs/REVERSE_ENGINEERING.md) | Methods, and what we know of the game's code and memory |
 | [ASSET_FORMATS](docs/ASSET_FORMATS.md) | The disc's files |
 | [BUILDING](docs/BUILDING.md) | What is in this repository and how it is built |
@@ -67,23 +162,27 @@ Android 10 or newer, a 64-bit ARM phone with Vulkan, about 1 GB free during setu
 
 ## Credits
 
-Port by **PotatoRecomp / Yanpei (Cholifbima)**. It stands on [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [PS2RecompAIWorkflow](https://github.com/Ehren1337/PS2RecompAIWorkflow). All credits: [NOTICE](NOTICE.md). Much of the work was done with an AI assistant (Claude).
+Port by **PotatoRecomp / Yanpei (Cholifbima)**. It stands on [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [PS2RecompAIWorkflow](https://github.com/Ehren1337/PS2RecompAIWorkflow). All credits: [NOTICE](NOTICE.md). Much of the work was done with an AI assistant (Claude). Thank you to every tester who sent a report.
 
-If you enjoy it: [support on Sociabuzz](https://sociabuzz.com/cholif28).
+If you enjoy it: [support on Sociabuzz](https://sociabuzz.com/cholif28). The port is free: if someone sold it to you, that is misuse.
 
 ## License
 
 The code here is [GPL-3.0](LICENSE), like PS2Recomp. That covers our code only, not the game.
 
+---
+
 ## Bahasa Indonesia
 
-Port Android native Rumble Racing (PS2, versi USA) buatan penggemar, bukan emulator dan bukan produk resmi EA. **Data game tidak disertakan:** pakai salinan game milikmu sendiri. Kami tidak mendukung pembajakan.
+Port Android native **Rumble Racing** (PS2, versi USA) buatan penggemar. Bukan emulator dan bukan produk resmi EA. **Data game tidak disertakan:** pakai salinan game milikmu sendiri. Kami tidak mendukung pembajakan.
 
-1. Pasang APK dari halaman [Releases](../../releases), lalu buka sekali.
-2. Izinkan "Akses semua file" saat diminta. Game menyimpan filenya di folder `RumbleRacing` di penyimpanan internal, supaya bisa kamu lihat.
+Video, gambar dan angka lengkap ada di bagian atas (bahasa Inggris).
+
+**Fitur utama:** semua trek dan mobil, 60 fps di kebanyakan HP (90/120 fps kalau layarnya mendukung), layar lebar, **kontrol layar sentuh penuh** dengan editor tata letak, setir gyro, gamepad, **Mabar** 2 pemain di satu HP, cheat, setelan grafis dari paling ringan sampai Ultra, resolusi otomatis, dan bahasa Indonesia.
+
+1. Pasang APK dari halaman [Releases](../../releases/latest), lalu buka sekali.
+2. Izinkan "Akses semua file" saat diminta. Game menyimpan filenya di folder `RumbleRacing` di penyimpanan internal.
 3. Taruh file `.bin` atau `.iso` game milikmu di folder `RumbleRacing` atau `Download`, lalu pilih di layar game.
 4. Pilih **Kompres** (sekitar 310 MB, beberapa menit) atau **Biasa** (sekitar 520 MB, lebih cepat). Setelah selesai, file disk boleh dihapus.
-
-Baru di 0.6: menu **Mabar** (2 pemain di satu HP: sentuh = pemain 1, gamepad = pemain 2), **Resolusi otomatis**, dan **Cek versi baru** yang memberi tahu di menu utama bila ada rilis baru di GitHub.
 
 Menemukan bug? Nyalakan **Laporan bug** di Pengaturan, lalu tekan ikon kecil di atas layar. Selama menyala, crash dan force close juga dilaporkan otomatis.
