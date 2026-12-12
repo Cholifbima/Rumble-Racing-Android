@@ -1375,6 +1375,7 @@ namespace
                 std::memcpy(ram + physics + (mode == 0 ? 0x40 : 0x3c), &amount, 4);
                 steering /= maximum;
                 std::memcpy(ram + physics + 0x38, &steering, 4);
+                rr_touch::aiSteer = steering; rr_touch::aiAmount = amount; rr_touch::aiMode = mode; rr_touch::aiClock = word(ram, 0x1f22b8);
                 restore(); ++state->decisions;
                 if (state->decisions == 1 || state->decisions % 600 == 0)
                     RUNTIME_LOG("[Rumble dev AI] decisions=" << state->decisions << " clock=" << word(ram, 0x1f22b8));

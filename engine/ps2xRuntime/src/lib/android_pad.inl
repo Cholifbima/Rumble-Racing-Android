@@ -191,7 +191,15 @@
         std::fill(std::begin(padNow), std::end(padNow), 0.0f);
         // Two players (0x1f21d0 = players): the last pad is player 2 (port 1), in the menus and the race; player 1 keeps the
         // touch screen and the other pads. With one pad: touch = player 1, pad = player 2.
-        const bool two = peek<uint32_t>(0x1f21d0) == 2 && !pads.empty();
+        // 0x1F21D0 is 2 only from the race on: on the car screens before it, 2 Players picked in the Multiplayer page says so
+        // (#227: there every pad was player 1's). Not on the main menu (screen 100), which also ends it, as does a 1-player race.
+        const uint32_t feTwo = peek<uint32_t>(0x1f28fc); const int screenTwo = feTwo >= 0x100000 && feTwo < 0x1fff000 ? peek<int16_t>(feTwo) : -1;
+        if (static bool left = false; rr_touch::twoChosen)
+        {
+            if (screenTwo >= 0 && screenTwo != 100) left = true;
+            if ((left && screenTwo == 100) || (g.racing && peek<uint32_t>(0x1f21d0) == 1)) { rr_touch::twoChosen = false; left = false; }
+        }
+        const bool two = (peek<uint32_t>(0x1f21d0) == 2 || (rr_touch::twoChosen && !g.racing && screenTwo >= 0 && screenTwo != 100)) && !pads.empty();
         const size_t second2 = pads.size() > 1 ? 1 : 0;
         for (size_t i = 0; i < pads.size(); ++i) if (!two || i != second2) padRead(pads[i], padNow);
         if (static bool told = false; two != told) { told = two; RUNTIME_LOG("[pad] two players: " << (two ? "pad " + std::to_string(second2) + " is player 2" : std::string("off")) << " (" << pads.size() << " pads, racing " << g.racing << ")" << std::endl); }
@@ -213,6 +221,7 @@
             float v[bAll]{}; uint32_t mask = 0; padRead(pads[second2], v);
             static constexpr struct { int action, slot; } jobs[] = {{aGas, 3}, {aDrift, 4}, {aBrake, 5}, {aReset, 6}, {aSkill1, 7}, {aSkill2, 8}, {aRear, 9}, {aStunt, 10}, {aCamera, 11}, {aHorn, 0}};
             for (const auto &j : jobs) if (padDoes(v, j.action)) mask |= g.masks[j.slot];
+            if (!padStickJobs() && v[bRY] > 0.5f) mask |= g.masks[5]; // right stick down brakes, as up gives gas
             if (padDoes(v, aPause)) mask |= 0x800;
             second = uint64_t(mask & 0xffff) | uint64_t(wheel(padSteer(v))) << 16 | uint64_t(axis(v[bLY])) << 24 | 0x80ull << 32 | uint64_t(padStickJobs() || v[bRY] == 0 ? 0x80 : axis(v[bRY])) << 40;
         }

@@ -162,7 +162,25 @@ The PS2's MIPS program is translated to C++ ahead of time and compiled for ARM64
 
 ## Credits
 
-Port by **PotatoRecomp / Yanpei (Cholifbima)**. It stands on [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [PS2RecompAIWorkflow](https://github.com/Ehren1337/PS2RecompAIWorkflow). All credits: [NOTICE](NOTICE.md). Much of the work was done with an AI assistant (Claude). Thank you to every tester who sent a report.
+Port by **PotatoRecomp / Yanpei (Cholifbima)**. Much of the work was done with an AI assistant (Claude). Thank you to every tester who sent a report.
+
+**Built on**
+
+| Project | By | What we took |
+|---|---|---|
+| [PS2Recomp](https://github.com/ran-j/PS2Recomp) | ran-j and contributors | The recompiler and runtime that turn the PS2 program into C++ |
+| [PS2RecompAIWorkflow](https://github.com/Ehren1337/PS2RecompAIWorkflow) | Ehren1337 | The Rumble Racing PC port on PS2Recomp: its game patches and Ghidra scripts were our starting point |
+
+**Reverse engineering we learned from** (read for knowledge, no code taken)
+
+| Project | By | What it taught us |
+|---|---|---|
+| [rumble-racing-re](https://github.com/mattbruv/rumble-racing-re) and [write-up](https://mattbruv.github.io/rumble-racing-re/) | mattbruv | Disc file formats: textures and models |
+| [rumble-racing-ps2-decomp](https://github.com/ChrisCoy/rumble-racing-ps2-decomp) | ChrisCoy | Decompilation of the same USA program, with function names |
+| [Rumble-Racing-PS-2-Modding](https://github.com/RenoAlFareza/Rumble-Racing-PS-2-Modding) | RenoAlFareza | Format notes from modding the PAL release |
+| [downhill-revived](https://github.com/skuza-oss/downhill-revived) | skuza-oss | Notes on PS2 graphics on phone GPUs |
+
+Libraries and licenses: [NOTICE](NOTICE.md).
 
 If you enjoy it: [support on Sociabuzz](https://sociabuzz.com/cholif28). The port is free: if someone sold it to you, that is misuse.
 

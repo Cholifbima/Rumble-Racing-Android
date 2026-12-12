@@ -596,7 +596,7 @@
             pick(gPedalSlide, "A thumb slides between gas, brake and drift without lifting.");
             break;
         case spMabar: title = indo() ? "Mabar" : "Multiplayer"; // the main menu's 2 Players row opens it
-            rows.push_back({indo() ? "2 Pemain" : "2 Players", "", "One phone, split screen: the touch screen and a gamepad.", 0, [](int) { if (mabarLeave == 0) { mabarLeave = GetTime(); ask(1, 1, 0x40); } press.armed = false; }});
+            rows.push_back({indo() ? "2 Pemain" : "2 Players", "", "One phone, split screen: the touch screen and a gamepad.", 0, [](int) { if (mabarLeave == 0) { mabarLeave = GetTime(); rr_touch::twoChosen = true; ask(1, 1, 0x40); } press.armed = false; }});
             page("Online", "Race other players over the internet. Coming soon.", spOnline);
             break;
         case spOnline: title = "Online"; break;  // not made yet: the page says so

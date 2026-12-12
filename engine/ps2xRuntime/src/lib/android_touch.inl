@@ -633,7 +633,7 @@ namespace android_touch
             {
                 const bool on = padDoes(padNow, a), hit = on && !was[a]; was[a] = on;
                 if (a == aGas && on) { down[kGas] = true; race.gasLock = race.parked = false; }
-                if (a == aBrake && on) down[kBrake] = true;
+                if (a == aBrake && (on || (!padStickJobs() && padNow[bRY] > 0.5f))) down[kBrake] = true; // right stick down brakes, as up gives gas
                 if (a == aDrift && on) down[kDrift] = true;
                 if (a == aHorn && on) down[kHorn] = true;
                 if (hit && a == aPause) race.pulse[kPause] = t + 0.12;
@@ -824,6 +824,18 @@ namespace android_touch
                 DrawRing(c, r * 0.90f, r, 0, 360, 64, dim(i == chosen ? Color{255, 212, 0, 255} : Color{12, 14, 20, 150}));
                 show(skillPicture(rr_touch::keptAt(list, i)), {}, c.x, c.y, size * 0.84f, 0, 255);
             }
+        }
+        // PS2_SHOW_AI_INPUT=1 (rumble.cfg, filming only): the buttons light up with what the game's own AI drives (PS2_RUMBLE_DEV_AI).
+        // After publish(): only the picture changes, not what reaches the game.
+        static const bool showAi = [] { const char *v = std::getenv("PS2_SHOW_AI_INPUT"); return v && *v == '1'; }();
+        if (showAi && g.racing && peek<uint32_t>(0x1f22b8) - rr_touch::aiClock.load() < 240)
+        {
+            const int m = rr_touch::aiMode;
+            lx = std::clamp(rr_touch::aiSteer.load(), -1.0f, 1.0f); if (std::abs(lx) < 0.12f) lx = 0;
+            down[kGas] = m == 0 && rr_touch::aiAmount > 0.05f; down[kBrake] = m == 1; down[kDrift] = m == 2; down[kStunt] = race.air;
+            static uint8_t was[2] = {0xff, 0xff}; static double used[2] = {-10, -10};
+            for (int i = 0; i < 2; ++i) { if (was[i] != 0xff && g.held[i] == 0xff) used[i] = t; was[i] = g.held[i]; }
+            down[kSkill1] = t - used[0] < 0.3; down[kSkill2] = t - used[1] < 0.3;
         }
         const float turn = stunt ? 0 : lx;
         fade = pad.a;

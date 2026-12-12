@@ -9,6 +9,8 @@
 - "Dust and debris" is now "Dust, debris and fire": power-up flames (Super Traction) are particles and turn off with it
 - A little less work for the phone on every track (profile-guided build recorded on all 15 tracks, about 2% less CPU)
 - New README, with a video and screenshots recorded on a phone
+- 2 Players: the gamepad now picks player 2's car too (before, on the car screen every gamepad was player 1's; report #227)
+- Gamepad: the right stick down now brakes, as up gives gas
 
 Tested: PC test races (a 9-lap race with no cheats, and the stress test), and the 1.0 APK on the development phone (moto g57 power): menus, settings, almost two laps of True Grits on Ultra at 60 fps, the pause menu and the layout editor. Not tested on the testers' phones yet: whether the OPPO A3x freeze (#208) and the Mali texture noise (#204) are gone.
 

@@ -49,6 +49,9 @@ namespace rr_touch
     inline std::atomic<uint64_t> kept{0}; inline std::atomic<int> keptUse{0};
     inline int keptCount(uint64_t v) { return int(v & 15); }
     inline uint8_t keptAt(uint64_t v, int i) { return uint8_t(v >> (4 + 4 * i) & 15); }
+    // PS2_SHOW_AI_INPUT=1 with PS2_RUMBLE_DEV_AI (filming only): what the game's own AI drives, so the buttons light up with it.
+    inline std::atomic<float> aiSteer{0}, aiAmount{0}; inline std::atomic<int> aiMode{-1}; inline std::atomic<uint32_t> aiClock{0};
+    inline std::atomic<bool> twoChosen{false}; // 2 Players picked in the Multiplayer page: the gamepad is player 2 from the car screen on
     inline std::atomic<int> nitros{0}; inline std::atomic<bool> nitroSlot{false}; // Nitros kept in the Nitro slot (picked up); the slot shown (touch controls)
     inline std::atomic<int> front{0}; // the menus: 0 none, 1 shown over the whole screen, 2 and drawn by us
     // The player's wide versions of the menu pictures (files/menu, made by tools/widebg.py): finds the one for a decoded texture.
