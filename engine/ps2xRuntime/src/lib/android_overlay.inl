@@ -1,5 +1,5 @@
 // local: on-screen performance readout (Android); included by ps2_runtime.cpp after android_display.inl.
-// Tap the top left corner: full -> FPS only -> off. PS2_OVERLAY=0/1/2 sets the starting mode.
+// Off, FPS only or full: the FPS counter setting (android_touch.inl); PS2_OVERLAY=0/1/2 sets the starting mode.
 #if defined(__ANDROID__)
 namespace android_overlay
 {
@@ -34,6 +34,10 @@ namespace android_overlay
     }
 
     static std::atomic<int> mode{-1};
+    // The full panel: where the player dragged it (top left corner, parts of the screen; below 0 = its usual place), kept in
+    // layout.cfg. box: where it was last drawn, empty when it is not on the screen. Window thread only.
+    static float panelX = -1, panelY = -1;
+    static Rectangle box{};
     static std::mutex linesMutex; // the readings come from a thread: sysfs can be slow
     static std::vector<std::string> shownLines;
     static std::string shownFps = "FPS --";
@@ -108,14 +112,9 @@ namespace android_overlay
     static void draw()
     {
         if (mode < 0) { const char *v = std::getenv("PS2_OVERLAY"); mode = v && *v >= '0' && *v <= '2' ? *v - '0' : 1; }
-        static bool held = false;
-        const bool touching = GetTouchPointCount() > 0;
-        if (touching && !held)
-        {
-            const Vector2 p = GetTouchPosition(0);
-            if (p.x < GetScreenHeight() * 0.16f && p.y < GetScreenHeight() * 0.07f) { mode = (mode + 2) % 3; } // the top left corner, away from the bug report button
-        }
-        held = touching;
+        // Only the setting turns it on or off. A tap in the top left corner used to step through the modes, and a stray thumb there
+        // brought up the full panel with the counter set to off (a player, 2026-12-12).
+        box = {};
         hw_share::wantGpu.store(mode == 2, std::memory_order_relaxed);
         static bool started = false;
         if (!started)
@@ -146,8 +145,11 @@ namespace android_overlay
             return;
         }
         constexpr int size = 30, gap = 38;
-        const int x = 24, width = 388, top = 310;
-        DrawRectangle(x - 16, top, width, gap * int(1 + lines.size()) + 20, Color{0, 0, 0, 150});
+        const int width = 388, high = gap * int(1 + lines.size()) + 20;
+        const int left = panelX < 0 ? 8 : std::clamp(int(panelX * GetScreenWidth()), 0, std::max(GetScreenWidth() - width, 0));
+        const int top = panelY < 0 ? 310 : std::clamp(int(panelY * GetScreenHeight()), 0, std::max(GetScreenHeight() - high, 0)), x = left + 16;
+        box = {float(left), float(top), float(width), float(high)};
+        DrawRectangleRec(box, Color{0, 0, 0, 150});
         DrawText(fps.c_str(), x, top + 12, size, Color{120, 255, 140, 255});
         for (size_t i = 0; i < lines.size(); ++i) DrawText(lines[i].c_str(), x, top + 12 + gap * int(i + 1), size, RAYWHITE);
     }

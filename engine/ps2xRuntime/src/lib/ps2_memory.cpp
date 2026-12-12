@@ -12,6 +12,32 @@
 #include <string>
 #include <vector>
 #include <type_traits>
+#include <mutex>
+
+// local: where in the RAM each part of the last 3D lists came from, so a "[vif] rubbish" line can name the address (#260, #317, #355).
+namespace vif_trace
+{
+    struct Tag { uint32_t stream, at, to; uint16_t qwc, id; };
+    struct List { uint32_t bytes = 0; std::vector<Tag> tags; };
+    static List last[4]; static unsigned next = 0; static std::mutex guard;
+}
+std::string rumbleVifSource(uint32_t bytes, uint32_t at)
+{
+    std::lock_guard lock(vif_trace::guard);
+    for (unsigned k = 0; k < 4; ++k)
+    {
+        const auto &l = vif_trace::last[(vif_trace::next + 3 - k) % 4];
+        if (l.bytes != bytes || l.tags.empty()) continue;
+        size_t i = 0; while (i + 1 < l.tags.size() && l.tags[i + 1].stream <= at) ++i;
+        std::string s; char t[96];
+        for (size_t j = i > 2 ? i - 2 : 0; j <= i + 1 && j < l.tags.size(); ++j)
+        {
+            const auto &g = l.tags[j]; std::snprintf(t, sizeof t, "%s tag %x id %u qwc %x data %x at %u", j == i ? " >>" : "", g.at, g.id, g.qwc, g.id == 0 || g.id == 3 || g.id == 4 ? g.to : g.at + 16u, g.stream); s += t;
+        }
+        return s;
+    }
+    return " source not known";
+}
 
 namespace
 {
@@ -1452,6 +1478,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         }
                     };
 
+                    const bool traced = channelBase == 0x10009000u; static std::vector<vif_trace::Tag> trace; if (traced) trace.clear();
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
                     const bool transferVifTag = (chcr & (1u << 6)) != 0u &&
@@ -1513,6 +1540,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             }
                         };
                         const size_t streamBegin = chainBytes;
+                        if (traced) trace.push_back({uint32_t(streamBegin), physTag, addr, uint16_t(tagQwc), uint16_t(id)});
 
                         // CNT/END payload follows its tag. In canonical RAM
                         // with no wrap, the checked tag span already supplies
@@ -1667,6 +1695,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         most = tagsProcessed + 512;
                         std::fprintf(stderr, "[dma] chain of %d tags%c", tagsProcessed, 10);
                     }
+                    if (traced && trace.size() > 60) { std::lock_guard lock(vif_trace::guard); auto &to = vif_trace::last[vif_trace::next++ % 4]; to.bytes = uint32_t(chainBytes); to.tags.swap(trace); }
                     chainBuf.resize(chainBytes);
                     if (!chainBuf.empty())
                     {

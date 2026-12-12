@@ -1,3 +1,4 @@
+#include "rr_touch.h"
 #include "Common.h"
 #include "CD.h"
 #include "rr_lang.h"
@@ -667,6 +668,7 @@ namespace ps2_stubs
 
         g_cdStreamingLbn = resolvedEntry.baseLbn;
         g_cdStreamingEndLbn = resolvedEntry.baseLbn + resolvedEntry.sectors;
+        if (path.find(".FLM") != std::string::npos) rr_touch::filmOpened = rr_touch::now(); // local: a film comes next
         if (shouldTrace)
         {
             RUNTIME_LOG("[sceCdSearchFile:ok] path=\"" << sanitizeForLog(path)

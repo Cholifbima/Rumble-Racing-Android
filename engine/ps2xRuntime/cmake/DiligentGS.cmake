@@ -14,6 +14,15 @@ function(ps2x_add_diligent_gs)
     if(NOT diligentcore_POPULATED)
         FetchContent_Populate(diligentcore)
     endif()
+    # One fence the driver loses (PowerVR GE8320) must not stop all memory from being given back. Applied once.
+    set(fences "${CMAKE_CURRENT_SOURCE_DIR}/cmake/diligent-lost-fences.patch")
+    find_package(Git REQUIRED)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace --reverse --check "${fences}"
+        WORKING_DIRECTORY "${diligentcore_SOURCE_DIR}" RESULT_VARIABLE missing OUTPUT_QUIET ERROR_QUIET)
+    if(missing)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace "${fences}"
+            WORKING_DIRECTORY "${diligentcore_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
     add_subdirectory("${diligentcore_SOURCE_DIR}" "${diligentcore_BINARY_DIR}" EXCLUDE_FROM_ALL)
     add_library(ps2_gs_gpu STATIC src/lib/gs/gs_diligent_device.cpp)
     target_include_directories(ps2_gs_gpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

@@ -405,6 +405,8 @@
             }
         }
         for (uint32_t r = H; r < outH; ++r) std::copy_n(&out[size_t(H - 1) * W], W, &out[size_t(r) * W]);
+        if (static const int slow = [] { const char *v = std::getenv("PS2_TEST_WIDE_MS"); return v ? std::atoi(v) : 0; }(); slow) std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, slow - int((GetTime() - now) * 1000)))); // a test: a slow phone
+        for (double &t : fresh) t += GetTime() - now; // the time spent here is not time between pictures
         kept.push_back({key, h, outH, out}); if (kept.size() > 4) kept.erase(kept.begin());
         RUNTIME_LOG("[menu] wide picture made here in " << int((GetTime() - now) * 1000) << " ms" << std::endl);
         return true;
@@ -412,7 +414,7 @@
     static void findMenuPictures()
     {
         if (rr_gfx::smallRam()) { RUNTIME_LOG("[menu] small RAM: 4:3 menu pictures" << std::endl); return; } // a wide picture is about 6 MB
-        menuThumbs = readFile((menuDir() + "index.bin").c_str(), 1u << 16);
+        if (!std::getenv("PS2_TEST_WIDE_MS")) menuThumbs = readFile((menuDir() + "index.bin").c_str(), 1u << 16);
         if (menuThumbs.size() >= 192) { rr_touch::menuFiles = true; rr_touch::menuPicture = menuPictureFor; }
         else { RUNTIME_LOG("[menu] no wide pictures beside the disc: made from the 4:3 ones" << std::endl); rr_touch::menuPicture = menuMade; }
     }
@@ -455,7 +457,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.2";
+    static constexpr const char *kNotesVersion = "1.0.3";
     static bool notesDue()
     {
         static int due = -1;
@@ -469,14 +471,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"Fixed: crash on the very first screen on some phones.", "Fixed: races that froze or turned black for good.",
-             "Fixed: the GPU test note that could not be closed.", "Fixed: the storage permission step on Android 10.",
-             "Pick your disc image and import saves with the file manager.", "New save slots can start from the beginning.",
-             "45 FPS, and Auto quality for phones that cannot keep up.", "Quit button. Later updates install from inside the game."},
-            {"Diperbaiki: crash di layar pertama pada beberapa HP.", "Diperbaiki: balapan yang beku atau hitam terus.",
-             "Diperbaiki: pesan tes GPU yang tidak bisa ditutup.", "Diperbaiki: langkah izin penyimpanan di Android 10.",
-             "Pilih file disk dan impor save lewat file manager.", "Slot save baru bisa mulai dari nol.",
-             "45 FPS, dan Kualitas otomatis untuk HP yang tidak kuat.", "Tombol Keluar. Update berikutnya dipasang dari dalam game."}};
+            {"A new version is offered as soon as the game opens.", "Opening films: for slow phones, smoother and far less memory.",
+             "PowerVR phones: less memory, so Android closes the game less.", "The race no longer pauses by itself for a moment's interruption.",
+             "Louder sound. Choose how loud under Effects.", "Less delay from touch and gamepad. A mouse works too.",
+             "Replays match the race, also with cheats and the Nitro button.", "New control preset: PS2 + arrows. Films fill the screen."},
+            {"Versi baru langsung ditawarkan begitu game dibuka.", "Film pembuka: untuk HP lambat, lebih lancar dan hemat memori.",
+             "HP PowerVR: lebih hemat memori, agar tidak ditutup Android.", "Balapan tidak lagi terjeda sendiri karena gangguan sekejap.",
+             "Suara lebih keras. Atur kerasnya di Efek.", "Sentuhan dan gamepad lebih responsif. Mouse juga bisa.",
+             "Replay sama dengan balapannya, juga dengan cheat dan Nitro.", "Preset kontrol baru: PS2 + panah. Film memenuhi layar."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});
@@ -594,7 +596,7 @@
                             [now](int d) { usePreset(now < 0 ? (d < 0 ? 0 : 3) : (now + d + kPresets) % kPresets); save(); }});
             page("Display", "Resolution, screen shape and frame rate.", spDisplay);
             page("Quality", "World detail and textures.", spQuality);
-            page("Effects", "Shadows, dust, glow and blur.", spEffects);
+            page("Effects", "Shadows, dust, glow, blur and loudness.", spEffects);
             page("Controls", "Layout, steering, stunts and gamepad.", spControls);
             page("Mod Loader", "Cars, tracks and looks from mods. Coming soon.", spMods);
             pick(gLang, "The game's language.");
@@ -603,29 +605,31 @@
             break;
         }
         case spDisplay: title = "Display";
-            pick(gRes, get(gRes) > tierRes() ? "Heavy for this phone. Sharper costs more power." : "Sharper costs more power."); pick(gAutoRes, "Lowers resolution or world detail after a slow race."); pick(gScreen, "Wide fills the phone's screen."); pick(gFps, "30 and 45 FPS save battery and heat."); pick(gCounter, "Shows the frame rate in a corner."); pick(gVersion, "Shows the version and build in a corner.");
+            pick(gRes, get(gRes) > tierRes() ? "Heavy for this phone. Sharper costs more power." : "Sharper costs more power."); pick(gAutoRes, "Lowers resolution or world detail after a slow race."); pick(gScreen, "Wide fills the phone's screen."); pick(gFilms, "The EA logo and the intro. They were made in 4:3."); {
+                const int held = android_display::rateHeld();
+                pick(gFps, held == 1 ? "Your screen is set lower. Raise its refresh rate in the phone's settings." : held == 2 ? "More than this phone's screen can show." : "30 and 45 FPS save battery and heat.");
+            } pick(gCounter, "Shows the frame rate in a corner."); pick(gVersion, "Shows the version and build in a corner.");
             break;
         case spQuality: title = "Quality";
             pick(gDetail, "How far and how much of the world is drawn."); pick(gHd, "Sharper pictures on the cars and roads."); pick(gAniso, "Keeps the road sharp in the distance.");
             pick(gFilter, "Smooth or the PS2's square pixels."); pick(gFog, "The game's own haze in the distance.");
             break;
         case spEffects: title = "Effects";
-            pick(gShadow, ""); pick(gSkid, ""); pick(gDust, ""); pick(gGlow, ""); pick(gSun, ""); pick(gBlur, "");
+            pick(gShadow, ""); pick(gSkid, ""); pick(gDust, ""); pick(gGlow, ""); pick(gSun, ""); pick(gBlur, ""); pick(gLoud, "How loud the game is. PS2 is the original volume.");
             break;
         case spControls:
         {
             title = "Controls";
-            static constexpr const char *names[3] = {"Buttons", "PS2 style", "Gyro"};
             const int now = controlPreset();
-            rows.push_back({spoken("Control preset"), spoken(now < 0 ? "Custom" : names[now]), "Buttons: arrows. PS2 style: hold stunt and lean the stick. Gyro: tilt the phone.", 1,
-                            [now](int d) { useControlPreset(now < 0 ? 0 : (now + d + 3) % 3); }});
+            rows.push_back({spoken("Control preset"), spoken(now < 0 ? "Custom" : kControlName[now]), now == 2 ? "Arrows steer. In the air they become a stick: hold stunt and lean it." : "Buttons: arrows. PS2 style: hold stunt and lean the stick. Gyro: tilt the phone.", 1,
+                            [now](int d) { useControlPreset(now < 0 ? 0 : (now + d + kControlPresets) % kControlPresets); }});
             rows.push_back({spoken("Layout"), "", "Move and size the buttons and the race screen.", 0, [](int) { editing = true; editorSample = true; fingers.clear(); press.armed = false; }});
             page("Gameplay", "Steering, gyro and stunt help.", spGameplay);
             rows.push_back({spoken("Gamepad"), "", "The buttons of a connected gamepad.", 0, [](int) { padPage = true; press.armed = false; }});
             break;
         }
         case spGameplay: title = "Gameplay";
-            pick(gStick, "Arrows or an analog stick on the screen."); pick(gFixedStick, "The analog stick stays in its place; a thumb anywhere on the left steers from there.");
+            pick(gStick, "Arrows, an analog stick, or arrows that become a stick in the air."); pick(gFixedStick, "The analog stick stays in its place; a thumb anywhere on the left steers from there.");
             pick(gGyro, "Steer by tilting the phone."); pick(gTilt, "How strongly a tilt steers.");
             pick(gStuntAssist, "Stunts done for you in the air.");
             pick(gAutoSteer, "The car drives and steers itself; stunts and power-ups stay yours.");

@@ -10,6 +10,7 @@
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/hw_share.h"
 
 namespace ps2_stubs
 {
@@ -1148,6 +1149,18 @@ namespace ps2_stubs
         sceGsSetDefLoadImage(rdram, ctx, runtime);
     }
 
+    // local: the picture is finished when the game swaps to it, right after a vsync; waiting for the next vsync to hand it to the
+    // display made every picture a frame older.
+    static void presentAtSwap(PS2Runtime *runtime)
+    {
+#if defined(__ANDROID__)
+        if (!rr_lag::quick() || !graphics_thread::enabled() || rr_lag::flipShown || !hw_share::inUse.load(std::memory_order_relaxed)) return;
+        rr_lag::flipShown = true;
+        GS &gs = runtime->gs(); const auto display = gs.captureDisplayRegisters();
+        graphics_thread::orderedGs([&gs, display] { gs.latchHostPresentationFrame(&display); });
+#endif
+    }
+
     void sceGsSwapDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t envAddr = getRegU32(ctx, 4);
@@ -1161,6 +1174,7 @@ namespace ps2_stubs
         }
 
         applyGsDispEnv(runtime, db.disp[which]);
+        presentAtSwap(runtime);
         static uint32_t s_swapDbuffLogCount = 0u;
         if (s_swapDbuffLogCount < 32u)
         {

@@ -5,6 +5,8 @@
 #include "rr_save.h"
 #include "rr_lang.h"
 #include "rr_hud.h"
+#include "rr_lag.h"
+#include "runtime/graphics_thread.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
@@ -786,10 +788,48 @@ namespace
         for (uint8_t i = 0; i < n; ++i) if (ram[car + 0x138 + i * 8] == kind) return true;
         return false;
     }
+    // The game's replay runs the race again from its recorded pad and steps, so what reaches the race past the pad (the cheats, the
+    // Nitro button, the power-up list, a swiped throw) must come back at the same clock, or the replay drives off another way
+    // (report #356; PC, PS2_TEST_REPLAY: equal to the last bit without these, apart from the first power-up with them).
+    // Written while racing, read while the replay runs. Game thread only.
+    struct Extra
+    {
+        struct At { uint32_t clock; uint64_t v; };
+        std::vector<At> inputs, throws; size_t next = 0;
+        uint32_t on = 0; bool slot = false, shown = false;            // the cheats, the Nitro slot (or a test), the slot shown
+        uint32_t turn = 0; int refused = 0, listRefused = 0, tick = 0, fireTick = 0; // cheatUpdate's own, from nothing in every race
+    } extra;
+    bool replaying(uint8_t *ram)
+    {
+        const uint32_t config = word(ram, 0x1f21c0);
+        return config >= 0x100000 && config < 0x1fff000 && word(ram, config + 0x2c);
+    }
+    // At the start of every update of the player's racer: the race's inputs as they are now, or in a replay as they were.
+    void extraInputs(uint8_t *ram, uint32_t forced)
+    {
+        const uint32_t clock = word(ram, 0x1f22b8); const bool replay = replaying(ram);
+        if (clock < 3600) // a new race, or its replay: nothing kept
+        {
+            rr_touch::nitros = 0; rr_touch::nitroTaps = 0; rr_touch::kept = 0; rr_touch::keptUse = 0;
+            extra.turn = 0; extra.refused = extra.listRefused = extra.tick = extra.fireTick = 0; extra.next = 0;
+            if (!replay) { extra.inputs.clear(); extra.throws.clear(); }
+        }
+        uint64_t v = uint64_t(rr_touch::cheats.load() | forced) & 0xffff;
+        if (rr_touch::nitroSlot.load()) v |= 1u << 16;
+        v |= uint64_t(std::clamp(rr_touch::nitroTaps.load(), 0, 255)) << 24 | uint64_t(std::clamp(rr_touch::keptUse.load(), 0, 255)) << 32;
+        if (!replay) { if ((extra.inputs.empty() || extra.inputs.back().v != v) && extra.inputs.size() < 200000) extra.inputs.push_back({clock, v}); }
+        else
+        {
+            while (extra.next < extra.inputs.size() && extra.inputs[extra.next].clock <= clock) ++extra.next;
+            v = extra.next ? extra.inputs[extra.next - 1].v : 0;
+            rr_touch::nitroTaps = int(v >> 24 & 255); rr_touch::keptUse = int(v >> 32 & 255);
+        }
+        extra.on = uint32_t(v & 0xffff); extra.shown = v >> 16 & 1; extra.slot = extra.shown || forced;
+    }
     // The power-up list (Endless Power-Ups): kept past the two slots, oldest first (rr_touch::kept). Game thread only.
     void keepPowerUp(uint8_t kind)
     {
-        if (kind == 6 && rr_touch::nitroSlot.load()) { rr_touch::nitros = std::min(rr_touch::nitros.load() + 1, 9); return; }
+        if (kind == 6 && extra.shown) { rr_touch::nitros = std::min(rr_touch::nitros.load() + 1, 9); return; }
         const uint64_t v = rr_touch::kept.load(); const int n = rr_touch::keptCount(v);
         if (n < 15 && kind <= 11) rr_touch::kept = (v & ~uint64_t(15)) | (uint64_t(kind) << (4 + 4 * n)) | uint64_t(n + 1);
     }
@@ -808,9 +848,9 @@ namespace
     PS2Runtime::RecompiledFunction orbNext;
     void orbUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
+        static const bool forced = std::getenv("PS2_TEST_CHEAT") != nullptr;
         const uint32_t car = getRegU32(ctx, 5) & 0x1ffffff;
-        if (!((rr_touch::cheats.load() | forced) & rr_touch::cPowerUps) || car < 0x100000 || car >= 0x2000000 - 0x180 || car != (word(ram, 0x1f22a0) & 0x1ffffff) ||
+        if (!(extra.on & rr_touch::cPowerUps) || car < 0x100000 || car >= 0x2000000 - 0x180 || car != (word(ram, 0x1f22a0) & 0x1ffffff) ||
             ram[car + 0x134] == 0xff || ram[car + 0x135] == 0xff) { orbNext(ram, ctx, runtime); return; }
         const uint8_t had = ram[car + 0x135]; const uint32_t hadTime = word(ram, car + 0x128), hadHold = word(ram, car + 0x130);
         ram[car + 0x135] = 0xff;
@@ -822,11 +862,12 @@ namespace
     void cheatUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
-        const uint32_t on = rr_touch::cheats.load() | forced, car = getRegU32(ctx, 4) & 0x1ffffff;
-        const bool slot = rr_touch::nitroSlot.load() || forced; // the Nitro slot of the touch controls
+        const uint32_t car = getRegU32(ctx, 4) & 0x1ffffff;
+        if (car >= 0x100000 && car == (word(ram, 0x1f22a0) & 0x1ffffff)) extraInputs(ram, forced);
+        const uint32_t on = extra.on; const bool slot = extra.slot; // the Nitro slot of the touch controls
         if ((!on && !slot) || car < 0x100000 || car >= 0x2000000 - 0x180 || car != (word(ram, 0x1f22a0) & 0x1ffffff) || word(ram, car + 0x10c))
             { cheatNext(ram, ctx, runtime); return; }
-        if (word(ram, 0x1f22b8) < 3600) { rr_touch::nitros = 0; rr_touch::nitroTaps = 0; rr_touch::kept = 0; rr_touch::keptUse = 0; cheatNext(ram, ctx, runtime); return; } // a new race: none kept
+        if (word(ram, 0x1f22b8) < 3600) { cheatNext(ram, ctx, runtime); return; }
         if (on) rr_touch::cheatUsed = true;
         // A Nitro picked up goes to the Nitro slot (counted), leaving the two power-up slots to the rest; the game moves 2 up into 1.
         for (int k = 1; slot && k >= 0; --k)
@@ -839,7 +880,7 @@ namespace
         // Unlimited Nitro on a gamepad (no Nitro button, the two slots as on the PS2): slot 1 is always a Nitro. Used, the game
         // moves slot 2 up into slot 1: that one goes back to slot 2 (if empty), and slot 1 gets a Nitro again. Without the cheat
         // nothing changes.
-        if (on & rr_touch::cNitro && !rr_touch::nitroSlot.load() && ram[car + 0x134] != 6)
+        if (on & rr_touch::cNitro && !extra.shown && ram[car + 0x134] != 6)
         {
             if (ram[car + 0x134] != 0xff && ram[car + 0x135] == 0xff)
                 { ram[car + 0x135] = ram[car + 0x134]; put(ram, car + 0x128, word(ram, car + 0x124)); put(ram, car + 0x130, word(ram, car + 0x12c)); }
@@ -849,21 +890,21 @@ namespace
             if (ram[car + 0x134 + k] == 0xff)
             {
                 if (const uint8_t next = takePowerUp(0); next != 0xff) { ram[car + 0x134 + k] = next; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0); continue; }
-                static constexpr uint8_t kinds[] = {0, 1, 2, 3, 5, 7, 8, 9, 10, 11}; static uint32_t turn = 0; // no Nitro: that has its own slot
+                static constexpr uint8_t kinds[] = {0, 1, 2, 3, 5, 7, 8, 9, 10, 11}; // no Nitro: that has its own slot
                 static const int only = [] { const char *v = std::getenv("PS2_TEST_KIND"); return v ? std::atoi(v) : -1; }(); // test: always this kind
-                ram[car + 0x134 + k] = only >= 0 ? uint8_t(only) : kinds[(turn++ * 7 + word(ram, 0x1f22b8)) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
+                ram[car + 0x134 + k] = only >= 0 ? uint8_t(only) : kinds[(extra.turn++ * 7 + word(ram, 0x1f22b8)) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
             }
-        static int refused = 0; bool tapped = false; // a tap the game did not take (in the air?) is tried again for 3/4 s
+        int &refused = extra.refused, &listRefused = extra.listRefused; bool tapped = false; // a tap the game did not take (in the air?) is tried again for 3/4 s
         int fire = -1; bool kept = false; // one kept power-up a frame; kept: one of the Nitro slot's
-        static const int every = [] { const char *v = std::getenv("PS2_TEST_NITRO_EVERY"); return v ? std::atoi(v) : 0; }(); static int tick = 0;
-        if (every > 0 && ++tick % every == 0) rr_touch::nitroTaps++;
+        static const int every = [] { const char *v = std::getenv("PS2_TEST_NITRO_EVERY"); return v ? std::atoi(v) : 0; }();
+        if (every > 0 && ++extra.tick % every == 0) rr_touch::nitroTaps++;
         if (rr_touch::nitroTaps.load() > 0) // the Nitro button: a kept Nitro, or endless with the cheat
         {
             rr_touch::nitroTaps--; tapped = true;
             if (on & rr_touch::cNitro) fire = 6;
             else if (rr_touch::nitros.load() > 0) { rr_touch::nitros--; fire = 6; kept = true; }
         }
-        int fromList = -1; static int listRefused = 0; // a tap on the power-up list: that one, taken off the list once the game used it
+        int fromList = -1; // a tap on the power-up list: that one, taken off the list once the game used it
         if (fire < 0 && rr_touch::keptUse.load() > 0)
         {
             const int i = rr_touch::keptUse.load() - 1; const uint64_t v = rr_touch::kept.load();
@@ -875,8 +916,8 @@ namespace
         if (forced) { static uint32_t n = 0; float t, v; std::memcpy(&t, ram + car + 0x114, 4); std::memcpy(&v, ram + car + 0xd8, 4); if (n++ % (word(ram, 0x1f22b8) < 16000 ? 12 : 60) == 0) std::fprintf(stderr, "[cheat] clock %u held %d,%d active %d: %d/%d %d/%d fire %d top %.3f speed %.2f\n", word(ram, 0x1f22b8), int8_t(ram[car + 0x134]), int8_t(ram[car + 0x135]), ram[car + 0x136], int8_t(ram[car + 0x138]), int(word(ram, car + 0x13c)), int8_t(ram[car + 0x140]), int(word(ram, car + 0x144)), fire, t, v); }
         // Test (PS2_TEST_FIRE_EVERY=n, with PS2_TEST_CHEAT=2): the use button pressed every n frames, as a thumb tapping
         // the power-up button with Endless Power-Ups (report #151: one every 0.2 s for a minute, then VU1 XGKICK failures).
-        static const int fireEvery = [] { const char *v = std::getenv("PS2_TEST_FIRE_EVERY"); return v ? std::atoi(v) : 0; }(); static int fireTick = 0;
-        if (fire < 0 && fireEvery > 0 && ++fireTick % fireEvery == 0 && ram[car + 0x134] != 0xff)
+        static const int fireEvery = [] { const char *v = std::getenv("PS2_TEST_FIRE_EVERY"); return v ? std::atoi(v) : 0; }();
+        if (fire < 0 && fireEvery > 0 && ++extra.fireTick % fireEvery == 0 && ram[car + 0x134] != 0xff)
         {
             static uint32_t fired = 0; std::fprintf(stderr, "[cheat] fire %u kind %d clock %u\n", ++fired, ram[car + 0x134], word(ram, 0x1f22b8));
             SET_GPR_U32(ctx, 6, getRegU32(ctx, 6) | 1u);
@@ -903,8 +944,8 @@ namespace
     float slantAt = 0; // fast stunts: the angle between the nose and the flip axis when a slant began (0: none going)
     void moveUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
-        const uint32_t on = (rr_touch::cheats.load() | forced) & (rr_touch::cSpeed | rr_touch::cStunt | 128u); // 128: test only
+        static const bool forced = std::getenv("PS2_TEST_CHEAT") != nullptr;
+        const uint32_t on = extra.on & (rr_touch::cSpeed | rr_touch::cStunt | 128u); // 128: test only
         const uint32_t car = word(ram, 0x1f22a0) & 0x1ffffff, vehicle = on && car >= 0x100000 && car < 0x1fff000 ? word(ram, car + 0xec) & 0x1ffffff : 0;
         const uint32_t body = vehicle >= 0x100000 && vehicle < 0x1fff000 ? word(ram, vehicle + 0xc) & 0x1ffffff : 0;
         if (body < 0x100000 || body >= 0x1fff000 || word(ram, 0x1f22b8) < 3600 || word(ram, car + 0x10c)) { moveNext(ram, ctx, runtime); return; }

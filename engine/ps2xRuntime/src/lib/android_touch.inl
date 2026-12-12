@@ -362,7 +362,7 @@ namespace android_touch
     }
 
     // ---- fingers -------------------------------------------------------------
-    enum Role { kNone, kDead, kSteer, kDrift, kBrake, kStunt, kGas, kSkill1, kSkill2, kPause, kRear, kLook, kReset, kCamera, kHorn, kAuto, kNitro, kKept, kRoles }; // kNitro: the cheat Nitro button (pause > Cheats)
+    enum Role { kNone, kDead, kSteer, kDrift, kBrake, kStunt, kGas, kSkill1, kSkill2, kPause, kRear, kLook, kReset, kCamera, kHorn, kAuto, kNitro, kKept, kPanel, kRoles }; // kNitro: the cheat Nitro button (pause > Cheats); kPanel: drags the full FPS panel
     struct Finger { int id; Role role; Vector2 start, now; double since; bool seen; int kind = -1; };
     static std::vector<Finger> fingers;
     static float H = 1080, W = 2400;
@@ -500,9 +500,12 @@ namespace android_touch
     // PS2_TEST_PAD=5=00: 140 mph with no gas button).
     static void publish(uint32_t mask, float lx = 0, float ly = 0, float ry = 0)
     {
+        rr_lag::publish();
+        static uint32_t before = 0; rr_lag::unread.fetch_or(mask & 0xffff & ~before, std::memory_order_relaxed); before = mask & 0xffff;
         rr_touch::state.store(uint64_t(mask & 0xffff) | uint64_t(wheel(lx)) << 16 | uint64_t(axis(ly)) << 24 | 0x80ull << 32 | uint64_t(ry == 0 ? 0x80 : axis(ry)) << 40, std::memory_order_relaxed);
     }
 
+    static Vector2 panelFrom{}; static bool panelMoved = false; // the full FPS panel being dragged; saved once let go
     // The same finger keeps the job it started with, wherever it slides.
     template <typename Pick> static void track(Pick pick)
     {
@@ -543,7 +546,7 @@ namespace android_touch
     }
 #include "android_pad.inl"
 #include "android_ime.inl"
-    static void raceControls(const Game &g)
+    static void raceControls(const Game &g, bool onlyInput = false) // onlyInput: between two pictures, for an event that just came in
     {
         const double t = GetTime();
         // The stunt pad is there only in the air. The game itself wants 0.1 s and 0.25 of height.
@@ -568,8 +571,10 @@ namespace android_touch
         // Fixed stick (option): the middle is always the stick's own place, wherever the thumb lands.
         // Steering hidden in the layout: the left side is the camera's; the tilt (gyro) or a gamepad still steers.
         const bool fixedStick = rr_gfx::get(rr_gfx::gFixedStick) != 0, steerShown = !pad.off;
-        const bool analog = rr_gfx::get(rr_gfx::gStick) && !padMode; const float ring = 0.12f * padS; // (ring was a bool: a 1 px stick)
-        const auto stickMiddle = [&](const Finger &f) { return fixedStick || std::hypot(f.start.x - padX, f.start.y - padY) < ring * 1.5f ? Vector2{padX, padY} : f.start; };
+        // PS2 + arrows (#337): arrows on the ground; in the air they turn into the stick and the hold-to-stunt button comes out. A thumb
+        // that was on an arrow keeps its place on the stick, so the steering goes on and only the stunt button starts a stunt.
+        const bool mixed = rr_gfx::get(rr_gfx::gStick) == 2 && !padMode, analog = (rr_gfx::get(rr_gfx::gStick) == 1 && !padMode) || (mixed && race.air); const float ring = 0.12f * padS; // (ring was a bool: a 1 px stick)
+        const auto stickMiddle = [&](const Finger &f) { return fixedStick || (mixed && std::abs(f.start.x - padX) < 0.27f * padS && std::abs(f.start.y - padY) < 0.20f * padS) || std::hypot(f.start.x - padX, f.start.y - padY) < ring * 1.5f ? Vector2{padX, padY} : f.start; };
         track([&](Vector2 p) {
             if (!rr_hud::place[rr_hud::eKept].off && !padMode)
                 for (int i = rr_touch::keptCount(rr_touch::kept.load()) - 1; i >= 0; --i)
@@ -580,6 +585,14 @@ namespace android_touch
                 if (b.on)
                     if (const float d = std::hypot(p.x - b.x, p.y - b.y) / (b.size * 0.5f); d < reach && (b.role != kStunt || d < 1.1f)) { reach = d; best = &b; }
             Role role = best ? best->role : !steerShown ? kLook : std::abs(p.x - padX) < 0.25f * padS && std::abs(p.y - padY) < 0.16f * padS ? kSteer : p.x < W * 0.42f && p.y > H * 0.22f ? kSteer : kLook;
+            // The full FPS panel is dragged from anywhere on it, but a button or the steering pad under it comes first.
+            const bool onPad = steerShown && std::abs(p.x - padX) < 0.25f * padS && std::abs(p.y - padY) < 0.16f * padS;
+            if (!best && !onPad && CheckCollisionPointRec(p, android_overlay::box))
+            {
+                for (const auto &f : fingers) if (f.role == kPanel) return kDead; // one finger moves it
+                panelFrom = {android_overlay::box.x, android_overlay::box.y};
+                return kPanel;
+            }
             if (role == kPause || role == kReset || role == kCamera) race.pulse[role] = t + 0.12;
             if (role == kRear) race.rear = !race.rear;
             if (role == kNitro) rr_touch::nitroTaps = std::min(rr_touch::nitroTaps.load() + 1, 2); // used in rumble_dev.cpp cheatUpdate
@@ -588,6 +601,15 @@ namespace android_touch
             if (role == kGas) { if (t - race.lastGas < 0.4) race.parked = false; race.lastGas = t; }
             return role;
         });
+        for (const auto &f : fingers)
+        {
+            if (f.role != kPanel || !android_overlay::box.width) continue;
+            const float dx = f.now.x - f.start.x, dy = f.now.y - f.start.y;
+            if (!panelMoved && std::hypot(dx, dy) < 0.015f * H) continue; // only a tap
+            panelMoved = true;
+            android_overlay::panelX = std::clamp(panelFrom.x + dx, 0.0f, std::max(W - android_overlay::box.width, 0.0f)) / W;
+            android_overlay::panelY = std::clamp(panelFrom.y + dy, 0.0f, std::max(H - android_overlay::box.height, 0.0f)) / H;
+        }
         // Slide gas, brake and drift (option, on by default): a thumb on one that slides onto another takes over that one's job, so
         // one thumb rocks between them without lifting. Every other finger keeps the job it started with.
         if (rr_gfx::get(rr_gfx::gPedalSlide))
@@ -799,6 +821,7 @@ namespace android_touch
         }
         rr_touch::nitroSlot = !padMode; // a gamepad has no Nitro button: picked-up Nitros stay in the game's slots
         publish(mask, lx, ly, padStickJobs() ? 0.0f : padNow[bRY]); // jobs of its own: the right stick does only those
+        if (onlyInput) { drop(); return; }
 
         float yaw = rr_touch::lookYaw, pitch = rr_touch::lookPitch;
         static bool stickLook = false;
@@ -857,7 +880,7 @@ namespace android_touch
         const float turn = stunt ? 0 : lx;
         fade = pad.a;
         const bool arrowsShown = steerShown && !padMode && !analog && (!gyro::wanted || steer);
-        if (analog && steerShown && (!gyro::wanted || steer))
+        if (analog && steerShown && (!gyro::wanted || steer || mixed))
         {
             const Vector2 m = steer ? stickMiddle(*steer) : Vector2{padX, padY};
             float kx = 0, ky = 0;
@@ -885,6 +908,7 @@ namespace android_touch
             case kDrift: button(iDrift, x, y, b.size, lit, 0.78f); break;
             case kStunt:
             {
+                if (mixed && !race.air) break; // PS2 + arrows: only in the air (#337)
                 if (analog) { button(iStunt, x, y, b.size * 0.42f, stunt ? 1.0f : race.air ? 0.35f : 0.0f, 0.74f); break; } // PS2 style: hold it, lean the left stick
                 if (!race.air) break;
                 const float age = float(t - race.airSince), grow = 1 - std::min(age / 0.16f, 1.0f), size = b.size * (1 - 0.45f * grow * grow);
@@ -1074,6 +1098,7 @@ namespace android_touch
             if (std::sscanf(row, "version=%d", &e) == 1) version = e;
             else if (std::sscanf(row, "auto_gas=%d", &e) == 1) autoGas = e != 0;
             else if (std::sscanf(row, "invert_camera=%d", &e) == 1) invertX = e != 0;
+            else if (std::sscanf(row, "fps_panel=%f %f", &x, &y) == 2) { if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { android_overlay::panelX = x; android_overlay::panelY = y; } }
             else if (unsigned bits; std::sscanf(row, "hidden=%u", &bits) == 1) hidden = bits; // one bit a piece
             else if (std::sscanf(row, "%d %f %f %f %f", &e, &x, &y, &s, &a) >= 4 && e >= 0 && e < rr_hud::eCount && x >= 0 && x <= 1 && y >= 0 && y <= 1 && s >= 0.4f && s <= 2.5f && !(version < 2 && (e == rr_hud::eGauge || e == rr_hud::eDrift)) && !(version < 4 && e == rr_hud::eStunt)) // version 1 had no gas button
                 { rr_hud::place[e].x = x; rr_hud::place[e].y = y; rr_hud::place[e].s = s; rr_hud::place[e].a = std::clamp(a, 0.1f, 1.0f); }
@@ -1087,6 +1112,7 @@ namespace android_touch
         if (!f) return;
         unsigned hidden = 0; for (int e = 0; e < rr_hud::eCount; ++e) if (rr_hud::place[e].off) hidden |= 1u << e;
         std::fprintf(f, "version=4\nauto_gas=%d\ninvert_camera=%d\nhidden=%u\n", int(autoGas), int(invertX), hidden);
+        if (android_overlay::panelX >= 0) std::fprintf(f, "fps_panel=%.4f %.4f\n", android_overlay::panelX, android_overlay::panelY);
         for (int e = 0; e < rr_hud::eCount; ++e) std::fprintf(f, "%d %.4f %.4f %.3f %.2f\n", e, rr_hud::place[e].x.load(), rr_hud::place[e].y.load(), rr_hud::place[e].s.load(), rr_hud::place[e].a.load());
         std::fclose(f);
     }
@@ -1198,7 +1224,7 @@ namespace android_touch
             const Color c = e == chosen ? Color{255, 212, 0, 255} : off ? Color{255, 90, 70, 200} : Color{255, 255, 255, 190};
             static constexpr int pictures[eCount] = {-1, -1, -1, -1, -1, -1, iLeft, iDrift, iBrake, iStunt, -1, -1, iPause, iGas, iRear, -1, iReset, iCamera, iHorn, iAuto, -1, -1};
             fade = place[e].a * (off ? 0.3f : 1.0f);
-            if (e == eSteer && rr_gfx::get(rr_gfx::gStick)) { const float r = 0.12f * place[e].s * H; icon(iDisc, cx, cy, r * 2.5f, Color{12, 14, 20, 120}); icon(iRing, cx, cy, r * 2.5f, Color{255, 255, 255, 200}); button(iDisc, cx, cy, r * 1.15f, 0, 0.5f); }
+            if (e == eSteer && rr_gfx::get(rr_gfx::gStick) == 1) { const float r = 0.12f * place[e].s * H; icon(iDisc, cx, cy, r * 2.5f, Color{12, 14, 20, 120}); icon(iRing, cx, cy, r * 2.5f, Color{255, 255, 255, 200}); button(iDisc, cx, cy, r * 1.15f, 0, 0.5f); }
             else if (e == eSteer) { const float k = place[e].s * H; button(iLeft, cx - 0.115f * k, cy, 0.20f * k, 0, 0.56f); button(iLeft, cx + 0.115f * k, cy, 0.20f * k, 0, 0.56f, true); }
             else if (pictures[e] >= 0) button(Icon(pictures[e]), cx, cy, w, 0);
             else if (e == eSkill1 || e == eSkill2 || e == eEffects || e == eNitro || e == eKept) show(find(e == eNitro ? 73 : e == eSkill1 ? 70 : e == eKept ? 65 : 68), {}, cx, cy, w, 0, 255);
@@ -1238,7 +1264,7 @@ namespace android_touch
             };
             const float y = 0.245f * H, gap = 0.02f * H;
             if (key("Reset this", left + inner, y, 0.26f * H, false, chosen >= 0)) reset(chosen);
-            if (key("Reset all", left + inner + 0.26f * H + gap, y, 0.26f * H, false)) for (int e = 0; e < eCount; ++e) reset(e);
+            if (key("Reset all", left + inner + 0.26f * H + gap, y, 0.26f * H, false)) { for (int e = 0; e < eCount; ++e) reset(e); android_overlay::panelX = android_overlay::panelY = -1; }
             if (key(invertX ? "Camera: inverted" : "Camera: normal", left + inner + 0.52f * H + gap * 2, y, 0.42f * H, false)) invertX = !invertX;
             if (const bool can = chosen >= 0 && hideable(chosen); key(can && place[chosen].off ? "Show" : "Hide", right - inner - 0.15f * H - gap * 2 - 0.44f * H, 0.051f * H, 0.20f * H, false, can))
                 place[chosen].off = !place[chosen].off;
@@ -1259,6 +1285,17 @@ namespace android_touch
 #include "android_padpage.inl"
 #include "android_report.inl"
 #include "android_update.inl"
+    // A touch or a gamepad event reaches the game at once, not with the next picture.
+    static bool racingNow = false; static uint32_t inputsSeen = 0;
+    static void refresh()
+    {
+        if (rr_lag::inputs.load() == inputsSeen) return;
+        inputsSeen = rr_lag::inputs;
+        if (!racingNow || !ram) return;
+        const Game g = look();
+        if (!g.racing || g.paused) return;
+        padTick(g); raceControls(g, true);
+    }
     static void draw(uint8_t *memory, Rectangle picture)
     {
         static const bool off = [] { const char *v = std::getenv("PS2_TOUCH"); return v && *v == '0'; }();
@@ -1290,11 +1327,13 @@ namespace android_touch
         if (g.racing || rr_touch::fresh(rr_touch::menu.listTime)) rr_lang::loading = 0;
         if (static int shown = -1; shown != rr_gfx::get(rr_gfx::gCounter)) android_overlay::mode = shown = rr_gfx::get(rr_gfx::gCounter);
         if (mode != 1) rr_touch::stunt = 0;
+        if (panelMoved && std::none_of(fingers.begin(), fingers.end(), [](const Finger &f) { return f.role == kPanel; })) { panelMoved = false; saveLayout(); }
         autoGraphics(); autoResolution(mode);
         gyro::tick(mode == 1 && rr_gfx::get(rr_gfx::gGyro));
+        racingNow = false; inputsSeen = rr_lag::inputs;
         if (reportPage && (mode != 1 || GetTime() - reportSince > 1.5)) reportScreen();
         else if (gpuNote()) {}
-        else if (mode == 1) raceControls(g);
+        else if (mode == 1) { raceControls(g); racingNow = true; }
         else if (editing) editor();
         else if (padPage) padScreen();
         else if (mode == 2) { broad = 1.16f; pauseMenu(); broad = 1; } // the game's pixels are wider than high

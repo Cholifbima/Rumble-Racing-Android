@@ -1,3 +1,8 @@
+#include "rr_gfx.h"
+#include <cmath>
+#include <string>
+#include <cstdlib>
+#include <cstdio>
 #include "runtime/ps2_audio.h"
 #include "runtime/ps2_audio_reverb.h"
 #include "runtime/ps2_memory.h"
@@ -73,6 +78,39 @@ namespace ps2_vag
                 std::vector<int16_t> &outPcm, uint32_t &outSampleRate);
 }
 
+// PS2_TEST_PCM=name (tests): what goes to the sound device, as raw 16-bit stereo: name.voices (48 kHz) and name.stream (music, films).
+static void pcmDump(int which, const int16_t *samples, uint32_t frames)
+{
+    static const char *name = std::getenv("PS2_TEST_PCM"); static std::FILE *files[2]{};
+    if (!name) return;
+    if (!files[which]) files[which] = std::fopen((std::string(name) + (which ? ".stream" : ".voices")).c_str(), "wb");
+    if (files[which]) std::fwrite(samples, 4, frames, files[which]);
+}
+
+// The Loudness setting. The game's own mix is quiet for a phone (a race -18 LUFS, films -23; phone games sit near -14, #377):
+// louder by a fixed gain, and the peaks that would go over are turned down smoothly instead of being cut off.
+struct Louder
+{
+    float level = 0.f, turned = 1.f;
+    void run(int16_t *samples, uint32_t frames, uint32_t rate, float extraDb)
+    {
+        static constexpr float kDb[3] = {0.f, 5.f, 9.f};
+        const int how = std::clamp(rr_gfx::get(rr_gfx::gLoud), 0, 2);
+        if (!how) { level = 0.f; turned = 1.f; return; }
+        const float gain = std::pow(10.f, (kDb[how] + extraDb) / 20.f), top = 29000.f;
+        const float fall = std::exp(-1.f / (0.12f * float(rate))), down = 1.f - std::exp(-1.f / (0.0008f * float(rate)));
+        for (uint32_t i = 0; i < frames; ++i)
+        {
+            const float l = samples[i * 2] * gain, r = samples[i * 2 + 1] * gain;
+            level = std::max(std::max(std::fabs(l), std::fabs(r)), level * fall);
+            const float want = level > top ? top / level : 1.f;
+            turned = want < turned ? turned + (want - turned) * down : want;
+            const auto soft = [](float v) { const float a = std::fabs(v); if (a <= 29000.f) return v; const float o = 29000.f + 3700.f * (1.f - std::exp(-(a - 29000.f) / 3700.f)); return v < 0 ? -o : o; };
+            samples[i * 2] = int16_t(soft(l * turned)); samples[i * 2 + 1] = int16_t(soft(r * turned));
+        }
+    }
+};
+
 struct PS2AudioBackend::Impl
 {
     struct TrackedSound
@@ -82,6 +120,7 @@ struct PS2AudioBackend::Impl
     };
     std::vector<TrackedSound> activeSounds;
     AudioStream stream{};
+    Louder louder[2];
     std::deque<std::vector<int16_t>> pcm;
     size_t pcmOffset = 0;
     uint32_t rate = 0;
@@ -513,6 +552,8 @@ void PS2AudioBackend::updateStereoStream()
             {
                 std::array<int16_t, Impl::kOutputFrames * 2> output{};
                 const auto frames = s.readVoices(output.data(), Impl::kOutputFrames);
+                s.louder[0].run(output.data(), Impl::kOutputFrames, 48000, 0.f);
+                pcmDump(0, output.data(), Impl::kOutputFrames);
                 UpdateAudioStream(s.voiceStream, output.data(), Impl::kOutputFrames);
                 s.voiceSubmittedFrames += frames;
             }
@@ -539,6 +580,8 @@ void PS2AudioBackend::updateStereoStream()
     {
         std::array<int16_t, Impl::kOutputFrames * 2> output{};
         const uint32_t frames = s.read(output.data(), Impl::kOutputFrames);
+        s.louder[1].run(output.data(), Impl::kOutputFrames, s.rate, 2.f); // films and menu music are quieter still
+        pcmDump(1, output.data(), Impl::kOutputFrames);
         UpdateAudioStream(s.stream, output.data(), Impl::kOutputFrames);
         s.submittedFrames += frames;
     }

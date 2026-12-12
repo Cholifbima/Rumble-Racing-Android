@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.3
+
+- The opening films no longer pile up their pictures in the graphics memory (up to about 270 MB before). This is the likely reason Android closed the game within a minute on phones with 3 GB, such as the OPPO CPH2269 and realme RMX2180 with a PowerVR GE8320 (#175 to #298)
+- **Phones where Android closed the game after 20 to 40 seconds (PowerVR GE8320, such as the OPPO CPH2269):** the graphics driver there can lose one "finished" signal, and from then on the game never gave any graphics memory back (8 MB became 780 MB in 24 seconds, #373). It now goes by the next signal. Reproduced and fixed on PC by losing signals on purpose; not confirmed yet on a PowerVR phone
+- Fixed: the FPS panel came up by itself during a race with the counter set to off (a touch in the top left corner did it)
+- The full FPS panel can be dragged anywhere in a race, and stays there
+- New control preset, PS2 + arrows: arrows steer on the ground; in the air they turn into the analog stick and the PS2 style stunt button comes out (hold it and lean the stick) (asked in #337)
+- **Less delay** from a touch or a gamepad to the screen, most of all at 30 and 60 FPS, and pictures come out evenly
+- **Replays match the race** with cheats, the Nitro button and swiped power-ups. Before, the replay could show another race, with the car driving into walls (#356)
+- **A new version is offered as soon as the app opens**, before the game starts, so a version that crashes or stays black on your phone can still update itself. A normal start does not wait for the internet; after a start that never reached the menu it waits 6 seconds at most. *Check for updates* turns it off
+- **The opening films are smooth on slow phones** (#403, #411): every film picture was also made into a wide one, 0.3 seconds each, so the films ran at about 5 pictures a second and filled up to 800 MB. The cause comes from the reports; not confirmed yet on such a phone
+- The race no longer pauses by itself when the phone takes the screen away for a moment (#401). Leaving the game for a second or more still pauses it
+- Damaged 3D lists (#260, #317, #395: sky and HUD gone, with many power-ups) now cost a small part of one picture
+- **Louder sound** (#376, #377): races are about 5 dB louder and the films and menu music about 7 dB, with the peaks held back instead of distorted. *Loudness* under Effects: PS2, Loud, Extra loud
+- The EA logo and the intro fill the screen (#386). They were made in 4:3, so they look wider; *Films* under Display brings the original shape back
+- A mouse works now (Samsung DeX too): moving it without a click counted as a finger held down, so clicks were missed and the gamepad stayed off in the menus
+- Fire and dust are on in every preset. On *Very low* and *Low* they were off, so the wheels did not burn after a power-up. You can still turn them off under Effects
+- The frame rate setting tells you when the phone's screen is set lower than the FPS you picked
+- Bug reports say how much memory the graphics driver holds
+- Fewer automatic reports: "closed for memory" and "picture stands still" are sent once per version; crashes always
+
+Tested on the development phone (moto g57 power): graphics memory grew 16 MB every half second during the film before, and stays flat now. Touch to screen at 60 FPS: about 115 ms, before 129 to 196 ms. A 40 second race with the endless power-ups cheat and its replay: every car in the same place in every frame. Mouse and gamepad: with virtual ones. A short interruption during a race: paused before, goes on now. Not tested: a real DeX screen, a real gamepad, and the PowerVR phones (OPPO, realme, Infinix, TECNO).
+
 ## 1.0.2
 
 - **Updates from inside the game:** when a newer version is out, press *Update*: the game downloads it with a percentage, checks it (SHA-256 and signing key) and hands it to Android's installer, which asks you. Versions 1.0 and 1.0.1 open this page instead, one last time

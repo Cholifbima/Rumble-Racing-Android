@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0.2";
+    static constexpr const char *kVersion = "1.0.3";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -183,6 +183,18 @@
         }
         return o;
     }
+    // Reports by themselves that mostly repeat (closed for memory, the picture standing still: 165 of the first 302, from some 60
+    // kinds of phone) go once a version from each phone; a crash or an ANR always goes. Kept in reports/auto-sent.
+    static bool firstOfVersion(const std::string &kind)
+    {
+        static std::mutex one; std::lock_guard lock(one);
+        const std::string at = rr_path::dir() + "reports/auto-sent", line = std::string(kVersion) + " " + kind + "\n";
+        const auto d = readFile(at.c_str(), 20000);
+        if (std::string(d.begin(), d.end()).find(line) != std::string::npos) return false;
+        mkdir((rr_path::dir() + "reports/").c_str(), 0770);
+        if (FILE *f = std::fopen(at.c_str(), "a")) { std::fputs(line.c_str(), f); std::fclose(f); }
+        return true;
+    }
     // starts with reports on. Android keeps those ends (11 and newer), with the native crash's tombstone or the ANR's traces.
     static void crashReports() // on a thread
     {
@@ -204,6 +216,7 @@
             if (when <= seen || !(reason >= 3 && reason <= 8)) continue;
             newest = std::max(newest, when);
             if (const int importance = e->CallIntMethod(x, e->GetMethodID(type, "getImportance", "()I")); j.bad() || (reason == 3 && importance > 200)) continue; // Android made room while the game was in the background (#261, #266, #271): no crash
+            if (reason == 3 && !firstOfVersion("memory")) { RUNTIME_LOG("[report] closed for memory again: no new report" << std::endl); continue; }
             std::string trace;
             if (jobject in = j.call(x, "getTraceInputStream", "()Ljava/io/InputStream;"))
             {
@@ -499,6 +512,7 @@
             const std::string where = (rr_touch::eeState ? "=== game (EE) ===\n" + rr_touch::eeState() : std::string()) + stuckWhere();
             const std::string what = still >= limit ? "gambar berhenti " + std::to_string(int(still)) + " detik" : "gambar game tidak berganti " + std::to_string(int(gameStill)) + " detik";
             RUNTIME_LOG("[watch] " << what << "; gpu fence " << rr_touch::gpuDone.load() << " of " << rr_touch::gpuSent.load() << "; the drawing thread is at:\n" << where << std::flush);
+            if (!firstOfVersion("picture")) { RUNTIME_LOG("[report] the picture stood still again: no new report" << std::endl); continue; }
             std::string s = "{\"version\":" + jsonText(kVersion) + ",\"build\":" + jsonText(buildStamp()) + ",\"auto\":1,\"text\":" + jsonText("Otomatis: " + what)
                 + ",\"phone\":" + jsonText(property("ro.product.manufacturer") + " " + property("ro.product.model")) + ",\"android\":" + jsonText(property("ro.build.version.release") + " (" + property("ro.build.version.sdk") + ")")
                 + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform")) + ",\"gpu\":" + jsonText(gpuName) + ",\"memoryMB\":" + std::to_string(long(sysconf(_SC_PHYS_PAGES) / 256));

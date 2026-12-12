@@ -91,7 +91,13 @@ namespace android_setup
             {"Waiting for the file", "Menunggu file"}, {"This file is not a disc image.", "File ini bukan image disk."},
             {"The disc image is damaged.", "Image disk rusak."}, {"This is not Rumble Racing USA (SLUS-20174).", "Ini bukan Rumble Racing USA (SLUS-20174)."},
             {"Cannot write. Is the storage full?", "Tidak bisa menulis. Penyimpanan penuh?"}, {"Copying failed. Is the storage full?", "Gagal menyalin. Penyimpanan penuh?"},
-            {"This is a different version of the game.", "Ini versi game yang berbeda."}};
+            {"This is a different version of the game.", "Ini versi game yang berbeda."},
+            {"Checking for a new version", "Mengecek versi baru"}, {"A new version is out", "Versi baru tersedia"}, {"Later", "Nanti"}, {"Cancel", "Batal"}, {"Open", "Buka"},
+            {"Downloading", "Mengunduh"}, {"Checking the file", "Memeriksa file"}, {"Open the release page on GitHub to download the APK.", "Buka halaman rilis di GitHub untuk mengunduh APK."},
+            {"Tap Update on Android's screen, then open the game again.", "Ketuk Update di layar Android. Setelah selesai, buka lagi gamenya."},
+            {"The download failed. Try later or use GitHub.", "Unduhan gagal. Coba lagi nanti atau unduh lewat GitHub."},
+            {"The file was not right and was not installed. Try GitHub.", "File unduhan tidak cocok, jadi tidak dipasang. Coba lewat GitHub."},
+            {"Android could not install it. Try GitHub.", "Android tidak bisa memasangnya. Coba lewat GitHub."}};
         if (indo()) for (const auto &p : table) if (!std::strcmp(p.first, en)) return p.second;
         return en;
     }
@@ -427,6 +433,50 @@ namespace android_setup
             if (const auto name = i->path().filename(); name != "stay-here" && !move(i->path(), fs::path(rr_path::kNew) / name, done, total))
                 RUNTIME_ERROR("[setup] could not move " << i->path() << std::endl);
     }
+    // A newer version, told before anything of the game runs: a version that crashes or stays black before its main menu could
+    // not be replaced from inside the app. A normal start does not wait: a release found last time is offered at once, a new
+    // answer over the opening (updateQuestion). Only when the last start never reached the main menu does it wait for GitHub, 6 s
+    // at most. Without an answer (no internet) the game just starts.
+    static bool updateGate() // false: the window was closed
+    {
+        namespace t = android_touch; rr_gfx::load();
+        const std::string mark = t::startingPath(); std::error_code ec; const bool stuck = std::filesystem::exists(mark, ec);
+        if (FILE *f = std::fopen(mark.c_str(), "w")) std::fclose(f);
+        if (!rr_gfx::get(rr_gfx::gUpdate)) return true;
+        if (t::updateState == 0) { t::updateState = 1; std::thread(t::checkUpdate).detach(); }
+        const double since = GetTime(), limit = stuck ? 6.0 : 0.0;
+        while (t::updateState != 2 && GetTime() - since < limit) { if (WindowShouldClose()) return false; if (GetTime() - since > 0.8) show({"Checking for a new version"}); else { BeginDrawing(); ClearBackground(BLACK); EndDrawing(); } }
+        t::Update u;
+        if (t::updateState == 2) { std::lock_guard lock(t::updateMutex); u = t::updateFound; }
+        else
+        {
+            auto m = t::updateRead(); const std::string mine = t::updateMine();
+            if (t::newer(m["tag"], mine.c_str())) u = {m["tag"], m["url"], "", m["pre"] == "1", m["apk"], m["sha"], std::atoll(m["size"].c_str())};
+        }
+        const bool off = !u.tag.empty() && t::updatePutOff(u.tag);
+        RUNTIME_LOG("[update] at the start: " << (u.tag.empty() ? "none" : u.tag) << " after " << int((GetTime() - since) * 1000) << " ms" << (t::updateState != 2 ? ", no answer yet" : t::updateFailed ? ", no internet" : "") << (stuck ? ", the last start never reached the menu" : "") << (off ? ", put off" : "") << std::endl);
+        if (u.tag.empty() || off) return true;
+        const std::string line = u.tag + (u.pre ? " (pre-release)" : "") + (indo() ? ", kamu memakai " : ", you have ") + t::updateMine(), size = std::to_string((u.size + 500000) / 1000000) + " MB";
+        const std::string offer = u.apk.empty() ? "Open the release page on GitHub to download the APK." : indo() ? "Unduh " + size + " dan pasang dari sini. Save tetap ada." : "Download " + size + " and install from here. Saves stay.";
+        for (bool done = false; !done; )
+        {
+            if (WindowShouldClose()) return false;
+            int percent = 0; const int job = u.apk.empty() ? 0 : t::updateJob(percent); const bool busy = job == 1 || job == 2, wait = job == 3;
+            const char *words = job == 1 ? "Downloading" : job == 2 ? "Checking the file" : job == 3 ? "Tap Update on Android's screen, then open the game again." : job == 4 ? "The download failed. Try later or use GitHub."
+                              : job == 5 ? "The file was not right and was not installed. Try GitHub." : job == 6 ? "Android could not install it. Try GitHub." : offer.c_str();
+            const bool web = u.apk.empty() || (job >= 4 && job <= 6); bool no = false, yes = false;
+            show({"A new version is out", line, words}, busy ? (job == 2 ? 1.0f : percent / 100.0f) : -1, [&] {
+                const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), bw = h * 0.5f, bh = h * 0.11f, y = panelBottom + h * 0.06f;
+                if (busy || wait) no = button({w / 2 - bw / 2, y, bw, bh}, busy ? "Cancel" : "Later", false);
+                else { no = button({w / 2 - bw - h * 0.03f, y, bw, bh}, "Later", false); yes = button({w / 2 + h * 0.03f, y, bw, bh}, web ? "GitHub" : "Update", true); }
+            });
+            no = no || IsKeyPressed(KEY_BACK) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT); yes = yes || (!busy && !wait && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN));
+            if (no) { t::updateCancel(); done = !busy; } // a stopped download goes back to the offer
+            else if (yes && (web || !t::updateStart(u))) { OpenURL(u.url.c_str()); t::updateCancel(); done = true; }
+        }
+        t::updateShown = true; t::updateWrite(u, std::time(nullptr));
+        return !WindowShouldClose();
+    }
 }
 bool RumbleSetup() // false: the window was closed
 {
@@ -450,6 +500,7 @@ bool RumbleSetup() // false: the window was closed
         }
     }
     if (rr_path::visible) moveAll();
+    if (!updateGate()) return false;
     const std::string files = rr_path::dir().substr(0, rr_path::dir().size() - 1);
     // Disc images anywhere the player is likely to put them; each one checked once.
     struct Found { std::string path; uint64_t size = 0; bool rumble = false, growing = false; };

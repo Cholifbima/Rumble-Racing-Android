@@ -3,6 +3,7 @@
 // depth live as GPU render targets. Included by gs_diligent_device.cpp.
 #include "runtime/gs/gs_backend.h"
 #include "rr_gfx.h"
+#include "rr_lag.h"
 #include "rr_touch.h"
 #include "rr_path.h"
 #include "runtime/gs/gs_cpu_backend.h"
@@ -180,15 +181,16 @@ class GSHwBackend final : public GSRasterBackend
         std::array<RefCntAutoPtr<IShaderResourceBinding>, 8> srb;
         uint32_t fbp = 0, fbw = 0, w = 0, h = 0; // logical size
         uint64_t drawn = 0, synced = 0;
+        rr_lag::Mark mark; // PS2_TEST_LAG
         bool fresh = true;
     };
     struct Texture
     {
         RefCntAutoPtr<ITexture> tex;
         std::array<RefCntAutoPtr<IShaderResourceBinding>, 8> srb;
-        uint64_t used = 0, bytes = 0;
+        uint64_t used = 0, bytes = 0, born = 0; // born: the present it was made in
         uint8_t amin = 0, amax = 255;
-        bool wide = false; // a menu picture made for wide screens
+        bool wide = false, filmed = false; // a menu picture made for wide screens; left 4:3 because a film was on
         std::array<uint64_t, 3> hash{}; // of the VRAM picture it was made from
     };
     // One guest texture register setting; several may show the same picture.
@@ -670,6 +672,7 @@ class GSHwBackend final : public GSRasterBackend
         fd.Name = "HW GS probe"; device->CreateFence(fd, &probe);
 #if defined(__ANDROID__)
         hw_share::setDone([this] { return fence->GetCompletedValue(); });
+        hw_share::leakTest = [this](const std::function<void(const std::string &)> &say) { return LeakTest(say); };
 #endif
         const uint32_t one = 0xffffffffu;
         MakeTexture(white, 1, 1, {one}, false);
@@ -763,8 +766,28 @@ class GSHwBackend final : public GSRasterBackend
         TextureData data{sub.data(), uint32_t(sub.size())};
         t.tex.Release();
         for (auto &s : t.srb) s.Release();
+#if defined(__ANDROID__)
+        const int way = t.bytes >= 512u << 10 ? hw_share::filmWay.load(std::memory_order_relaxed) : 0;
+        if (way == 1)
+        {
+            // Film frames in the same few textures: some drivers keep memory for every new one (android_leak.inl).
+            d.Usage = USAGE_DEFAULT;
+            for (auto it = filmPool.begin(); it != filmPool.end(); ++it)
+            {
+                const auto &have = (*it)->tex->GetDesc();
+                if (it->use_count() != 1 || have.Width != w || have.Height != h || have.MipLevels != d.MipLevels) continue;
+                t.tex = (*it)->tex; t.srb = (*it)->srb; filmPool.erase(it);
+                ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+                for (uint32_t m = 0; m < levels.size(); ++m)
+                    ctx->UpdateTexture(t.tex, m, 0, Box(0, std::max(w >> m, 1u), 0, std::max(h >> m, 1u)), sub[m], RESOURCE_STATE_TRANSITION_MODE_TRANSITION, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+                return;
+            }
+        }
+#else
+        const int way = 0;
+#endif
         static const bool points = [] { const char *v = std::getenv("PS2_HW_POINTS"); return v && *v == '1'; }();
-        if (points && PointsReady())
+        if ((points || way == 2) && PointsReady())
         {
             // Stage 1 (gpu.cfg, after a GPU stop): no buffer-to-image copy; the texels are drawn into the texture.
             d.Usage = USAGE_DEFAULT; d.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
@@ -1269,6 +1292,7 @@ class GSHwBackend final : public GSRasterBackend
         }
         uint8_t lo = 255, hi = 0;
         std::array<uint64_t, 3> sum{};
+        if (!fresh && e.image && e.image->filmed && !Filming()) fresh = true; // the film is over and the picture still stands: wide now
         if (fresh || recheck)
         {
             Decode(s, w, h, lo, hi);
@@ -1285,19 +1309,35 @@ class GSHwBackend final : public GSRasterBackend
         if (fresh)
         {
             auto &image = images[sum];
+            if (image && image->filmed && !Filming()) image.reset();
             if (!image)
             {
                 static const bool log = std::getenv("PS2_HW_TEXLOG") != nullptr;
                 if (log) std::fprintf(stderr, "[hwtex] %s tbp %x psm %x %ux%u cbp %x\n", e.image ? "changed" : "new", unsigned(t.tbp0), unsigned(t.psm), w, h, unsigned(t.cbp));
                 auto made = std::make_shared<Texture>();
-                made->amin = lo; made->amax = hi; made->hash = sum;
+                made->amin = lo; made->amax = hi; made->hash = sum; made->born = presents;
                 std::vector<uint32_t> wider; uint32_t ww = 0, wh = 0;
-                const auto menu = menuShape && rr_gfx::get(rr_gfx::gScreen) < 3 ? rr_touch::menuPicture.load() : nullptr;
+                auto menu = menuShape && rr_gfx::get(rr_gfx::gScreen) < 3 ? rr_touch::menuPicture.load() : nullptr;
+                if (menu && Filming()) { menu = nullptr; made->filmed = true; } // never for a film's frames (#403)
                 if (menu && menu(decoded, w, h, wider, ww, wh)) { MakeTexture(*made, ww, wh, std::move(wider), mip); made->wide = true; }
                 else if (hd && w * h <= 65536 && w >= 8 && h >= 8) MakeTexture(*made, w * 2, h * 2, Upscale(decoded, w, h), mip);
                 else MakeTexture(*made, w, h, decoded, mip);
                 image = std::move(made);
                 ++uploads;
+            }
+            // A film is a new 512x448 picture (0.9 MB) in the same place for every frame it shows. The cache kept each one until the
+            // next clean-up (every 300 presents): some 270 MB of GPU memory, with Android closing the game on phones with 3 GB
+            // (PowerVR GE8320 on Android 11, 20-40 s after the start, #175-#298). A large picture replaced soon after it was made
+            // is let go at once; the frame being drawn still holds it. PS2_HW_FILMKEEP=1: as before (a test).
+            static const bool keepFilm = [] { const char *v = std::getenv("PS2_HW_FILMKEEP"); return v && *v == '1'; }();
+            if (e.image && e.image != image && !keepFilm && e.image->bytes >= 512u << 10 && e.image->born + 120 > presents)
+            {
+                // So a film is on: at once when the game has just opened one, else after three such frames in half a second.
+                static uint32_t last = 0; static int run = 0; const uint32_t now = rr_touch::now();
+                run = now - last < 500 ? run + 1 : 1; last = now;
+                if (const uint32_t opened = rr_touch::filmOpened.load(); run >= 3 || (opened && now - opened < 4000)) rr_touch::filmTime = now;
+                const auto was = e.image->hash; e.image = image;
+                if (auto at = images.find(was); at != images.end() && at->second && std::count(keepAlive.begin(), keepAlive.end(), at->second) + 1 == at->second.use_count()) { Recycle(at->second); images.erase(at); ++filmDropped; }
             }
             e.image = image;
             if (e.pages.empty())
@@ -1334,6 +1374,15 @@ class GSHwBackend final : public GSRasterBackend
 #else
     static long PageBytes() { return sysconf(_SC_PAGESIZE); }
 #endif
+    // A film's frames look like menu pictures (512x448). A slow phone needs 310 ms to make one wide, so the frames came 350 ms apart
+    // and were never taken for a film (three new pictures in half a second): the opening ran at 3 to 5 pictures a second (#403,
+    // Infinix X669C; #393, OPPO CPH2239). So the film files the game opens count first. PS2_TEST_FILMWIDE=1: as before (a test).
+    static bool Filming()
+    {
+        static const bool off = [] { const char *v = std::getenv("PS2_TEST_FILMWIDE"); return v && *v == '1'; }();
+        const uint32_t now = rr_touch::now(), opened = rr_touch::filmOpened.load(), seen = rr_touch::filmTime.load();
+        return !off && ((opened && now - opened < 4000) || (seen && now - seen < 700));
+    }
     static uint64_t TextureBudget()
     {
         if (const char *v = std::getenv("PS2_HW_BUDGET_MB"); v && *v) return uint64_t(std::atoi(v)) << 20; // a test: a small phone's budget
@@ -1345,6 +1394,80 @@ class GSHwBackend final : public GSRasterBackend
         return ram && ram < 3600 ? 64ull << 20 : ram && ram < 4600 ? 128ull << 20 : ram && ram < 6600 ? 256ull << 20 : 0;
     }
     const uint64_t budget = TextureBudget();
+    std::vector<std::shared_ptr<Texture>> filmPool; // film way 1: textures to write again once no pending draw holds them
+    void Recycle(const std::shared_ptr<Texture> &t)
+    {
+#if defined(__ANDROID__)
+        if (hw_share::filmWay.load(std::memory_order_relaxed) != 1 || !t->tex || t->tex->GetDesc().Usage != USAGE_DEFAULT) return;
+        if (filmPool.size() >= 6) filmPool.erase(filmPool.begin());
+        filmPool.push_back(t);
+#endif
+    }
+#if defined(__ANDROID__)
+    // Which of the renderer's steps make the GPU driver keep memory (android_leak.inl), each done 16 times the way a frame does it.
+    int LeakTest(const std::function<void(const std::string &)> &say)
+    {
+        std::lock_guard lock(mutex);
+        if (!hw_share::gpuKB || !paced) return 0;
+        constexpr uint32_t w = 512, h = 448; constexpr int n = 16;
+        const auto submit = [&] {
+            SignalPace(); ctx->Flush(); ctx->FinishFrame(); device->ReleaseStaleResources();
+            for (int i = 0; i < 400 && paced->GetCompletedValue() + 1 < paceSerial; ++i) std::this_thread::sleep_for(std::chrono::microseconds(500));
+        };
+        const auto settle = [&] {
+            submit(); for (int i = 0; i < 2000 && paced->GetCompletedValue() < paceSerial; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            device->ReleaseStaleResources(); return hw_share::gpuKB(); };
+        RefCntAutoPtr<ITexture> target, read;
+        { TextureDesc d; d.Name = "leak target"; d.Type = RESOURCE_DIM_TEX_2D; d.Width = w; d.Height = h; d.Format = TEX_FORMAT_RGBA8_UNORM; d.BindFlags = BIND_RENDER_TARGET | BIND_SHADER_RESOURCE; device->CreateTexture(d, nullptr, &target);
+          d.Name = "leak readback"; d.BindFlags = BIND_NONE; d.Usage = USAGE_STAGING; d.CPUAccessFlags = CPU_ACCESS_READ; device->CreateTexture(d, nullptr, &read); }
+        if (!target || !read) { say("test: renderer textures refused"); return 0; }
+        const auto clear = [&](int i) {
+            ITextureView *rt[]{target->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET)}; const float c[]{float(i % 8) / 8, 0, 0, 1};
+            ctx->SetRenderTargets(1, rt, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION); ctx->ClearRenderTarget(rt[0], c, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+            ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE); };
+        const auto measure = [&](const char *what, const std::function<void(int)> &once) {
+            if (paced->GetCompletedValue() < paceSerial) { say(std::string("test: ") + what + " left out, the GPU does not finish"); return 1e6; }
+            for (int i = 0; i < 4; ++i) { once(i); submit(); }
+            const long a = settle(); for (int i = 0; i < n; ++i) { once(i); submit(); }
+            const double each = double(settle() - a) / n; char line[160];
+            std::snprintf(line, sizeof line, "test: %s %+.0f KB each, fence %llu of %llu", what, each, (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial); say(line);
+            return each; };
+        // Does what was drawn or uploaded come back (two PowerVR phones showed only black, #309/#322)?
+        const auto check = [&](const char *what, ITexture *from, uint32_t want) {
+            if (paced->GetCompletedValue() < paceSerial) return;
+            Box box(0, w, 0, h); CopyTextureAttribs a(from, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, read, RESOURCE_STATE_TRANSITION_MODE_TRANSITION); a.pSrcBox = &box;
+            ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE); ctx->CopyTexture(a); settle();
+            MappedTextureSubresource m; ctx->MapTextureSubresource(read, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, m); char line[160];
+            if (!m.pData) { say(std::string("test: ") + what + " cannot be read back"); return; }
+            uint32_t wrong = 0, sample = 0;
+            for (uint32_t y = 0; y < h; y += 7) for (uint32_t x = 0; x < w; x += 5) if (const uint32_t v = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(m.pData) + y * m.Stride)[x]; v != want) { ++wrong; sample = v; }
+            ctx->UnmapTextureSubresource(read, 0, 0);
+            std::snprintf(line, sizeof line, "test: %s %s (%u wrong, %08x for %08x)", what, wrong ? "WRONG" : "right", wrong, sample, want); say(line); };
+        measure("submit alone", [](int) {});
+        measure("draw", clear);
+        measure("draw and read back", [&](int i) {
+            clear(i); Box box(0, w, 0, h); CopyTextureAttribs a(target, RESOURCE_STATE_TRANSITION_MODE_TRANSITION, read, RESOURCE_STATE_TRANSITION_MODE_TRANSITION); a.pSrcBox = &box; ctx->CopyTexture(a); });
+        {
+            ITextureView *rt[]{target->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET)}; const float c[]{1, 0, 1, 1};
+            ctx->SetRenderTargets(1, rt, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION); ctx->ClearRenderTarget(rt[0], c, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+            check("a cleared picture", target, 0xffff00ffu);
+        }
+        measure("three submits", [&](int i) { clear(i); ctx->Flush(); clear(i + 1); ctx->Flush(); });
+        static constexpr const char *names[] = {"film frame as a new texture", "film frame in used textures", "film frame by points"};
+        double best = 1e9; int choice = 0;
+        for (int k = 0; k < 3; ++k)
+        {
+            hw_share::filmWay = k;
+            const double each = measure(names[k], [&](int i) {
+                auto t = std::make_shared<Texture>(); MakeTexture(*t, w, h, std::vector<uint32_t>(size_t(w) * h, 0xff000000u + uint32_t(i)), false); Recycle(t); });
+            if (auto t = std::make_shared<Texture>(); true) { MakeTexture(*t, w, h, std::vector<uint32_t>(size_t(w) * h, 0xff3060c0u), false); check(names[k], t->tex, 0xff3060c0u); }
+            if (best > 250 && each < best - 150) { best = each; choice = k; }
+        }
+        filmPool.clear(); hw_share::filmWay = 0; settle();
+        return choice;
+    }
+#endif
+    uint64_t filmDropped = 0; // large pictures let go as soon as the next one took their place
     void DropOldTextures()
     {
         const uint64_t keep = budget ? 120 : 600, keepImage = budget ? 60 : 180;
@@ -1372,8 +1495,8 @@ class GSHwBackend final : public GSRasterBackend
         {
             long pages = 0, resident = 0;
             if (FILE *f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0; std::fclose(f); }
-            std::fprintf(stderr, "[mem] rss %ld MB, pictures %zu (%llu MB, limit %llu MB), targets %zu, depths %zu, gpu behind %llu (waits %llu), stale %llu%c", resident * PageBytes() >> 20,
-                images.size(), (unsigned long long)(total >> 20), (unsigned long long)(budget >> 20), targets.size(), depths.size(),
+            std::fprintf(stderr, "[mem] rss %ld MB, pictures %zu (%llu MB, limit %llu MB, %llu film frames let go), targets %zu, depths %zu, gpu behind %llu (waits %llu), stale %llu%c", resident * PageBytes() >> 20,
+                images.size(), (unsigned long long)(total >> 20), (unsigned long long)(budget >> 20), (unsigned long long)filmDropped, targets.size(), depths.size(),
                 (unsigned long long)behindMost, (unsigned long long)paceWaits, (unsigned long long)staleSeen, 10);
             behindMost = 0; paceWaits = 0;
 #if defined(__ANDROID__)
@@ -1402,7 +1525,22 @@ class GSHwBackend final : public GSRasterBackend
                     // (their size from fdinfo), PowerVR driver handles and the phone's free memory.
                     long pss = 0, avail = 0, dmabuf = 0, dmaCount = 0, pvrCount = 0;
                     if (FILE *f = std::fopen("/proc/self/smaps_rollup", "r")) { char l[160]; while (std::fgets(l, sizeof l, f)) std::sscanf(l, "Pss: %ld", &pss); std::fclose(f); }
-                    if (FILE *f = std::fopen("/proc/meminfo", "r")) { char l[160]; while (std::fgets(l, sizeof l, f)) std::sscanf(l, "MemAvailable: %ld", &avail); std::fclose(f); }
+                    // "other": the phone's memory that is in no list of the kernel, which is mostly what GPU drivers took. Growing while
+                    // the game runs = the driver keeps memory.
+                    long other = 0;
+                    if (FILE *f = std::fopen("/proc/meminfo", "r"))
+                    {
+                        char l[160], name[40]; long kb;
+                        while (std::fgets(l, sizeof l, f))
+                        {
+                            if (std::sscanf(l, "%39[^:]: %ld", name, &kb) != 2) continue;
+                            if (!std::strcmp(name, "MemAvailable")) avail = kb;
+                            else if (!std::strcmp(name, "MemTotal")) other += kb;
+                            else for (const char *n : {"MemFree", "Buffers", "Cached", "SwapCached", "AnonPages", "Slab", "KernelStack", "PageTables"}) if (!std::strcmp(name, n)) other -= kb;
+                        }
+                        std::fclose(f);
+                    }
+                    static int reads = 0; const long graphics = hw_share::gpuKB && reads++ < 30 ? hw_share::gpuKB() : -1;
                     if (DIR *d = opendir("/proc/self/fd"))
                     {
                         while (dirent *e = readdir(d))
@@ -1417,7 +1555,7 @@ class GSHwBackend final : public GSRasterBackend
                         }
                         closedir(d);
                     }
-                    std::fprintf(stderr, "[mem] gpu: pss %ld MB, dma-buf %ld MB in %ld, pvr handles %ld, phone free %ld MB%c", pss >> 10, dmabuf >> 20, dmaCount, pvrCount, avail >> 10, 10);
+                    std::fprintf(stderr, "[mem] gpu: pss %ld MB, dma-buf %ld MB in %ld, pvr handles %ld, phone free %ld MB, other %ld MB, graphics %ld MB%c", pss >> 10, dmabuf >> 20, dmaCount, pvrCount, avail >> 10, other >> 10, graphics < 0 ? -1 : graphics >> 10, 10);
                     busy = false;
                 }).detach();
 #endif
@@ -1445,7 +1583,7 @@ class GSHwBackend final : public GSRasterBackend
         Item i; i.pso = pso; i.first = first; i.count = count; i.srb = srb; i.stencil = stencil;
         std::copy(sc, sc + 4, i.sc);
         p.items.push_back(i);
-        ++drawCounter; t->drawn = drawCounter;
+        ++drawCounter; t->drawn = drawCounter; if (rr_lag::on()) t->mark = rr_lag::drawing;
     }
     static uint32_t Key(uint32_t ate, const Resolved &r, bool zwrite, bool color, uint32_t stencil)
     {
@@ -1977,7 +2115,7 @@ public:
     ~GSHwBackend() override
     {
 #if defined(__ANDROID__)
-        hw_share::setDone(nullptr);
+        hw_share::setDone(nullptr); hw_share::leakTest = nullptr;
 #endif
         if (specThread.joinable())
         {
@@ -2079,6 +2217,7 @@ public:
                 ctx->TransitionResourceStates(1, &done);
                 hw_share::release(device, ctx, s.tex);
                 ctx->EnqueueSignal(fence, s.serial = ++serial);
+                if (rr_lag::on()) { s.frame.mark = t->mark; s.frame.mark.latch = rr_lag::now(); }
                 pace::note('d', (long long)serial); sent = &s; lastDrawn = t->drawn; lastFbp = fbp;
                 break;
             }
@@ -2226,6 +2365,12 @@ public:
                 for (uint32_t x = 0; x < best->w; ++x) dst[x] = src[x] | 0xff000000u;
             }
             ctx->UnmapTextureSubresource(best->tex, 0, 0);
+            if (static uint64_t looks = 0; looks++ % 300 == 60 && looks < 300 * 40) // is it only black (#309, #322)? The share of pixels with light, and the lightest
+            {
+                size_t lit = 0, all = 0; uint32_t top = 0;
+                for (size_t i = 0; i + 4 <= out.pixels.size(); i += 4 * 61) { const uint32_t v = std::max({out.pixels[i], out.pixels[i + 1], out.pixels[i + 2]}); ++all; lit += v > 16; top = std::max(top, v); }
+                std::fprintf(stderr, "[mem] picture %ux%u: %zu%% lit, lightest %u%c", best->w, best->h, all ? lit * 100 / all : 0, top, 10);
+            }
             out.width = out.stride = best->w; out.height = best->h;
             out.displayFbp = out.sourceFbp = best->fbp;
             ++readbacks;

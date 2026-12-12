@@ -13,7 +13,7 @@
 #include <cstdint>
 namespace rr_gfx
 {
-    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gStuntAssist, gStick, gAutoSteer, gFixedStick, gPedalSlide, gAutoRes, gVersion, gUpdate, gCount };
+    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gStuntAssist, gStick, gAutoSteer, gFixedStick, gPedalSlide, gAutoRes, gVersion, gUpdate, gLoud, gFilms, gCount };
     struct Option { const char *key, *label; int count, first; const char *names[6]; };
     // Defaults: the owner's own settings for the open test (gyro and bug reports stay off until the player turns them on).
     inline constexpr Option kOption[gCount] = {
@@ -38,13 +38,15 @@ namespace rr_gfx
         {"bug_reports", "Bug reports", 2, 0, {"Off", "On"}},
         {"bug_reports_asked", "", 2, 0, {"No", "Yes"}},
         {"stunt_assist", "Stunt assist", 2, 0, {"Off", "On"}},
-        {"steer_stick", "Steering", 2, 0, {"Arrows", "Analog stick"}},
+        {"steer_stick", "Steering", 3, 0, {"Arrows", "Analog stick", "Arrows + stick"}},
         {"auto_steer", "Auto steer", 2, 0, {"Off", "On"}},
         {"fixed_stick", "Fixed stick", 2, 0, {"Off", "On"}},
         {"slide_pedals", "Slide gas, brake and drift", 2, 1, {"Off", "On"}}, // was pedal_slide (off by default)
         {"auto_res", "Auto quality", 2, 1, {"Off", "On"}}, // lowers gRes after a race the GPU could not keep up with, gDetail after one the CPU could not
         {"build_version", "Build version", 2, 0, {"Off", "On"}}, // the version and build in the top left corner
-        {"update_check", "Check for updates", 2, 1, {"Off", "On"}}}; // a newer release on GitHub, told on the main menu (android_update.inl)
+        {"update_check", "Check for updates", 2, 1, {"Off", "On"}}, // a newer release on GitHub, told when the app opens (android_update.inl)
+        {"loudness", "Loudness", 3, 1, {"PS2", "Loud", "Extra loud"}}, // the game's own sound is about 4 dB under other phone games (ps2_audio.cpp)
+        {"films", "Films", 2, 1, {"4:3 original", "Full screen"}}}; // the EA logo and the intro, stretched to the screen's shape (#386)
     inline constexpr int kFpsOrder[5] = {1, 4, 0, 2, 3}; // 30, 45, 60, 90, 120 (45 came later: the numbers in graphics.cfg stay)
     inline int turned(Id id, int v, int d) // the value after a step of d
     {
@@ -54,12 +56,13 @@ namespace rr_gfx
     }
     struct Scale { unsigned x, y; };
     inline constexpr Scale kScale[6] = {{1, 1}, {2, 2}, {3, 2}, {3, 3}, {4, 3}, {5, 4}};
+    // Dust and fire are on in every one: without them the wheels do not burn after a power-up (players took it for a bug).
     // Everything a preset decides; the screen shape, the fps limit and the counter stay the player's.
     inline constexpr int kPresets = 5;
     inline constexpr const char *kPresetName[kPresets] = {"Very low", "Low", "Medium", "High", "Ultra"};
     inline constexpr Id kPresetIds[] = {gRes, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur};
     inline constexpr int kPreset[kPresets][12] = {
-{0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0}, {2, 2, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0},
+{0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0}, {1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0}, {2, 2, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0},
         {3, 2, 0, 1, 2, 1, 1, 1, 1, 1, 1, 1}, {4, 3, 1, 1, 4, 1, 1, 1, 1, 1, 1, 1}};
 
 #if defined(__ANDROID__)
@@ -99,12 +102,24 @@ namespace rr_gfx
             FILE *f = std::fopen(RR_GFX_FILE, "r"); fresh = !f;
             if (f)
             {
-                char row[96], key[48]; int v;
+                char row[96], key[48]; int v; bool dustKnown = false;
                 while (std::fgets(row, sizeof row, f))
                     if (std::sscanf(row, "%47[^=]=%d", key, &v) == 2)
+                    {
+                        dustKnown = dustKnown || !std::strcmp(key, "dust_in_presets");
                         for (int i = 0; i < gCount; ++i)
                             if (!std::strcmp(key, kOption[i].key) && v >= 0 && v < kOption[i].count) value[i] = v;
+                    }
                 std::fclose(f);
+                // Once: up to 1.0.2 the two lowest presets had dust and fire off. Where the rest is still one of them (the
+                // resolution and the world detail may have been lowered by themselves), the player never chose that.
+                if (!dustKnown && !value[gDust])
+                    for (int p = 0; p < 2; ++p)
+                    {
+                        bool same = true;
+                        for (int i = 2; i < 12; ++i) same = same && (kPresetIds[i] == gDust || value[kPresetIds[i]] == kPreset[p][i]);
+                        if (same) value[gDust] = 1;
+                    }
             }
         });
     }
@@ -114,6 +129,7 @@ namespace rr_gfx
         if (FILE *f = std::fopen(RR_GFX_FILE, "w"))
         {
             for (int i = 0; i < gCount; ++i) std::fprintf(f, "%s=%d\n", kOption[i].key, value[i].load());
+            std::fprintf(f, "dust_in_presets=1\n");
             std::fclose(f);
         }
     }

@@ -2,9 +2,12 @@
     // It keeps the game's look (its own silver frame and font from the disc) and drives the game's own pause code.
     enum PausePage { pMain, pAudio, pGraphics, pAsk, pControls, pCheat };
     static PausePage pausePage = pMain, settingsBack = pMain; // settingsBack: where the settings' back arrow goes
-    // Buttons (arrows), PS2 style (analog stick: hold stunt and lean it) or gyro; shared with the main menu's settings.
-    static int controlPreset() { const int stick = rr_gfx::get(rr_gfx::gStick), tilt = rr_gfx::get(rr_gfx::gGyro); return !tilt ? stick : !stick ? 2 : -1; }
-    static void useControlPreset(int p) { rr_gfx::value[rr_gfx::gStick] = p == 1; rr_gfx::value[rr_gfx::gGyro] = p == 2; rr_gfx::save(); }
+    // Buttons (arrows), PS2 style (analog stick: hold stunt and lean it), PS2 + arrows (arrows on the ground; in the air
+    // the stick and the hold-to-stunt button, #337) or gyro; shared with the main menu's settings.
+    static constexpr int kControlPresets = 4;
+    static constexpr const char *kControlName[kControlPresets] = {"Buttons", "PS2 style", "PS2 + arrows", "Gyro"};
+    static int controlPreset() { const int stick = rr_gfx::get(rr_gfx::gStick), tilt = rr_gfx::get(rr_gfx::gGyro); return !tilt ? stick : !stick ? 3 : -1; }
+    static void useControlPreset(int p) { rr_gfx::value[rr_gfx::gStick] = p == 3 ? 0 : p; rr_gfx::value[rr_gfx::gGyro] = p == 3; rr_gfx::save(); }
     struct PauseInput { bool down = false, released = false, pressed = false, armed = false; Vector2 start{}, now{}; } press;
     static constexpr Color kYellow{255, 230, 0, 255}, kText{240, 240, 240, 255};
     static bool fingerOn(Rectangle r) { return press.down && press.armed && CheckCollisionPointRec(press.start, r) && CheckCollisionPointRec(press.now, r); }
@@ -219,9 +222,8 @@
         }
         else if (pausePage == pControls) // as the main menu's Controls
         {
-            static constexpr const char *names[3] = {"Buttons", "PS2 style", "Gyro"};
             const int now = controlPreset();
-            if (const int d = choice(line(0), "Control preset", now < 0 ? "Custom" : names[now], 0.50f * H)) useControlPreset(now < 0 ? 0 : (now + d + 3) % 3);
+            if (const int d = choice(line(0), "Control preset", now < 0 ? "Custom" : kControlName[now], 0.50f * H)) useControlPreset(now < 0 ? 0 : (now + d + kControlPresets) % kControlPresets);
             if (strip(line(1), "Layout", true)) { editing = true; editorSample = front; fingers.clear(); press.armed = false; return; }
             if (strip(line(2), "Gameplay", true)) { tab = 3; settingsBack = pControls; go(pGraphics); return; }
             if (strip(line(3), "Gamepad", true)) { padPage = true; press.armed = false; return; }

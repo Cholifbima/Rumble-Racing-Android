@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <string>
+#include "rr_lag.h"
 struct AHardwareBuffer;
 namespace hw_share
 {
@@ -12,7 +14,13 @@ namespace hw_share
     inline std::atomic<bool> testRunning{false};  // the GPU test is going on: the opening screen goes on by itself
     inline std::atomic<int> ladderNext{-1};       // PowerVR: set when the GPU stopped: the step the next start uses, 4 when none is left          // PowerVR: the depth step in use (gpu.cfg depth=), shown with the full counter
     inline std::atomic<uint32_t> gpuMicros{0};    // GS thread: smoothed GPU time of a frame
-    struct Frame { AHardwareBuffer *buffer = nullptr; uint32_t width = 0, height = 0, generation = 0; int slot = -1; };
+    // The GPU driver's memory (android_leak.inl): gpuKB reads it, leakTest measures the renderer's side and returns the film way:
+    // 0 a new texture for each film frame, 1 the same few textures written again, 2 new ones drawn with points.
+    inline std::function<long()> gpuKB;
+    inline std::function<int(const std::function<void(const std::string &)> &)> leakTest;
+    inline std::atomic<int> filmWay{0};
+    struct Frame { AHardwareBuffer *buffer = nullptr; uint32_t width = 0, height = 0, generation = 0; int slot = -1; rr_lag::Mark mark; };
+    inline std::atomic<bool> inUse{false};        // pictures go to the display this way
     inline std::atomic<uint64_t> shown{0};        // pictures that reached the screen
     void submit(const Frame &frame, uint64_t serial); // GS thread: complete once done() reaches serial
     void setDone(std::function<uint64_t()> done);     // GS thread: last finished serial; null stops the display's use

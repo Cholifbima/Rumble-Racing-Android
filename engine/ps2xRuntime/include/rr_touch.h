@@ -13,12 +13,13 @@ namespace rr_touch
 {
     // The renderer's own lines ([gs] [gpu] [mem] [pso]), kept for bug reports: on some phones (MediaTek, report #96/#99)
     // system lines push them out of logcat before the report is sent.
+    inline std::atomic<bool> testRaceOver{false}; // PS2_TEST_REPLAY: the race has ended, its replay comes next
     inline std::mutex gameLogMutex;
     inline std::deque<std::string> gameLog;
     inline void keepGameLine(const char *line)
     {
-        for (const char *tag : {"[gs]", "[gpu]", "[mem]", "[pso]", "[race]", "[watch]", "[pad]"})
-            if (std::strstr(line, tag)) { std::lock_guard lock(gameLogMutex); gameLog.emplace_back(line); if (gameLog.size() > 160) gameLog.pop_front(); return; }
+        for (const char *tag : {"[gs]", "[gpu]", "[mem]", "[pso]", "[race]", "[watch]", "[app]", "[pad]", "rubbish", "[drawlist]", "[emitter]", "[draw]"})
+            if (std::strstr(line, tag)) { std::lock_guard lock(gameLogMutex); gameLog.emplace_back(line); if (gameLog.size() > 200) gameLog.erase(gameLog.begin() + 40); return; } // the first 40 (start, display) and the newest
     }
     inline std::string gameLines() { std::lock_guard lock(gameLogMutex); std::string s; for (const auto &l : gameLog) { s += l; s += char(10); } return s; }
     // bits 0-15 pressed (the game's masks: d-pad/start/select in the high byte), 16-23 lx, 24-31 ly, 32-39 rx, 40-47 ry
@@ -60,6 +61,7 @@ namespace rr_touch
     inline std::atomic<bool> menuFiles{false}; // the wide pictures come from files (their painted words taken out)
     inline std::atomic<uint32_t> introTime{0}; inline std::atomic<bool> introGo{false}; // the opening screen: on now; left by the player
     inline std::atomic<uint32_t> wideShown{0}; // when one was last drawn
+    inline std::atomic<uint32_t> filmTime{0}, filmOpened{0}; // when a film frame was last drawn; when the game last opened a .FLM file
     inline std::function<std::string()> eeState; // freeze reports: the game's threads (pc, what each waits for), set by PS2Runtime::run
     inline std::atomic<uint64_t> gpuFrames{0}, gpuWaits{0}; // frames paced, and those that had to wait for the GPU (auto resolution)
     inline std::atomic<int> hwTestMode{0}; // a test report's picture (round 3, #172): 1-5 leave out or change draws by blending, stencil, depth

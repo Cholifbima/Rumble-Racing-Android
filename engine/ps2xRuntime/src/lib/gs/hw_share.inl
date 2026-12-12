@@ -15,9 +15,9 @@ namespace hw_share
 // Pictures wait here in order. The display takes one per refresh, so a picture that finishes a little
 // early or late still gets its own refresh: "latest wins" showed only 56 of 60 of them.
 namespace { std::mutex g_mutex; Frame g_current; int g_before = -1; std::function<uint64_t()> g_done; std::deque<std::pair<Frame, uint64_t>> g_queue; }
-void submit(const Frame &f, uint64_t serial) { std::lock_guard lock(g_mutex); g_queue.emplace_back(f, serial); }
-void setDone(std::function<uint64_t()> done) { std::lock_guard lock(g_mutex); g_done = std::move(done); g_queue.clear(); }
-void withdraw() { std::lock_guard lock(g_mutex); g_queue.clear(); g_current = {}; }
+void submit(const Frame &f, uint64_t serial) { inUse = true; std::lock_guard lock(g_mutex); g_queue.emplace_back(f, serial); }
+void setDone(std::function<uint64_t()> done) { std::lock_guard lock(g_mutex); g_done = std::move(done); g_queue.clear(); if (!g_done) inUse = false; }
+void withdraw() { inUse = false; std::lock_guard lock(g_mutex); g_queue.clear(); g_current = {}; }
 bool writable(int slot)
 {
     std::lock_guard lock(g_mutex);
@@ -33,6 +33,9 @@ bool latest(Frame &f)
         size_t ready = 0;
         while (ready < g_queue.size() && g_queue[ready].second <= done) ++ready;
         for (; ready > 2; --ready) g_queue.pop_front(); // at most one picture stays waiting
+        // ... and not for long: one that waits through 20 refreshes is a spare that only makes every picture a refresh older.
+        static int spare = 0; spare = ready > 1 ? spare + 1 : 0;
+        if (rr_lag::quick() && spare >= 20) { g_queue.pop_front(); --ready; spare = 0; }
         if (ready)
         {
             g_before = g_current.slot; g_current = g_queue.front().first;

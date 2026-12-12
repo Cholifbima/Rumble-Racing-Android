@@ -1,6 +1,10 @@
 // Bug reports from the game: POST /api/report takes one, the rest is a page for the owner (secret ADMIN_KEY).
 // The body is "RRB1", the text's length (u32, little endian), JSON text, then an optional PNG.
-const MAX_BODY = 2_300_000, MAX_TEXT = 700_000, MAX_PNG = 1_900_000, PER_HOUR = 15, MAX_REPORTS = 300;
+const MAX_BODY = 2_300_000, MAX_TEXT = 700_000, MAX_PNG = 1_900_000, PER_HOUR = 15;
+// D1's free plan holds 500 MB. Above DB_TEXT_ONLY a report comes without its picture and no capture is taken (pictures are three
+// quarters of the space); above DB_FULL nothing is (503: the game keeps the report and tries again later).
+const DB_TEXT_ONLY = 350e6, DB_FULL = 450e6;
+const dbSize = async env => (await env.DB.prepare('SELECT 1').run()).meta.size_after || 0;
 const enc = new TextEncoder(), dec = new TextDecoder();
 const now = () => Math.floor(Date.now() / 1000);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -34,6 +38,7 @@ async function takeCapture(request, env) {
   if (body.length < 25 || body.length > MAX_PART + 64 || dec.decode(body.subarray(0, 4)) !== 'RRC1') return plain('bad', 400);
   const token = dec.decode(body.subarray(4, 20)), v = new DataView(body.buffer), part = v.getUint16(20, true), parts = v.getUint16(22, true);
   if (!/^[0-9a-f]{16}$/.test(token) || !parts || parts > MAX_PARTS || part >= parts) return plain('bad', 400);
+  if (await dbSize(env) >= DB_TEXT_ONLY) return plain('no room', 413); // the game drops the capture
   const r = await env.DB.prepare("SELECT id FROM reports WHERE json_extract(data, '$.capture') = ? ORDER BY id DESC LIMIT 1").bind(token).first();
   if (!r) return plain('no report', 404);
   await env.DB.prepare('INSERT OR REPLACE INTO captures (id, part, parts, bytes) VALUES (?, ?, ?, ?)').bind(r.id, part, parts, body.slice(24).buffer).run();
@@ -52,11 +57,17 @@ async function take(request, env) {
   try { d = JSON.parse(text); } catch { return plain('bad', 400); }
   if (!d || typeof d !== 'object' || Array.isArray(d)) return plain('bad', 400);
   const isPng = png.length > 8 && png.length <= MAX_PNG && png[0] === 0x89 && png[1] === 0x50 && png[2] === 0x4e && png[3] === 0x47;
-  const { n: count } = await env.DB.prepare('SELECT COUNT(*) n FROM reports').first();
-  if (count >= MAX_REPORTS) return plain('full', 503);
+  // Automatic reports that mostly repeat: three of a kind from one phone model and version are enough. 'ok', so the game drops it.
+  const repeats = d.auto && ['Otomatis: low memory', 'Otomatis: gambar'].find(k => String(d.text).startsWith(k));
+  if (repeats) {
+    const { n: same } = await env.DB.prepare('SELECT COUNT(*) n FROM reports WHERE phone = ? AND version = ? AND substr(text, 1, ?) = ?').bind(cut(d.phone, 80), cut(d.version, 20), repeats.length, repeats).first();
+    if (same >= 3) return plain('ok');
+  }
+  const size = await dbSize(env);
+  if (size >= DB_FULL) return plain('full', 503);
   const r = await env.DB.prepare('INSERT INTO reports (created, version, phone, android, text, track, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .bind(now(), cut(d.version, 20), cut(d.phone, 80), cut(d.android, 30), cut(d.text, 500), cut(d.track, 60), text).run();
-  if (isPng) await env.DB.prepare('INSERT INTO shots VALUES (?, ?)').bind(r.meta.last_row_id, png.slice().buffer).run();
+  if (isPng && size < DB_TEXT_ONLY) await env.DB.prepare('INSERT INTO shots VALUES (?, ?)').bind(r.meta.last_row_id, png.slice().buffer).run();
   return plain('ok');
 }
 

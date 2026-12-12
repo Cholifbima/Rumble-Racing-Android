@@ -641,6 +641,7 @@ static void CaptureInspectorFrame(const std::vector<uint8_t> &pixels, uint32_t w
 #include "android_pick.inl"
 #include "android_touch.inl"
 #include "android_setup.inl"
+#include "android_leak.inl"
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -660,7 +661,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         Texture2D shared{};
         if (android_display::sharedTexture(shared))
         {
-            if (!android_display::sharedShown) UnloadTexture(tex);
+            if (!android_display::sharedShown) { if (android_leak::ring.owns(tex.id)) android_leak::ring.clear(); else UnloadTexture(tex); }
             android_display::sharedShown = true;
             tex = shared;
             outWidth = s_lastWidth = uint32_t(tex.width); outHeight = s_lastHeight = uint32_t(tex.height);
@@ -706,6 +707,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &usedPreferredDisplaySource))
     {
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);
+#if defined(__ANDROID__)
+        if (!android_leak::put(tex, blank.data, FB_WIDTH, FB_HEIGHT))
+#endif
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
         outWidth = FB_WIDTH;
@@ -761,6 +765,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     // local: frames larger than the PS2 size (hardware renderer) get their own texture.
     if (width > FB_WIDTH || height > FB_HEIGHT)
     {
+#if defined(__ANDROID__)
+        if (android_leak::put(tex, s_scratch.data(), int(width), int(height))) { outWidth = width; outHeight = height; s_hasUploadedFrame = true; return; }
+#endif
         if (tex.width != int(width) || tex.height != int(height))
         {
             Image image{s_scratch.data(), int(width), int(height), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -772,7 +779,11 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         outWidth = width; outHeight = height; s_hasUploadedFrame = true;
         return;
     }
-    if (tex.width != FB_WIDTH || tex.height != FB_HEIGHT)
+    if ((tex.width != FB_WIDTH || tex.height != FB_HEIGHT)
+#if defined(__ANDROID__)
+        && !android_leak::way
+#endif
+    )
     {
         Image image = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
         UnloadTexture(tex); tex = LoadTextureFromImage(image); UnloadImage(image);
@@ -799,6 +810,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
     }
 
+#if defined(__ANDROID__)
+    if (!android_leak::put(tex, s_uploadBuffer.data(), FB_WIDTH, FB_HEIGHT))
+#endif
     UpdateTexture(tex, s_uploadBuffer.data());
     outWidth = width;
     outHeight = height;
@@ -1074,6 +1088,7 @@ bool PS2Runtime::initialize(const char *title)
             (hidden ? FLAG_WINDOW_HIDDEN | FLAG_WINDOW_ALWAYS_RUN : 0));
 #if defined(__ANDROID__)
         InitWindow(0, 0, title); // local: full native screen
+        android_display::guardMouse();
 #else
         InitWindow(display.width, display.height, title);
 #endif
@@ -2758,6 +2773,9 @@ void PS2Runtime::run()
     SetTextureFilter(frameTex, appliedDisplay.filter == DisplayFilter::Smooth ?
         TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
 
+#if defined(__ANDROID__)
+    android_leak::start();
+#endif
     std::atomic<bool> gameThreadFinished{false};
     PS2Inspector inspector;
     m_inspector = inspector.enabled() ? &inspector : nullptr;
@@ -2881,6 +2899,7 @@ void PS2Runtime::run()
             rr_touch::wide = view / (4.0f / 3);
             if (shape == 4) aspect = full; // stretched, the menus too
             else if (frames > 3) aspect = view;
+            else if (const uint32_t film = rr_touch::filmTime.load(); film && rr_touch::now() - film < 400 && rr_gfx::get(rr_gfx::gFilms) && wide && shape < 3) aspect = view;
             rr_hud::racing = phase == 4 && !menu && m_memory.getRDRAM()[0x1f21d0] == 1;
             rr_touch::hud = frames > 3 ? view / (4.0f / 3) : 1.0f;
         }
@@ -2914,8 +2933,14 @@ void PS2Runtime::run()
         android_touch::draw(m_memory.getRDRAM(), dstRect);
         if (rr_hud::racing && !rr_touch::front) android_overlay::draw();
         pace::note('s', android_display::shownSlot);
+        android_display::lag::before();
 #endif
         EndDrawing();
+#if defined(__ANDROID__)
+        android_display::lag::after();
+        android_display::waitRefresh(android_touch::refresh);
+        if (GetAndroidApp()->destroyRequested) { requestStop(); break; } // seen here, raylib would not notice
+#endif
 
         if (WindowShouldClose())
         {

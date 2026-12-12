@@ -1,9 +1,37 @@
     // local: a newer release (or pre-release) on GitHub. Checked once per start on a thread when the setting is on;
-    // only the release list is asked for (GitHub sees the address and a generic user agent). Shown once on the main menu; the player may download and install from there (Updater.java).
+    // only the release list is asked for (GitHub sees the address and a generic user agent). Shown as soon as the app opens, before the
+    // game starts (updateGate in android_setup.inl), so a version that never reaches its menu can still be replaced; an answer that comes
+    // later is shown over the opening or on the main menu. The player may download and install from there (Updater.java).
     static constexpr const char *kReleases = "https://api.github.com/repos/Cholifbima/Rumble-Racing-Android/releases?per_page=10";
     struct Update { std::string tag, url, name; bool pre = false; std::string apk, sha; int64_t size = 0; };
     static std::mutex updateMutex; static Update updateFound; static std::atomic<int> updateState{0}; // 0 not asked, 1 asking, 2 done
-    static bool updateShown = false;
+    static bool updateShown = false, updateMenuSeen = false;
+    static std::atomic<bool> updateFailed{false}; // no answer from GitHub
+    // update.cfg: the last newer release found (for a start where the answer is slow) and when it was put off. starting.tmp stands
+    // from the opening of the app to the first main menu: still there = the last start never got that far.
+    static std::string updatePath() { return rr_path::dir() + "update.cfg"; }
+    static std::string startingPath() { return rr_path::dir() + "starting.tmp"; }
+    static std::map<std::string, std::string> updateRead()
+    {
+        std::map<std::string, std::string> m; char row[700];
+        if (FILE *f = std::fopen(updatePath().c_str(), "r")) { while (std::fgets(row, sizeof row, f)) if (char *e = std::strchr(row, '=')) { *e = 0; std::string v = e + 1; while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back(); m[row] = v; } std::fclose(f); }
+        return m;
+    }
+    static void updateWrite(const Update &u, long long later)
+    {
+        if (u.tag.empty()) { std::remove(updatePath().c_str()); return; }
+        if (FILE *f = std::fopen(updatePath().c_str(), "w"))
+        {
+            std::fprintf(f, "tag=%s\nurl=%s\npre=%d\napk=%s\nsha=%s\nsize=%lld\nlater=%lld\n", u.tag.c_str(), u.url.c_str(), int(u.pre), u.apk.c_str(), u.sha.c_str(), (long long)(u.size), later);
+            std::fclose(f);
+        }
+    }
+    static bool updatePutOff(const std::string &tag) // "Later" a moment ago: the app may have opened itself again (the GPU test)
+    {
+        auto m = updateRead(); const long long at = std::atoll(m["later"].c_str()), now = std::time(nullptr);
+        return m["tag"] == tag && at && now >= at && now - at < 600;
+    }
+    static std::string updateMine() { std::string v = property("debug.rumble.version"); return v.empty() ? std::string(kVersion) : v; } // a test: as an older version sees it
 
     static std::string get(const std::string &url, size_t limit) // the body, empty on any failure
     {
@@ -85,7 +113,8 @@
     static void updateCancel() { Jvm j; if (jclass k = j.env ? updater(j.env) : nullptr) j.env->CallStaticVoidMethod(k, j.env->GetStaticMethodID(k, "cancel", "()V")); }
     static void checkUpdate() // on a thread
     {
-        std::string mine = property("debug.rumble.version"); if (mine.empty()) mine = kVersion; // a test: as an older version sees it
+        const std::string mine = updateMine();
+        if (const std::string slow = property("debug.rumble.update_slow"); !slow.empty()) std::this_thread::sleep_for(std::chrono::seconds(std::atoi(slow.c_str()))); // a test
         const std::string s = get(kReleases, 1u << 20); Update best;
         // "upload_url" comes once per release, before its html_url, author, tag_name, name, draft and prerelease.
         for (size_t at = s.find("\"upload_url\":"); at != std::string::npos; )
@@ -97,18 +126,24 @@
             at = next;
         }
         RUNTIME_LOG("[update] " << s.size() << " bytes from GitHub, newest above " << mine << ": " << (best.tag.empty() ? "none" : best.tag) << (best.apk.empty() ? "" : ", can be installed from here") << std::endl);
-        { std::lock_guard lock(updateMutex); updateFound = best; }
+        if (s.empty()) updateFailed = true;
+        else
+        {
+            long long later = 0; if (!best.tag.empty() && updateRead()["tag"] == best.tag) later = std::atoll(updateRead()["later"].c_str());
+            updateWrite(best, later); std::lock_guard lock(updateMutex); updateFound = best;
+        }
         updateState = 2;
     }
-    // On the main menu, after the bug report question: once per start.
+    // When the start did not show it (a slow answer): over the opening or on the main menu, after the bug report question, once per start.
     static bool updateQuestion()
     {
+        const uint32_t fe = peek<uint32_t>(0x1f28fc); const bool menu = fe && rr_touch::fresh(rr_touch::menu.listTime) && peek<int16_t>(fe) == 100;
+        if (menu && !updateMenuSeen) { updateMenuSeen = true; std::remove(startingPath().c_str()); }
         if (!rr_gfx::get(rr_gfx::gUpdate) || updateShown) return false;
         if (updateState == 0) { updateState = 1; std::thread(checkUpdate).detach(); return false; }
-        const uint32_t fe = peek<uint32_t>(0x1f28fc);
-        if (updateState != 2 || !fe || !rr_touch::fresh(rr_touch::menu.listTime) || peek<int16_t>(fe) != 100) return false;
+        if (updateState != 2 || (!menu && updateMenuSeen)) return false;
         Update u; { std::lock_guard lock(updateMutex); u = updateFound; }
-        if (u.tag.empty()) { updateShown = true; return false; }
+        if (u.tag.empty() || updatePutOff(u.tag)) { updateShown = true; return false; }
         feel(); publish(0); focusPage(5310); rr_touch::front = 2; rr_touch::busy = rr_touch::now(); broad = 1.10f; italic = true;
         const float wide = 1.40f * H, high = 0.54f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 130}); DrawRectangleRec(box, Color{4, 4, 10, 215}); silver(box);
@@ -157,7 +192,7 @@
             if (pill(right, "Update", true)) { press.armed = false; if (!updateStart(u)) { OpenURL(u.url.c_str()); done = true; } }
             done = done || later;
         }
-        if (done) { updateShown = true; press.armed = false; }
+        if (done) { updateShown = true; press.armed = false; updateWrite(u, std::time(nullptr)); }
         broad = 1; italic = false;
         return true;
     }

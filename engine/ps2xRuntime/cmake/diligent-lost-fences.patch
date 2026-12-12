@@ -1,0 +1,156 @@
+diff --git a/Graphics/GraphicsEngineVulkan/include/CommandQueueVkImpl.hpp b/Graphics/GraphicsEngineVulkan/include/CommandQueueVkImpl.hpp
+index 7436048d8..a920608f9 100644
+--- a/Graphics/GraphicsEngineVulkan/include/CommandQueueVkImpl.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/CommandQueueVkImpl.hpp
+@@ -85,7 +85,13 @@ public:
+         return m_CommandQueueId;
+     }
+ 
++    // local: a later submission to the same queue is known to have finished, so this one has too,
++    // whatever the driver says about its own fence (PowerVR GE8320 loses some).
++    void SetDone() { m_Done.store(true); }
++    bool IsDone() const { return m_Done.load(); }
++
+ private:
++    std::atomic<bool>                  m_Done{false};
+     const SoftwareQueueIndex           m_CommandQueueId;
+     const Uint8                        m_NumSemaphores; // same as NumContexts
+     VulkanUtilities::RecycledFence     m_Fence;
+diff --git a/Graphics/GraphicsEngineVulkan/include/FenceVkImpl.hpp b/Graphics/GraphicsEngineVulkan/include/FenceVkImpl.hpp
+index 798e64909..c3efeb604 100644
+--- a/Graphics/GraphicsEngineVulkan/include/FenceVkImpl.hpp
++++ b/Graphics/GraphicsEngineVulkan/include/FenceVkImpl.hpp
+@@ -85,6 +85,7 @@ public:
+ 
+ private:
+     Uint64 InternalGetCompletedValue();
++    void   PassOver(size_t Count); // the first Count sync points: finished, though their fences do not say so
+ 
+     VulkanUtilities::SemaphoreWrapper m_TimelineSemaphore;
+ 
+@@ -98,6 +99,10 @@ private:
+     std::mutex                m_SyncPointsGuard; // Protects access to the m_SyncPoints
+     std::deque<SyncPointData> m_SyncPoints;
+ 
++    // local: passed over because a later one finished; kept until their fences signal, so none is reset while in use.
++    std::deque<SyncPointVkPtr> m_PassedOver;
++    Uint64                     m_NumPassedOver = 0;
++
+ #ifdef DILIGENT_DEVELOPMENT
+     size_t m_MaxSyncPoints = 0;
+ #endif
+diff --git a/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp
+index bd888f668..c67ab33a1 100644
+--- a/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp
+@@ -29,6 +29,8 @@
+ #include <thread>
+ 
+ #include "CommandQueueVkImpl.hpp"
++
++#include <cstdlib>
+ #include "RenderDeviceVkImpl.hpp"
+ #include "VulkanUtilities/Debug.hpp"
+ 
+@@ -151,6 +153,15 @@ Uint64 CommandQueueVkImpl::Submit(const VkSubmitInfo& InSubmitInfo)
+ {
+     std::lock_guard<std::mutex> QueueGuard{m_QueueMutex};
+ 
++    // local: nothing to submit (FinishFrame does this every frame only to release stale resources): they go with
++    // the last real submission instead of an empty one with a fence of its own.
++    if (InSubmitInfo.waitSemaphoreCount == 0 && InSubmitInfo.commandBufferCount == 0 && InSubmitInfo.signalSemaphoreCount == 0 && m_NumCommandQueues == 1)
++    {
++        Threading::SpinLockGuard SyncPointGuard{m_LastSyncPointLock};
++        if (m_LastSyncPoint)
++            return m_NextFenceValue.load() - 1;
++    }
++
+     // Increment the value before submitting the buffer to be overly safe
+     const uint64_t FenceValue = m_NextFenceValue.fetch_add(1);
+ 
+@@ -186,7 +197,10 @@ Uint64 CommandQueueVkImpl::Submit(const VkSubmitInfo& InSubmitInfo)
+         1 :
+         0;
+ 
+-    VkResult err = vkQueueSubmit(m_VkQueue, SubmitCount, &SubmitInfo, NewSyncPoint->GetFence());
++    // local: PS2_TEST_LOST_FENCE=n (a test): every nth submission's fence is never signalled, as on PowerVR GE8320.
++    static const unsigned long Lose = [] { const char* v = std::getenv("PS2_TEST_LOST_FENCE"); return v ? std::strtoul(v, nullptr, 10) : 0ul; }();
++
++    VkResult err = vkQueueSubmit(m_VkQueue, SubmitCount, &SubmitInfo, Lose != 0 && FenceValue % Lose == 0 ? VK_NULL_HANDLE : NewSyncPoint->GetFence());
+     DEV_CHECK_ERR(err == VK_SUCCESS, "Failed to submit command buffer to the command queue");
+     (void)err;
+ 
+diff --git a/Graphics/GraphicsEngineVulkan/src/FenceVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/FenceVkImpl.cpp
+index d95358b46..ff62492cd 100644
+--- a/Graphics/GraphicsEngineVulkan/src/FenceVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/FenceVkImpl.cpp
+@@ -124,6 +124,20 @@ Uint64 FenceVkImpl::GetCompletedValue()
+     }
+ }
+ 
++void FenceVkImpl::PassOver(size_t Count)
++{
++    for (; Count > 0; --Count)
++    {
++        SyncPointData& Item = m_SyncPoints.front();
++        Item.SyncPoint->SetDone();
++        UpdateLastCompletedFenceValue(Item.Value);
++        if (++m_NumPassedOver <= 3 || m_NumPassedOver % 1000 == 0)
++            LOG_INFO_MESSAGE("Fence '", m_Desc.Name, "': value ", Item.Value, " taken as finished, a later one was (", m_NumPassedOver, " so far)");
++        m_PassedOver.push_back(Item.SyncPoint);
++        m_SyncPoints.pop_front();
++    }
++}
++
+ Uint64 FenceVkImpl::InternalGetCompletedValue()
+ {
+     VERIFY_EXPR(!IsTimelineSemaphore());
+@@ -139,12 +153,33 @@ Uint64 FenceVkImpl::InternalGetCompletedValue()
+             UpdateLastCompletedFenceValue(Item.Value);
+             m_SyncPoints.pop_front();
+         }
++        else if (Item.SyncPoint->IsDone())
++        {
++            PassOver(1);
++        }
+         else
+         {
+             break;
+         }
+     }
+ 
++    // local: the fence of a submission also waits for everything submitted to the queue before it. A driver that loses
++    // one (PowerVR GE8320, Android 11) must not hold back all later ones: nothing was released any more then.
++    for (size_t i = m_SyncPoints.size(); i-- > 1;)
++    {
++        if (LogicalDevice.GetFenceStatus(m_SyncPoints[i].SyncPoint->GetFence()) != VK_SUCCESS)
++            continue;
++        PassOver(i);
++        UpdateLastCompletedFenceValue(m_SyncPoints.front().Value);
++        m_SyncPoints.pop_front();
++        break;
++    }
++    if (m_PassedOver.size() < 64)
++    {
++        for (auto it = m_PassedOver.begin(); it != m_PassedOver.end();)
++            it = LogicalDevice.GetFenceStatus((*it)->GetFence()) == VK_SUCCESS ? m_PassedOver.erase(it) : it + 1;
++    }
++
+     return m_LastCompletedFenceValue.load();
+ }
+ 
+@@ -222,7 +257,13 @@ void FenceVkImpl::Wait(Uint64 Value)
+             VkResult status = LogicalDevice.GetFenceStatus(Fence);
+             if (status == VK_NOT_READY)
+             {
+-                status = LogicalDevice.WaitForFences(1, &Fence, VK_TRUE, UINT64_MAX);
++                // local: in slices, as a later one may finish while this one never does.
++                status = LogicalDevice.WaitForFences(1, &Fence, VK_TRUE, 20000000);
++                if (status == VK_TIMEOUT)
++                {
++                    InternalGetCompletedValue();
++                    continue;
++                }
+             }
+ 
+             DEV_CHECK_ERR(status == VK_SUCCESS, "All pending fences must now be complete!");

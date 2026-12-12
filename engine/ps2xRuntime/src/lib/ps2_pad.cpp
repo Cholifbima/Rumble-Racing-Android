@@ -1,6 +1,8 @@
+#include <cmath>
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
 #include "rr_touch.h"
+#include "rr_lag.h"
 #include <cstring>
 #include <charconv>
 #include <cstdlib>
@@ -200,7 +202,8 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
     if (port == 0 || port == 1)
     {
         if (port == 0) applyKeyboardState(data, IsKeyDown);
-        const uint64_t touch = (port ? rr_touch::second : rr_touch::state).load(std::memory_order_relaxed); // local
+        if (port == 0) rr_lag::read();
+        const uint64_t touch = (port ? rr_touch::second.load(std::memory_order_relaxed) : rr_touch::state.load(std::memory_order_relaxed) | rr_lag::unread.exchange(0, std::memory_order_relaxed)); // local
         if (touch != rr_touch::kIdle)
         {
             data[2] &= uint8_t(~(touch >> 8)); data[3] &= uint8_t(~touch);
@@ -212,5 +215,11 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
     // PS2_TEST_PAD=index=hex[,index=hex]: hold pad bytes (port 0), to see what the game does with them (5=00: right stick up).
     if (static const char *test = std::getenv("PS2_TEST_PAD"); test && port == 0)
         for (const char *c = test; *c;) { char *e; const long at = std::strtol(c, &e, 10); if (*e != '=') break; const long v = std::strtol(e + 1, &e, 16); if (at >= 2 && at < 8) data[at] = uint8_t(v); c = *e == ',' ? e + 1 : e; if (e == c && !*c) break; }
+    // PS2_TEST_WIGGLE=1: gas and a wandering left stick, every read another value (a race for the replay test).
+    if (static const bool wiggle = std::getenv("PS2_TEST_WIGGLE") != nullptr; wiggle && port == 0 && !rr_touch::testRaceOver)
+    {
+        static double t = 0; t += 1.0 / 60;
+        data[5] = 0; data[6] = uint8_t(128 + 70 * std::sin(t * 0.9) + 45 * std::sin(t * 2.3 + 1)); data[7] = uint8_t(128 + 30 * std::sin(t * 1.7));
+    }
     return true;
 }

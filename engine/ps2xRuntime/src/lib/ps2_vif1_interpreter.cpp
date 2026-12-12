@@ -55,6 +55,8 @@ namespace
     }
 }
 
+std::string rumbleVifSource(uint32_t bytes, uint32_t at); // ps2_memory.cpp
+
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
@@ -283,33 +285,60 @@ void PS2Memory::processVIF1DataObserved(const uint8_t *data, uint32_t sizeBytes,
     // Rumble: one call is the whole 3D picture of a frame. A list with rubbish in it (#260: many power-ups by cheats, True Grits
     // 60 s) ran two STMOD codes, which the game never uses: every later UNPACK added the row register and the 3D stayed black
     // until the app was closed, the HUD went on. A code the game never sends or the VIF does not have means rubbish: the rest of
-    // that frame is dropped and the VIF and the VU data go back to the start of it. PS2_VIF_GUARD=0 turns it off;
-    // PS2_TEST_VIFJUNK=n puts rubbish in the middle of list number n (a test).
+    // those triangles are skipped (to the next MSCNT + matrix row, or FLUSHA + DIRECT: how the game starts each batch and each of some
+    // 200 parts of a picture) and the VIF and
+    // the VU data go back to how they were before it. Dropping the rest of the frame, as before, left a picture without sky and HUD
+    // for good where the rubbish came back with every frame (#317, the same picture on the PC). PS2_VIF_GUARD=0 turns it off;
+    // PS2_TEST_VIFJUNK=n puts rubbish in list number n (a test), -n in every list from there on, at PS2_TEST_VIFJUNK_AT percent,
+    // PS2_TEST_VIFJUNK_LEN bytes of it.
     static const bool guardOn = [] { const char *e = std::getenv("PS2_VIF_GUARD"); return !(e && *e == '0'); }();
-    static const unsigned long junkAt = [] { const char *e = std::getenv("PS2_TEST_VIFJUNK"); return e ? std::strtoul(e, nullptr, 10) : 0ul; }();
+    static const unsigned long junkAt = [] { const char *e = std::getenv("PS2_TEST_VIFJUNK"); return e ? std::strtoul(*e == '-' ? e + 1 : e, nullptr, 10) : 0ul; }();
+    static const bool junkAll = [] { const char *e = std::getenv("PS2_TEST_VIFJUNK"); return e && *e == '-'; }();
+    static const uint32_t junkWhere = [] { const char *e = std::getenv("PS2_TEST_VIFJUNK_AT"); return e ? uint32_t(std::atoi(e)) : 50u; }();
     const bool guard = guardOn && m_vu1Data && sizeBytes >= 1024u;
     static thread_local std::vector<uint8_t> vuBefore;
-    const auto regsBefore = vif1_regs;
-    if (guard) vuBefore.assign(m_vu1Data, m_vu1Data + PS2_VU1_DATA_SIZE);
+    auto regsBefore = vif1_regs; uint32_t safeAt = 0; // the last start of a part that was passed, and the state there
+    static thread_local uint32_t careful = 0;         // frames left in which every part keeps its state (after rubbish), not only the frame
+    const auto keepState = [&] { regsBefore = vif1_regs; vuBefore.assign(m_vu1Data, m_vu1Data + PS2_VU1_DATA_SIZE); };
+    if (guard) { keepState(); if (careful) --careful; }
     std::vector<uint8_t> junked;
     if (junkAt && sizeBytes >= 1024u)
     {
         static std::atomic<unsigned long> lists{0};
-        if (++lists == junkAt)
+        if (const unsigned long n = ++lists; n == junkAt || (junkAll && n > junkAt))
         {
+            static const uint32_t junkLen = [] { const char *e = std::getenv("PS2_TEST_VIFJUNK_LEN"); return e ? uint32_t(std::atoi(e)) : 0u; }();
+            const uint32_t junkEnd = junkLen ? uint32_t(uint64_t(sizeBytes) * junkWhere / 100u) + junkLen : sizeBytes;
             junked.assign(data, data + sizeBytes); uint32_t x = 0x12345678u;
-            for (uint32_t i = (sizeBytes / 2u) & ~15u; i + 4u <= sizeBytes; i += 4u) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; const uint32_t v = (i & 63u) ? x : 0x05000001u; std::memcpy(junked.data() + i, &v, 4); }
-            data = junked.data(); std::fprintf(stderr, "[vif] test: rubbish in list %lu of %u bytes%c", junkAt, sizeBytes, 10);
+            for (uint32_t i = uint32_t(uint64_t(sizeBytes) * junkWhere / 100u) & ~15u; i + 4u <= sizeBytes && i < junkEnd; i += 4u) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; const uint32_t v = (i & 63u) ? x : 0x05000001u; std::memcpy(junked.data() + i, &v, 4); }
+            data = junked.data(); if (n == junkAt) std::fprintf(stderr, "[vif] test: rubbish in list %lu of %u bytes%c", junkAt, sizeBytes, 10);
         }
     }
+    // PS2_TEST_VIFDUMP=n: list number n as a file (viflist.bin), a test.
+    if (static const unsigned long dumpAt = [] { const char *e = std::getenv("PS2_TEST_VIFDUMP"); return e ? std::strtoul(e, nullptr, 10) : 0ul; }(); dumpAt && sizeBytes >= 1024u)
+        if (static unsigned long lists = 0; ++lists == dumpAt)
+            if (FILE *f = std::fopen("viflist.bin", "wb")) { std::fwrite(data, 1, sizeBytes, f); std::fclose(f); }
     const auto rubbish = [&](uint32_t code)
     {
         const uint32_t op = (code >> 24) & 0x7Fu;
         if (op == VIF_STMOD) return (code & 3u) != 0u;
+        if (op == 0x4Au) return sizeBytes > 100000u; // the VU program comes in a small list of its own (11,576 bytes), never in a picture
         if ((op & 0x60u) == 0x60u) return (op & 3u) == 3u && (op & 0xCu) != 0xCu; // a three-word five-bit format there is none of
         return !(op <= 7u || op == 0x10u || op == 0x11u || op == 0x13u || op == 0x14u || op == 0x15u || op == 0x17u || op == 0x20u
                  || op == 0x30u || op == 0x31u || op == 0x4Au || op == 0x50u || op == 0x51u);
     };
+
+    const auto wordAt = [&](uint32_t at) { uint32_t w = 0; if (at + 4u <= sizeBytes) std::memcpy(&w, data + at, 4); return w; };
+    const auto partStart = [&](uint32_t at) // FLUSHA, up to three NOPs, DIRECT of a size that fits
+    {
+        if (wordAt(at) != 0x13000000u) return false;
+        uint32_t next = at + 4u;
+        for (int nops = 0; nops < 3 && next + 4u <= sizeBytes && wordAt(next) == 0u; ++nops) next += 4u;
+        const uint32_t w = wordAt(next);
+        return (w & 0xFFFF0000u) == 0x50000000u && (w & 0xFFFFu) && next + 4u + (w & 0xFFFFu) * 16u <= sizeBytes;
+    };
+
+    const auto batchStart = [&](uint32_t at) { return wordAt(at) == 0x17000000u && wordAt(at + 4u) == 0x6C01C000u; };
 
     uint32_t pos = 0;
     size_t sourceIndex = 0;
@@ -379,18 +408,24 @@ void PS2Memory::processVIF1DataObserved(const uint8_t *data, uint32_t sizeBytes,
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
+        if (guard && cmd == 0x13000000u && partStart(pos - 4u)) { safeAt = pos - 4u; if (careful) keepState(); }
+        else if (guard && cmd == 0x17000000u && batchStart(pos - 4u)) safeAt = pos - 4u;
         if (guard && rubbish(cmd))
         {
+            const uint32_t bad = pos - 4u; // from the last good start on: rubbish may have run past good parts before it was noticed
+            uint32_t next = (safeAt & ~3u) + 4u; while (next + 4u <= sizeBytes && !partStart(next) && !batchStart(next)) next += 4u;
+            careful = 120u;
             static std::atomic<uint32_t> told{0};
             if (told.fetch_add(1) < 12u)
             {
-                std::fprintf(stderr, "[vif] rubbish %08x at %u of %u bytes, the rest of this frame dropped; around it:", cmd, pos - 4u, sizeBytes);
+                std::fprintf(stderr, "[vif] rubbish %08x at %u of %u bytes, skipped to %u; around it:", cmd, bad, sizeBytes, next);
                 for (uint32_t i = pos > 68u ? pos - 68u : 0u; i < pos + 28u && i + 4u <= sizeBytes; i += 4u) { uint32_t w; std::memcpy(&w, data + i, 4); std::fprintf(stderr, " %08x", w); }
-                std::fprintf(stderr, "%c", 10);
+                std::fprintf(stderr, "%c[vif] rubbish from:%s; list since part %u%c", 10, rumbleVifSource(sizeBytes, bad).c_str(), safeAt, 10);
             }
             vif1_regs = regsBefore; m_vif1PendingPath2ImageQwc = 0u; m_vif1PendingPath2DirectHl = false;
             std::memcpy(m_vu1Data, vuBefore.data(), vuBefore.size());
-            return;
+            if (next + 4u > sizeBytes) return;
+            pos = next; safeAt = next; continue;
         }
 
         #ifdef PS2_VIFSTAT

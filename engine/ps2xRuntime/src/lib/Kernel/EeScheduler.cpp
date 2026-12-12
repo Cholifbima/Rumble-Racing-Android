@@ -1,5 +1,7 @@
 #include "rr_touch.h"
 #include "../pace_log.h"
+#include "rr_lag.h"
+#include <utility>
 #include "runtime/graphics_thread.h"
 #include "runtime/ee_scheduler.h"
 
@@ -1983,10 +1985,11 @@ void EeScheduler::processEvent(const EeEvent &event)
             const auto display = gs.captureDisplayRegisters();
             pace::note('v', long(m_vsyncTick));
             graphics_thread::beginFrame();
-            graphics_thread::queue([&gs, display] {
+            const bool done = std::exchange(rr_lag::flipShown, false); // local: sceGsSwapDBuffDc already handed it over
+            graphics_thread::queue([&gs, display, done] {
                 pace::noteView();
-                graphics_thread::forwardGs([&gs, display] {
-                    gs.latchHostPresentationFrame(&display);
+                graphics_thread::forwardGs([&gs, display, done] {
+                    if (!done) gs.latchHostPresentationFrame(&display);
                     graphics_thread::endFrame();
                 });
             });

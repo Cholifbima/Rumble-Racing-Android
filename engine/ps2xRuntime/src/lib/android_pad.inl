@@ -135,6 +135,8 @@
     }
     static int32_t padEvent(android_app *app, AInputEvent *e)
     {
+        ++rr_lag::inputs;
+        if (rr_lag::on()) rr_lag::event = AInputEvent_getType(e) == AINPUT_EVENT_TYPE_MOTION ? AMotionEvent_getEventTime(e) : AKeyEvent_getEventTime(e);
         const int type = AInputEvent_getType(e), source = AInputEvent_getSource(e), id = AInputEvent_getDeviceId(e);
         const auto from = [&](int s) { return (source & s) == s; };
         if (type == AINPUT_EVENT_TYPE_MOTION && from(AINPUT_SOURCE_JOYSTICK))
@@ -162,12 +164,17 @@
         }
         return padNext ? padNext(app, e) : 0;
     }
-    // Leaving the app stops the game and its sound; coming back to a race finds it paused.
-    static void (*appNext)(android_app *, int32_t) = nullptr; static bool cameBack = false;
+    // Leaving the app stops the game and its sound; coming back to a race finds it paused. Not after less than a second: some
+    // phones take the app away for a moment by themselves, fingers still down, and the race stood paused (#401, TECNO CM7).
+    // PS2_TEST_AWAY_OLD=1: always paused, as before (a test).
+    static void (*appNext)(android_app *, int32_t) = nullptr; static bool cameBack = false; static uint32_t leftAt = 0;
     static void appEvent(android_app *app, int32_t what)
     {
-        if (what == APP_CMD_PAUSE) { rr_touch::away = true; if (IsAudioDeviceReady()) SetMasterVolume(0); }
-        if (what == APP_CMD_RESUME) { cameBack = rr_touch::away.load(); rr_touch::backAt = rr_touch::now(); rr_touch::away = false; if (IsAudioDeviceReady()) SetMasterVolume(1); }
+        if (what == APP_CMD_PAUSE) { rr_touch::away = true; leftAt = rr_touch::now(); if (IsAudioDeviceReady()) SetMasterVolume(0); }
+        if (what == APP_CMD_RESUME) {
+            static const bool old = std::getenv("PS2_TEST_AWAY_OLD") != nullptr; const bool was = rr_touch::away.load(); const uint32_t gone = rr_touch::now() - leftAt;
+            cameBack = was && (old || gone >= 1000); if (was) RUNTIME_LOG("[app] back after " << gone << " ms" << (cameBack ? "" : ", no pause") << std::endl);
+            rr_touch::backAt = rr_touch::now(); rr_touch::away = false; if (IsAudioDeviceReady()) SetMasterVolume(1); }
         if (what == APP_CMD_LOST_FOCUS) rr_touch::covered = true;
         if (what == APP_CMD_GAINED_FOCUS) { rr_touch::backAt = rr_touch::now(); rr_touch::covered = false; }
         if (what == APP_CMD_DESTROY) rr_touch::away = rr_touch::covered = false;
