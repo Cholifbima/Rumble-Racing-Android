@@ -455,7 +455,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.1";
+    static constexpr const char *kNotesVersion = "1.0.2";
     static bool notesDue()
     {
         static int due = -1;
@@ -472,11 +472,11 @@
             {"Fixed: crash on the very first screen on some phones.", "Fixed: races that froze or turned black for good.",
              "Fixed: the GPU test note that could not be closed.", "Fixed: the storage permission step on Android 10.",
              "Pick your disc image and import saves with the file manager.", "New save slots can start from the beginning.",
-             "45 FPS, and Auto quality for phones that cannot keep up.", "Quit button, and a main menu that fits wide screens."},
+             "45 FPS, and Auto quality for phones that cannot keep up.", "Quit button. Later updates install from inside the game."},
             {"Diperbaiki: crash di layar pertama pada beberapa HP.", "Diperbaiki: balapan yang beku atau hitam terus.",
              "Diperbaiki: pesan tes GPU yang tidak bisa ditutup.", "Diperbaiki: langkah izin penyimpanan di Android 10.",
              "Pilih file disk dan impor save lewat file manager.", "Slot save baru bisa mulai dari nol.",
-             "45 FPS, dan Kualitas otomatis untuk HP yang tidak kuat.", "Tombol Keluar, dan menu utama pas di layar lebar."}};
+             "45 FPS, dan Kualitas otomatis untuk HP yang tidak kuat.", "Tombol Keluar. Update berikutnya dipasang dari dalam game."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});

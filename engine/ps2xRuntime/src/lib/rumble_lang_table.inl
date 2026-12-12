@@ -98,6 +98,7 @@
 {"Check for updates", "Cek versi baru"},
 {"Tells you on the main menu when a new version is out.", "Kabari di menu utama saat ada versi baru."},
 {"Later", "Nanti"},
+{"Cancel", "Batal"},
 {"Support", "Dukung"},
 {"Open", "Buka"},
 {"Sharper costs more power.", "Makin tajam makin berat."},

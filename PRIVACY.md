@@ -1,6 +1,8 @@
 # Privacy
 
-The game collects nothing by itself. It uses the internet only for bug reports, which are off until you turn them on.
+The game collects nothing by itself. It uses the internet for two things: bug reports, which are off until you turn them on, and the check for a newer version (Settings, *Check for updates*, on by default).
+
+The check asks GitHub for this game's list of releases once per start, when the main menu opens. If you press *Update*, the APK is downloaded from GitHub and handed to Android's installer. GitHub sees your IP address, as with any website; nothing about you or your phone is sent.
 
 A report is sent when you press *Send*, or later if there was no connection. While reports are on, the game also sends one by itself when it finds, on the next start, that Android ended it by a crash, a freeze or lack of memory; such a report has no picture and no text of yours. A report contains:
 

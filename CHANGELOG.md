@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+
+- **Updates from inside the game:** when a newer version is out, press *Update*: the game downloads it with a percentage, checks it (SHA-256 and signing key) and hands it to Android's installer, which asks you. Versions 1.0 and 1.0.1 open this page instead, one last time
+
+Tested on the development phone (moto g57 power): a build that took itself for 1.0 downloaded the public 1.0.1 from here and Android installed it over the game, saves unchanged; 1.0.2 refused the older file and offered this page.
+
 ## 1.0.1
 
 - Crash on the very first screen on some phones (setup font, reports #233, #234, #235, #255): fixed

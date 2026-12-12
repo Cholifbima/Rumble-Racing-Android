@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><b>Download 1.0.1</b></a> ·
+  <a href="../../releases/latest"><b>Download 1.0.2</b></a> ·
   <a href="docs/PLAYING.md"><b>How to play</b></a> ·
   <a href="#tested-phones"><b>Tested phones</b></a> ·
   <a href="#bahasa-indonesia"><b>Bahasa Indonesia</b></a>
