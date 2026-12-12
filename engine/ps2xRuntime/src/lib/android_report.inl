@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0.3";
+    static constexpr const char *kVersion = "1.0.4";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -499,11 +499,13 @@
             // A stalled GPU with shared pictures: keep them off from the next start, and ask the player to start again.
             // Not while the app is away or just back: the screen turned off and on again also stops the pictures for a while
             // (seen on a Samsung test phone: gpu.cfg written after the screen woke).
-            if (!rr_touch::settling() && (still >= limit || gameStill >= 8) && (rr_touch::sharedOn || rr_touch::gpuSafe == 1))
+            // And only with a picture the GPU really has not finished: the owner's Adreno 710 (#379) stood still for 15 s with the
+            // GPU idle, and lost the fast way for good: 9 MB copied through the CPU for every frame, 92 MB more memory.
+            if (!rr_touch::settling() && (still >= limit || gameStill >= 8) && ((rr_touch::sharedOn && hw_share::stalled()) || rr_touch::gpuSafe == 1))
             {
                 { const std::string at = rr_path::file(rr_touch::kGpuFile); std::string keep; // the other lines (drop=) stay
                   if (FILE *f = std::fopen(at.c_str(), "r")) { char line[300]; while (std::fgets(line, sizeof line, f)) if (std::strncmp(line, "shared=", 7) && std::strncmp(line, "sure=", 5)) keep += line; std::fclose(f); }
-                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\nsure=1\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
+                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\nsure=2\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
                 if (rr_touch::gpuSafe != 2) RUNTIME_LOG("[gs] the picture stays still: shared pictures off from the next start" << std::endl);
                 rr_touch::sharedOn = false; rr_touch::gpuSafe = 2;
             }

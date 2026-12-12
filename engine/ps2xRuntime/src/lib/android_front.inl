@@ -457,7 +457,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.3";
+    static constexpr const char *kNotesVersion = "1.0.4";
     static bool notesDue()
     {
         static int due = -1;
@@ -471,14 +471,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"A new version is offered as soon as the game opens.", "Opening films: for slow phones, smoother and far less memory.",
-             "PowerVR phones: less memory, so Android closes the game less.", "The race no longer pauses by itself for a moment's interruption.",
-             "Louder sound. Choose how loud under Effects.", "Less delay from touch and gamepad. A mouse works too.",
-             "Replays match the race, also with cheats and the Nitro button.", "New control preset: PS2 + arrows. Films fill the screen."},
-            {"Versi baru langsung ditawarkan begitu game dibuka.", "Film pembuka: untuk HP lambat, lebih lancar dan hemat memori.",
-             "HP PowerVR: lebih hemat memori, agar tidak ditutup Android.", "Balapan tidak lagi terjeda sendiri karena gangguan sekejap.",
-             "Suara lebih keras. Atur kerasnya di Efek.", "Sentuhan dan gamepad lebih responsif. Mouse juga bisa.",
-             "Replay sama dengan balapannya, juga dengan cheat dan Nitro.", "Preset kontrol baru: PS2 + panah. Film memenuhi layar."}};
+            {"Much less memory: on our phone 500 MB became 300 MB.", "The graphics stay exactly the same.",
+             "The picture no longer stops under a notification or game panel.", "The fast way to show pictures no longer turns itself off.",
+             "Less work for the processor, more even pictures.", "From 1.0.3: opening films for slow phones, smoother and lighter.",
+             "From 1.0.3: louder sound, less delay from touch and gamepad.", "From 1.0.3: a new version is offered as soon as the game opens."},
+            {"Jauh lebih hemat RAM: di HP kami dari 500 MB jadi 300 MB.", "Grafisnya tetap sama persis.",
+             "Gambar tidak lagi berhenti saat ada notifikasi atau panel game.", "Jalur gambar cepat tidak lagi mati sendiri.",
+             "Kerja prosesor lebih ringan, gambar lebih rata.", "Dari 1.0.3: film pembuka lebih lancar dan ringan di HP lambat.",
+             "Dari 1.0.3: suara lebih keras, sentuhan dan gamepad responsif.", "Dari 1.0.3: versi baru ditawarkan begitu game dibuka."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});

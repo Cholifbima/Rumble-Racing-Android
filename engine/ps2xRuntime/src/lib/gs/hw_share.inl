@@ -10,14 +10,22 @@
 #include <dlfcn.h>
 #include <deque>
 #include <mutex>
+#include <thread>
 namespace hw_share
 {
 // Pictures wait here in order. The display takes one per refresh, so a picture that finishes a little
 // early or late still gets its own refresh: "latest wins" showed only 56 of 60 of them.
-namespace { std::mutex g_mutex; Frame g_current; int g_before = -1; std::function<uint64_t()> g_done; std::deque<std::pair<Frame, uint64_t>> g_queue; }
-void submit(const Frame &f, uint64_t serial) { inUse = true; std::lock_guard lock(g_mutex); g_queue.emplace_back(f, serial); }
+namespace { std::mutex g_mutex; Frame g_current; int g_before = -1; std::function<uint64_t()> g_done; std::deque<std::pair<Frame, uint64_t>> g_queue; uint64_t g_sent = 0; }
+void submit(const Frame &f, uint64_t serial) { inUse = true; std::lock_guard lock(g_mutex); g_sent = serial; g_queue.emplace_back(f, serial); }
 void setDone(std::function<uint64_t()> done) { std::lock_guard lock(g_mutex); g_done = std::move(done); g_queue.clear(); if (!g_done) inUse = false; }
 void withdraw() { inUse = false; std::lock_guard lock(g_mutex); g_queue.clear(); g_current = {}; }
+bool stalled()
+{
+    // A thread stuck in the driver may hold the lock: that is a stall too.
+    std::unique_lock lock(g_mutex, std::defer_lock);
+    for (int i = 0; !lock.try_lock(); ++i) { if (i == 40) return true; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+    return g_done && g_done() < g_sent;
+}
 bool writable(int slot)
 {
     std::lock_guard lock(g_mutex);

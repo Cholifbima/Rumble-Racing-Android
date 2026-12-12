@@ -26,5 +26,6 @@ namespace hw_share
     void setDone(std::function<uint64_t()> done);     // GS thread: last finished serial; null stops the display's use
     void withdraw();                    // GS thread: the CPU path shows the picture instead
     bool writable(int slot);            // GS thread: neither on screen nor about to be
+    bool stalled();                     // any thread: the GPU has not finished a picture it was given
     bool latest(Frame &frame);          // display thread, once per refresh: the next picture in order
 }

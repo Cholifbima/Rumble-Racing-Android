@@ -15,6 +15,11 @@
 #include <vector>
 #if defined(__ANDROID__)
 #include <sys/resource.h>
+#include <android_native_app_glue.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+extern "C" struct android_app *GetAndroidApp(void);
 #endif
 namespace rr_pack
 {
@@ -145,7 +150,69 @@ namespace
         }
     };
 
-    struct Block { std::once_flag once; std::vector<uint8_t> data; uint64_t used = 0; };
+    // Unpacked blocks wait in a file of the app's own folder instead of in memory (43 MB in a race): the phone keeps what it can in
+    // its file cache and takes it back when memory is short, instead of ending the game. Without room there: in memory, as before.
+    // PS2_PACK_MEMORY=1: always in memory (a test).
+    class Store
+    {
+        std::mutex m; int fd = -2, made = 0; std::vector<int> spare;
+    public:
+        static constexpr uint32_t Bytes = Chunk * PerBlock;
+        int put(const std::vector<uint8_t> &v)
+        {
+#if defined(__ANDROID__)
+            int slot;
+            {
+                std::lock_guard lock(m);
+                if (fd == -2)
+                {
+                    const auto *app = GetAndroidApp(); fd = -1;
+                    if (const char *keep = std::getenv("PS2_PACK_MEMORY"); app && app->activity && app->activity->internalDataPath && !(keep && *keep == '1'))
+                    {
+                        const std::string path = std::string(app->activity->internalDataPath) + "/unpacked.tmp";
+                        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                        if (fd >= 0) ::unlink(path.c_str()); // gone by itself when the game ends, however it ends
+                    }
+                    std::fprintf(stderr, "[rrpack] unpacked blocks %s%c", fd >= 0 ? "in a file" : "in memory", 10);
+                }
+                if (fd < 0 || v.size() > Bytes) return -1;
+                if (spare.empty()) slot = made++; else { slot = spare.back(); spare.pop_back(); }
+            }
+            for (size_t done = 0; done < v.size();)
+            {
+                const ssize_t n = ::pwrite64(fd, v.data() + done, v.size() - done, off64_t(slot) * Bytes + off64_t(done));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { drop(slot); return -1; }
+                done += size_t(n);
+            }
+            return slot;
+#else
+            (void)v; return -1;
+#endif
+        }
+        bool get(int slot, uint32_t at, uint8_t *to, size_t n)
+        {
+#if defined(__ANDROID__)
+            while (n)
+            {
+                const ssize_t got = ::pread64(fd, to, n, off64_t(slot) * Bytes + at);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) return false;
+                to += got; at += uint32_t(got); n -= size_t(got);
+            }
+            return true;
+#else
+            (void)slot; (void)at; (void)to; (void)n; return false;
+#endif
+        }
+        void drop(int slot) { std::lock_guard lock(m); spare.push_back(slot); }
+    };
+    Store &store() { static Store *s = new Store; return *s; } // used by detached threads to the end
+    struct Block
+    {
+        std::once_flag once; std::vector<uint8_t> data; int slot = -1; size_t size = 0; uint64_t used = 0;
+        ~Block() { if (slot >= 0) store().drop(slot); }
+    };
     struct Row { uint64_t at; uint32_t size, props; };
     struct Pack
     {
@@ -218,6 +285,8 @@ namespace
             if (r.props == 0xffffffffu) { if (packed.size() == raw.size()) b->data = std::move(packed); }
             else if (Lzma().decode(packed.data(), packed.size(), raw.data(), raw.size(), r.props & 255, r.props >> 8 & 255, r.props >> 16 & 255))
                 b->data = std::move(raw);
+            b->size = b->data.size();
+            if (b->size && (b->slot = store().put(b->data)) >= 0) std::vector<uint8_t>().swap(b->data);
         });
         return b;
     }
@@ -292,8 +361,9 @@ int64_t read(const std::string &path, uint64_t offset, uint8_t *destination, siz
             const auto b = block(*p, ref / PerBlock);
             if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(); trace && ms > 2)
                 std::fprintf(stderr, "[rrpack] wait %.0f ms %s chunk %u block %u%c", ms, path.c_str() + path.find_last_of('/') + 1, chunk, ref / PerBlock, 10);
-            if (b->data.size() < size_t(ref % PerBlock + 1) * Chunk) { std::fprintf(stderr, "[rrpack] damaged block: %s%c", path.c_str(), 10); return -2; }
-            std::memcpy(destination + done, b->data.data() + size_t(ref % PerBlock) * Chunk + inside, n);
+            if (b->size < size_t(ref % PerBlock + 1) * Chunk) { std::fprintf(stderr, "[rrpack] damaged block: %s%c", path.c_str(), 10); return -2; }
+            if (b->slot < 0) std::memcpy(destination + done, b->data.data() + size_t(ref % PerBlock) * Chunk + inside, n);
+            else if (!store().get(b->slot, ref % PerBlock * Chunk + inside, destination + done, n)) { std::fprintf(stderr, "[rrpack] unpacked block not readable: %s%c", path.c_str(), 10); return -2; }
             // Track audio is read at random (commentary, crowd): unpack all of it in the background.
             if (path.find(".AV") != std::string::npos && !p->whole.exchange(true))
                 for (uint32_t i = 0; i < p->rows.size() && i < 40; ++i) prefetch(p, i);

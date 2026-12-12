@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.4
+
+- **Much less memory, same graphics.** On the development phone a race went from 437 to 454 MB down to 284 to 311 MB (the game's own counter: 506 to 303 MB), and the processor from 29% to 17%. Most of it counts for phones that had lost the fast way of showing pictures (below), as ours had; the others save about 40 MB
+- **The picture no longer stops while something lies over the game**: the notification shade, a game booster's panel, a popup. The race and its sound went on behind a still picture, which looked like a freeze (#424, #426, #433)
+- The check for a stuck graphics chip took that still picture for a real stall and turned off the fast way of showing pictures for good. From then on every frame was copied by the processor. It now asks the graphics chip first, and phones it happened to get the fast way back by themselves
+- Unpacked game files wait in the phone's file cache instead of the game's own memory, so Android can take that memory back when it needs it
+- Longest gap between two pictures in a race: 21 ms, before 52 ms
+- The logo and loading pictures after the opening films no longer start stretched and then jump to their wide version (came with 1.0.3)
+
+Tested on the development phone (moto g57 power), same race and settings before and after. With the notification shade open: pictures stopped for 3.6 seconds before, none missing now. Leaving the game still pauses the race. Not tested: game booster panels of other brands, and phones with little memory.
+
 ## 1.0.3
 
 - The opening films no longer pile up their pictures in the graphics memory (up to about 270 MB before). This is the likely reason Android closed the game within a minute on phones with 3 GB, such as the OPPO CPH2269 and realme RMX2180 with a PowerVR GE8320 (#175 to #298)

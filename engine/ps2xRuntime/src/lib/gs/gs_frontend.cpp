@@ -740,6 +740,14 @@ void GS::latchHostPresentationFrame(const GSPresentationRequest *display)
     }
 }
 
+void GS::dropHostPresentationFrame()
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    std::vector<uint8_t>().swap(m_hostPresentationFrame);
+    m_hasHostPresentationFrame = false;
+    m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,

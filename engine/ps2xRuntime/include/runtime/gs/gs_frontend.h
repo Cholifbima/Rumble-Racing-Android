@@ -144,6 +144,7 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame(const GSPresentationRequest *display = nullptr);
+    void dropHostPresentationFrame(); // local: the display gets its pictures another way, the copy here is not needed
     GSPresentationRequest captureDisplayRegisters() const;
     void setProgressiveFieldPresentation(bool enabled);
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,

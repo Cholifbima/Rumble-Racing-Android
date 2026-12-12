@@ -391,7 +391,7 @@ class GSHwBackend final : public GSRasterBackend
     {
         if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "w"))
         {
-            std::fputs(sharedOff ? "shared=0\nsure=1\n" : "shared=1\n", f);
+            std::fputs(sharedOff ? "shared=0\nsure=2\n" : "shared=1\n", f);
             if (stage) std::fprintf(f, "depth=%d\n", stage);
             if (safeUv) std::fputs("uv=1\n", f);
             if (!runs) std::fputs("runs=0\n", f);
@@ -555,8 +555,8 @@ class GSHwBackend final : public GSRasterBackend
             if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "r"))
             {
                 char text[512] = {}; text[std::fread(text, 1, sizeof text - 1, f)] = 0; std::fclose(f);
-                // Without sure=1 or a step it comes from 1.0, whose watch also wrote it when something only covered the game: try again.
-                if (std::strstr(text, "shared=0") && (std::strstr(text, "sure=1") || std::strstr(text, "depth=")) && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
+                // Without sure=2 or a step it comes from 1.0 to 1.0.3, whose watch also wrote it when the GPU was not the cause: try again.
+                if (std::strstr(text, "shared=0") && (std::strstr(text, "sure=2") || std::strstr(text, "depth=")) && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
                 if (const char *at = std::strstr(text, "depth=")) stage = std::clamp(std::atoi(at + 6), 0, kLastStep);
                 else if (std::strstr(text, "ladder=") || std::strstr(text, "stage=") || std::strstr(text, "drop=")) stage = 1; // PowerVR8-10 stopped: start at 1
             }
@@ -1335,7 +1335,7 @@ class GSHwBackend final : public GSRasterBackend
                 // So a film is on: at once when the game has just opened one, else after three such frames in half a second.
                 static uint32_t last = 0; static int run = 0; const uint32_t now = rr_touch::now();
                 run = now - last < 500 ? run + 1 : 1; last = now;
-                if (const uint32_t opened = rr_touch::filmOpened.load(); run >= 3 || (opened && now - opened < 4000)) rr_touch::filmTime = now;
+                if (const uint32_t opened = rr_touch::filmOpened.load(); !image->wide && (run >= 3 || (opened && now - opened < 4000))) rr_touch::filmTime = now;
                 const auto was = e.image->hash; e.image = image;
                 if (auto at = images.find(was); at != images.end() && at->second && std::count(keepAlive.begin(), keepAlive.end(), at->second) + 1 == at->second.use_count()) { Recycle(at->second); images.erase(at); ++filmDropped; }
             }
@@ -2243,6 +2243,9 @@ public:
         if (presents % 300 == 0)
             DropOldTextures();
         if (sent) hw_share::submit(sent->frame, sent->serial);
+        // What the way through the CPU left behind (up to 3 x 27 MB at 2560 x 1792).
+        if (spare.capacity()) std::vector<uint8_t>().swap(spare);
+        for (auto &s : shots) if (s.tex) { if (s.pending && s.serial <= fence->GetCompletedValue()) s.pending = false; if (!s.pending) s = {}; }
         readbacks = hw_share::shown.load(std::memory_order_relaxed);
         return true;
     }

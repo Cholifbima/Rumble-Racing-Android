@@ -168,6 +168,18 @@
     // phones take the app away for a moment by themselves, fingers still down, and the race stood paused (#401, TECNO CM7).
     // PS2_TEST_AWAY_OLD=1: always paused, as before (a test).
     static void (*appNext)(android_app *, int32_t) = nullptr; static bool cameBack = false; static uint32_t leftAt = 0;
+    // raylib stops drawing as soon as something over the game takes the focus (notification shade, a game booster's panel, a
+    // popup), while the race and its sound went on: the picture stood still, and the watch took it for a stuck GPU (#379, #424,
+    // #426, #433: the drawing thread waits for Android in PollInputEvents). Here it draws as long as the app is not left and has
+    // a window: raylib is told so with the two focus commands, which only set that in it. PS2_TEST_FOCUS_OLD=1: as before.
+    static void drawWhileSeen(android_app *app, int32_t what)
+    {
+        static const bool old = std::getenv("PS2_TEST_FOCUS_OLD") != nullptr;
+        static bool window = true; // the hook comes after InitWindow
+        if (what == APP_CMD_INIT_WINDOW) window = app->window != nullptr;
+        if (what == APP_CMD_TERM_WINDOW) window = false;
+        if (!old && appNext && what != APP_CMD_DESTROY) appNext(app, window && !rr_touch::away ? APP_CMD_GAINED_FOCUS : APP_CMD_LOST_FOCUS);
+    }
     static void appEvent(android_app *app, int32_t what)
     {
         if (what == APP_CMD_PAUSE) { rr_touch::away = true; leftAt = rr_touch::now(); if (IsAudioDeviceReady()) SetMasterVolume(0); }
@@ -179,6 +191,12 @@
         if (what == APP_CMD_GAINED_FOCUS) { rr_touch::backAt = rr_touch::now(); rr_touch::covered = false; }
         if (what == APP_CMD_DESTROY) rr_touch::away = rr_touch::covered = false;
         if (appNext) appNext(app, what);
+        drawWhileSeen(app, what);
+    }
+    static void hookApp() // right after InitWindow
+    {
+        android_app *app = GetAndroidApp(); if (!app || appNext || !app->onAppCmd) return;
+        appNext = app->onAppCmd; app->onAppCmd = appEvent; drawWhileSeen(app, -1);
     }
     static float padStick(float v) { const float a = std::abs(v); return a < 0.14f ? 0.0f : std::copysign(std::min((a - 0.14f) / 0.82f, 1.0f), v); }
     static void padRead(const Pad &p, float *v)
@@ -195,7 +213,7 @@
     static void padTick(const Game &g)
     {
         if (!padNext)
-            if (android_app *app = GetAndroidApp(); app && app->onInputEvent && app->onInputEvent != padEvent) { padLoad(); padNext = app->onInputEvent; app->onInputEvent = padEvent; appNext = app->onAppCmd; app->onAppCmd = appEvent; }
+            if (android_app *app = GetAndroidApp(); app && app->onInputEvent && app->onInputEvent != padEvent) { padLoad(); padNext = app->onInputEvent; app->onInputEvent = padEvent; hookApp(); }
         if (cameBack) { cameBack = false; for (auto &p : pads) std::fill(std::begin(p.key), std::end(p.key), false); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; }
         std::fill(std::begin(padNow), std::end(padNow), 0.0f);
         // Two players (0x1f21d0 = players): the last pad is player 2 (port 1), in the menus and the race; player 1 keeps the

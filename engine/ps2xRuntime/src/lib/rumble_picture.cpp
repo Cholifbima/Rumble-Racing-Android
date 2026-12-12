@@ -5,6 +5,8 @@
 #include "ps2_runtime_macros.h"
 #include "ps2_log.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/graphics_thread.h"
+#include "rr_touch.h"
 #include "Stubs/IPU.h"
 #include <bit>
 #include <cstring>
@@ -94,6 +96,13 @@ namespace
                 std::memcpy(rdram + physicalRange(descriptor, 4), &result, 4);
                 std::memcpy(&manager, rdram + kManagerPointer, 4);
                 physicalRange(manager, 8);
+                // A still picture (loading, opening) ends the film before it: it is made wide from its first frame on, not shown
+                // stretched as the film was and then jumping to its wide version. In guest order, so the film's last frames stay film.
+                if (decoded.width == 512 && decoded.height >= 448)
+                    graphics_thread::orderedGs([at = rr_touch::now()] {
+                        rr_touch::filmTime = 0;
+                        if (uint32_t opened = rr_touch::filmOpened.load(); opened && int32_t(opened - at) <= 0) rr_touch::filmOpened.compare_exchange_strong(opened, 0);
+                    });
                 // Sixth EE argument t1=1: row-major macroblocks, as at 0x1A85E8.
                 invoke(parent, 0x1a7f90, {manager + 4, pixels, result, decoded.width, decoded.height, 1}, 5);
                 break;

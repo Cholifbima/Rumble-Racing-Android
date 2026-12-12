@@ -661,7 +661,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         Texture2D shared{};
         if (android_display::sharedTexture(shared))
         {
-            if (!android_display::sharedShown) { if (android_leak::ring.owns(tex.id)) android_leak::ring.clear(); else UnloadTexture(tex); }
+            if (!android_display::sharedShown) { if (android_leak::ring.owns(tex.id)) android_leak::ring.clear(); else UnloadTexture(tex);
+                rt->gs().dropHostPresentationFrame(); std::vector<uint8_t>().swap(s_scratch); }
             android_display::sharedShown = true;
             tex = shared;
             outWidth = s_lastWidth = uint32_t(tex.width); outHeight = s_lastHeight = uint32_t(tex.height);
@@ -1089,6 +1090,7 @@ bool PS2Runtime::initialize(const char *title)
 #if defined(__ANDROID__)
         InitWindow(0, 0, title); // local: full native screen
         android_display::guardMouse();
+        android_touch::hookApp(); // before anything takes the focus away
 #else
         InitWindow(display.width, display.height, title);
 #endif
