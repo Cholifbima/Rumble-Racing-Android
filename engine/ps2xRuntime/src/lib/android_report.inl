@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0";
+    static constexpr const char *kVersion = "1.0.1";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -203,6 +203,7 @@
             const long long when = e->CallLongMethod(x, e->GetMethodID(type, "getTimestamp", "()J")); if (j.bad()) continue;
             if (when <= seen || !(reason >= 3 && reason <= 8)) continue;
             newest = std::max(newest, when);
+            if (const int importance = e->CallIntMethod(x, e->GetMethodID(type, "getImportance", "()I")); j.bad() || (reason == 3 && importance > 200)) continue; // Android made room while the game was in the background (#261, #266, #271): no crash
             std::string trace;
             if (jobject in = j.call(x, "getTraceInputStream", "()Ljava/io/InputStream;"))
             {
@@ -407,8 +408,8 @@
     }
     // GPU test (PowerVR depth steps): a step that stops the GPU is written to gpu_steps.log with its log lines, and the app
     // opens itself again at the next step, so the player does not close and open it for every step. When a step runs a
-    // minute, or the last one stopped too, the player is asked once for a report (it carries the file as "steps").
-    static std::atomic<int> gpuTest{0}; // 1 a step runs, 2 every step stopped: asking for the report; 3 answered
+    // minute the test is over without a word; when the last one stopped too, the player is asked for a report (with the file as "steps").
+    static std::atomic<int> gpuTest{0}; // 2 every step stopped: asking for the report; 3 over
     static void appendSteps(const std::string &text)
     {
         if (FILE *f = std::fopen((rr_path::dir() + kStepsFile).c_str(), "a")) { std::fputs(text.c_str(), f); std::fclose(f); }
@@ -462,7 +463,7 @@
         if (!running) return;
         const uint32_t shown = rr_touch::gameShown;
         if (shown && rr_touch::now() - shown < 1500) ++moving;
-        if (moving >= 60) { appendSteps("== step " + std::to_string(step) + ": runs (a minute of pictures) ==\nfinished\n"); gpuTest = 1; RUNTIME_LOG("[gs] GPU test: step " << step << " runs" << std::endl); }
+        if (moving >= 60) { appendSteps("== step " + std::to_string(step) + ": runs (a minute of pictures) ==\nfinished\n"); gpuTest = 3; RUNTIME_LOG("[gs] GPU test: step " << step << " runs" << std::endl); }
     }
     static void watchPictures() // on its own thread, for the whole run
     {
@@ -473,21 +474,27 @@
         {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             watchGpuTest(moving);
-            const double still = steadySeconds() - lastPicture.load();
+            // The time away from the screen is no standstill: count from the return (#240, #236, #231, #226: the watch looked between
+            // the return and the first picture, and reported the whole time away as a freeze). backAt is read after away. The
+            // same for the time without the focus (#228, #239, #243, #245, #249, #253): the notification shade for 8 s also
+            // turned shared pictures off for good, so such a gpu.cfg of 1.0 is not believed any more (sure=1, gs_hw_backend.inl).
+            const bool away = rr_touch::away || rr_touch::covered; const uint32_t backAt = rr_touch::backAt;
+            const double sinceBack = backAt ? (rr_touch::now() - backAt) / 1000.0 : 1e9;
+            const double still = std::min(steadySeconds() - lastPicture.load(), sinceBack);
             // The loop may still run while the game's own picture stays old: the GPU never says it finished one.
-            const uint32_t shown = rr_touch::gameShown; const double gameStill = shown ? (rr_touch::now() - shown) / 1000.0 : 0;
+            const uint32_t shown = rr_touch::gameShown; const double gameStill = shown ? std::min((rr_touch::now() - shown) / 1000.0, sinceBack) : 0;
             // A stalled GPU with shared pictures: keep them off from the next start, and ask the player to start again.
             // Not while the app is away or just back: the screen turned off and on again also stops the pictures for a while
             // (seen on a Samsung test phone: gpu.cfg written after the screen woke).
             if (!rr_touch::settling() && (still >= limit || gameStill >= 8) && (rr_touch::sharedOn || rr_touch::gpuSafe == 1))
             {
                 { const std::string at = rr_path::file(rr_touch::kGpuFile); std::string keep; // the other lines (drop=) stay
-                  if (FILE *f = std::fopen(at.c_str(), "r")) { char line[300]; while (std::fgets(line, sizeof line, f)) if (std::strncmp(line, "shared=", 7)) keep += line; std::fclose(f); }
-                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
+                  if (FILE *f = std::fopen(at.c_str(), "r")) { char line[300]; while (std::fgets(line, sizeof line, f)) if (std::strncmp(line, "shared=", 7) && std::strncmp(line, "sure=", 5)) keep += line; std::fclose(f); }
+                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\nsure=1\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
                 if (rr_touch::gpuSafe != 2) RUNTIME_LOG("[gs] the picture stays still: shared pictures off from the next start" << std::endl);
                 rr_touch::sharedOn = false; rr_touch::gpuSafe = 2;
             }
-            if (told || rr_touch::away || (still < limit && gameStill < limit + 10) || !reporting() || hw_share::ladderNext >= 0) continue;
+            if (told || away || rr_touch::away || rr_touch::covered || (still < limit && gameStill < limit + 10) || !reporting() || hw_share::ladderNext >= 0) continue;
             told = true;
             const std::string where = (rr_touch::eeState ? "=== game (EE) ===\n" + rr_touch::eeState() : std::string()) + stuckWhere();
             const std::string what = still >= limit ? "gambar berhenti " + std::to_string(int(still)) + " detik" : "gambar game tidak berganti " + std::to_string(int(gameStill)) + " detik";
@@ -548,44 +555,31 @@
         DrawRectangleRounded({float(vx - small / 2), float(vy), float(vw + small), float(small + small / 2)}, 0.4f, 6, Color{0, 0, 0, 90});
         DrawText(v.c_str(), vx, vy + small / 4, small, Color{235, 235, 235, 200});
     }
-    static void gpuTestNote() // the GPU test is over: one report with every step
+    // Over everything else, and alone: the note used to be drawn after the menu behind it, whose feel() had already taken the
+    // finger's release, so its buttons never worked (#263). The GPU test that finds a step that runs no longer tells the player.
+    static bool gpuNote()
     {
-        const int s = gpuTest; if (s != 1 && s != 2) return;
-        feel(); publish(0); focusPage(5410);
-        const float wide = 1.30f * H, high = 0.52f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
-        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 160}); DrawRectangleRec(box, Color{4, 4, 10, 225}); silver(box);
-        say(indo() ? "Tes GPU selesai" : "GPU test finished", W / 2, box.y + 0.075f * H, 0.058f * H, kYellow, true); float y = box.y + 0.165f * H;
-        char t[200];
-        if (s == 1) std::snprintf(t, sizeof t, indo() ? "Tahap %d jalan. Kirim laporan supaya pengembang tahu hasil semua tahap." : "Step %d runs. Send a report so the developer sees every step.", hw_share::gpuStep.load());
-        else std::snprintf(t, sizeof t, "%s", indo() ? "Semua tahap macet. Kirim laporan supaya pengembang tahu hasil semua tahap." : "Every step stopped. Send a report so the developer sees every step.");
-        for (const auto &r : wrap(t, 0.044f * H, wide - 0.12f * H)) { say(r.c_str(), W / 2, y, 0.044f * H, WHITE, true); y += 0.056f * H; }
-        const float w = 0.46f * H, g = 0.06f * H, by = box.y + high - 0.150f * H;
-        if (static bool told = false; !told) { told = true; RUNTIME_LOG("[gs] GPU test note shown (" << s << ")" << std::endl); }
-        if (pill({W / 2 - w - g / 2, by, w, 0.11f * H}, indo() ? "Nanti" : "Later", false)) { gpuTest = 3; press.armed = false; RUNTIME_LOG("[gs] GPU test note: later" << std::endl); }
-        if (pill({W / 2 + g / 2, by, w, 0.11f * H}, indo() ? "Kirim laporan" : "Send a report", true))
-            { gpuTest = 3; reportWanted = true; press.armed = false; if (s == 2) rr_touch::gpuSafe = 0; RUNTIME_LOG("[gs] GPU test note: report" << std::endl); }
-    }
-    static void gpuStuckNote() // the GPU stalled for good: a fresh start uses the safe way
-    {
-        if (gpuTest == 1 || gpuTest == 2 || hw_share::ladderNext >= 0) return; // the GPU test has its own note, or opens the app again
+        const bool none = gpuTest == 2; // no way of drawing runs on this GPU
         const uint32_t shown = rr_touch::gameShown;
-        if (rr_touch::gpuSafe != 2 || (shown && rr_touch::now() - shown < 3000)) return;
-        feel(); publish(0); focusPage(5400);
+        if (!none && (hw_share::ladderNext >= 0 || rr_touch::gpuSafe != 2 || (shown && rr_touch::now() - shown < 3000))) return false; // ladderNext: the app opens itself again
+        feel(); publish(0); focusPage(5400); broad = 1; italic = false;
         const float wide = 1.30f * H, high = 0.50f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 160}); DrawRectangleRec(box, Color{4, 4, 10, 225}); silver(box);
         say(indo() ? "Grafis macet" : "The graphics stopped", W / 2, box.y + 0.075f * H, 0.058f * H, kYellow, true); float y = box.y + 0.165f * H;
-        for (const auto &r : wrap(indo() ? "GPU HP ini macet dengan cara gambar yang cepat. Mode aman sudah dipasang: tutup game lalu buka lagi." : "This phone's GPU stopped with the fast way of showing pictures. The safe way is now set: close the game and open it again.", 0.044f * H, wide - 0.16f * H))
-            { say(r.c_str(), W / 2, y, 0.044f * H, WHITE, true); y += 0.056f * H; }
-        const float w = 0.46f * H;
-        if (pill({W / 2 - w / 2, box.y + high - 0.150f * H, w, 0.11f * H}, indo() ? "Tutup game" : "Close the game", true))
+        const char *text = none ? (indo() ? "Game belum bisa jalan di GPU HP ini. Kirim laporan supaya bisa diperbaiki." : "The game cannot run on this phone's GPU yet. Send a report so it can be fixed.")
+                                : (indo() ? "GPU HP ini macet dengan cara gambar yang cepat. Mode aman sudah dipasang: tutup game lalu buka lagi." : "This phone's GPU stopped with the fast way of showing pictures. The safe way is now set: close the game and open it again.");
+        for (const auto &r : wrap(text, 0.044f * H, wide - 0.16f * H)) { say(r.c_str(), W / 2, y, 0.044f * H, WHITE, true); y += 0.056f * H; }
+        const float w = 0.46f * H, g = 0.06f * H, by = box.y + high - 0.150f * H;
+        if (pill({none ? W / 2 - w - g / 2 : W / 2 - w / 2, by, w, 0.11f * H}, indo() ? "Tutup game" : "Close the game", !none))
         {
             if (android_app *app = GetAndroidApp()) ANativeActivity_finish(app->activity);
             std::_Exit(0);
         }
+        if (none && pill({W / 2 + g / 2, by, w, 0.11f * H}, indo() ? "Kirim laporan" : "Send a report", true)) { gpuTest = 3; rr_touch::gpuSafe = 0; reportWanted = true; press.armed = false; }
+        return true;
     }
     static void reportButton(const Game &g) // after everything else is drawn
     {
-        gpuStuckNote(); gpuTestNote();
         if (const int s = reportState; s && !reportPage)
         {
             static int last = 0; static double at = 0; if (s != last) { last = s; at = GetTime(); }

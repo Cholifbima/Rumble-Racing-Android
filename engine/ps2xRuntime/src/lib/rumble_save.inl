@@ -45,7 +45,7 @@
             if (!rr_save::boot) return;
             std::vector<uint8_t> load; std::string cheat;
             {
-                std::lock_guard lock(rr_save::mutex); load.swap(rr_save::load); cheat.swap(rr_save::cheat);
+                std::lock_guard lock(rr_save::mutex); if (rr_save::blank.empty()) rr_save::blank = rr_save::pack(ram); load.swap(rr_save::load); cheat.swap(rr_save::cheat);
             }
             if (rr_save::good(load))
             {

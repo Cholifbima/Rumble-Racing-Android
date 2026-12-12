@@ -12,6 +12,7 @@ namespace rr_save
     constexpr uint32_t kSize = 0x2544, kGame = 0x228640;
     inline std::mutex mutex;
     inline std::vector<uint8_t> state, load; // as last seen; to be put into the game
+    inline std::vector<uint8_t> blank;       // the game's own new data, taken before any save was put in: a new slot from the start
     inline std::string cheat;                // to be tried
     inline std::atomic<uint32_t> version{0}; // counts changes of state
     inline std::atomic<bool> boot{false};    // the window has looked for an earlier save

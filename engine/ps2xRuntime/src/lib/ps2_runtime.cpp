@@ -638,6 +638,7 @@ static void CaptureInspectorFrame(const std::vector<uint8_t> &pixels, uint32_t w
 #include "android_display.inl"
 #include "rr_lang.h"
 #include "android_overlay.inl"
+#include "android_pick.inl"
 #include "android_touch.inl"
 #include "android_setup.inl"
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)

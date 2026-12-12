@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <set>
 #include <sstream>
 #include <locale>
 
@@ -1091,9 +1092,46 @@ namespace
     // 1/60 or 1/80, f20 NaN by then; the race went on to 341 s and finished.
     PS2Runtime::RecompiledFunction emitNext, poolNext;
     struct { uint32_t emitter = 0, calls = 0; float rate = 0, every = 0, dt = 0; int told = 0; } emit;
+    // The particles in play are a list (emitter+8, next at +0); 172A30 walks it at 172B1C and puts the dead ones on the free
+    // list (emitter+C, 155F80). itel A666LN, 1.0 (#275, #276, So Refined, 98 s, many power-ups): the race stopped for good in
+    // that walk (snapshots at 172D78, checkpoint 172B1C), so the list ran in a circle. How it got there is not known. The walk
+    // reads every next before it changes it, so a list that ends when 172A30 starts ends in it too: it is followed here first,
+    // and one that does not end (or leaves the RAM) is cut where it comes back; the free list then loses what is still in play.
+    // PS2_TEST_PARTICLES=n ties such a circle every n seconds (a test), PS2_EMIT_GUARD=0 leaves it alone.
+    int listFixed = 0;
+    void particleGuard(uint8_t *ram, uint32_t e)
+    {
+        const auto ok = [](uint32_t a) { a &= 0x1ffffff; return a >= 0x100000 && a < 0x1fffff0 && !(a & 3); };
+        uint32_t n = 0, at = word(ram, e + 8);
+        while (at && ok(at) && n < 4096) { at = word(ram, at & 0x1ffffff); ++n; }
+        if (!at) return;
+        std::set<uint32_t> seen;
+        const auto cut = [&](uint32_t from) { // ends the list at the first one seen before
+            for (uint32_t p = from, a = word(ram, p); a; a = word(ram, p = a & 0x1ffffff))
+                if (!ok(a) || !seen.insert(a & 0x1ffffff).second) { put(ram, p, 0); return; }
+        };
+        const uint32_t first = at;
+        cut(e + 8); const size_t alive = seen.size(); cut(e + 12);
+        if (listFixed++ < 8)
+            std::fprintf(stderr, "[emitter] %x: its particles ran in a circle (or out of the RAM, %x), cut: %u in play, %u free (clock %u)\n", e, first, unsigned(alive), unsigned(seen.size() - alive), word(ram, 0x1f22b8));
+    }
     void emitGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t e = getRegU32(ctx, 4) & 0x1ffffff;
+        const bool start = ctx->pc == 0x172a30; // else it goes on after a pause of the thread, the emitter then in s4
+        const uint32_t e = getRegU32(ctx, start ? 4 : 20) & 0x1ffffff;
+        static const bool guard = [] { const char *v = std::getenv("PS2_EMIT_GUARD"); return !v || *v != '0'; }();
+        static const uint32_t test = [] { const char *v = std::getenv("PS2_TEST_PARTICLES"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+        if (start && e >= 0x100000 && e <= 0x2000000 - 0x80)
+        {
+            if (test)
+                if (static uint32_t last = 0; word(ram, 0x1f22b8) / (1200 * test) != last)
+                {
+                    uint32_t p = word(ram, e + 8) & 0x1ffffff, n = 0; const uint32_t head = p;
+                    while (p && word(ram, p) && n < 4096) { p = word(ram, p) & 0x1ffffff; ++n; }
+                    if (n >= 2 && n < 4096) { last = word(ram, 0x1f22b8) / (1200 * test); put(ram, p, head); std::fprintf(stderr, "[emitter] test: %x, %u particles tied into a circle\n", e, n + 1); }
+                }
+            if (guard) particleGuard(ram, e);
+        }
         const auto before = emit;
         emit.emitter = e < 0x100000 || e > 0x2000000 - 0x80 ? 0 : e; emit.calls = 0; emit.dt = ctx->f[12];
         if (emit.emitter) { std::memcpy(&emit.rate, ram + e + 0x18, 4); std::memcpy(&emit.every, ram + e + 0x6c, 4); }

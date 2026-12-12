@@ -4,6 +4,14 @@
 #include <functional>
 #include "rr_path.h"
 #include <sys/system_properties.h>
+#include <android/api-level.h>
+// Android 8 has no iconv in its libc and libavcodec.so asks for it (subtitles only, never used here): found in this library.
+extern "C"
+{
+    __attribute__((visibility("default"), used)) void *iconv_open(const char *, const char *) { return reinterpret_cast<void *>(-1); }
+    __attribute__((visibility("default"), used)) size_t iconv(void *, char **, size_t *, char **, size_t *) { return size_t(-1); }
+    __attribute__((visibility("default"), used)) int iconv_close(void *) { return 0; }
+}
 #include <map>
 #include <thread>
 #include "rr_pack_make.h"
@@ -16,7 +24,7 @@ namespace android_setup
         bool read(uint32_t lba, uint8_t *to) { return !fseeko(f, off_t(lba) * sector + skip, SEEK_SET) && std::fread(to, 1, 2048, f) == 2048; }
         bool open(const std::string &path)
         {
-            f = std::fopen(path.c_str(), "rb"); if (!f) return false;
+            f = android_pick::openFile(path); if (!f) return false;
             static constexpr uint8_t sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0}; uint8_t h[16]{}, d[2048];
             if (std::fread(h, 1, 16, f) != 16) return false;
             if (!std::memcmp(h, sync, 12)) { sector = 2352; skip = h[15] == 2 ? 24 : 16; }
@@ -66,13 +74,14 @@ namespace android_setup
             {"Moving the game's files", "Memindahkan file game"}, {"To the folder RumbleRacing. This happens only once.", "Ke folder RumbleRacing. Hanya sekali."},
             {"The game keeps its files in the folder RumbleRacing on this phone, so you can see them.", "Game menyimpan filenya di folder RumbleRacing di penyimpanan HP, supaya bisa kamu lihat."},
             {"Android asks you to allow \"All files access\" for that.", "Untuk itu Android meminta izin \"Akses semua file\"."},
-            {"Choose your disc", "Pilih file disk"}, {"Looking for disc images", "Mencari file disk"}, {"still being copied", "masih disalin"}, {"not Rumble Racing USA", "bukan Rumble Racing USA"},
+            {"Choose your disc", "Pilih file disk"}, {"Choose from a folder", "Pilih dari Folder"}, {"This file cannot be read. Copy it to the phone's storage first.", "File ini tidak bisa dibaca. Salin dulu ke penyimpanan HP."}, {"Looking for disc images", "Mencari file disk"}, {"still being copied", "masih disalin"}, {"not Rumble Racing USA", "bukan Rumble Racing USA"},
             {"Put the .bin or .iso of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here.", "Taruh file .bin atau .iso dari disk milikmu (USA, SLUS-20174) di folder RumbleRacing atau Download di HP ini, lalu pilih di sini."},
             {"Copy the .bin or .iso of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.", "Salin file .bin atau .iso dari disk milikmu (USA, SLUS-20174) lewat kabel USB ke Android / data / com.rumble.port / files, lalu pilih di sini."},
             {"How to install", "Cara memasang"}, {"Compressed: about 310 MB on the phone, takes a few minutes.", "Dikompres: sekitar 310 MB di HP, butuh beberapa menit."},
             {"Plain: about 520 MB, faster.", "Biasa: sekitar 520 MB, lebih cepat."}, {"Compressed", "Kompres"}, {"Plain", "Biasa"}, {"Back", "Kembali"},
             {"Compressing the game", "Mengompres game"}, {"The game is installed", "Game sudah terpasang"},
             {"The disc image is no longer needed. Delete it to free space?", "File disk sudah tidak diperlukan. Hapus supaya hemat ruang?"}, {"Delete", "Hapus"}, {"Keep", "Simpan"},
+            {"Android asks you to allow access to the storage for that.", "Untuk itu Android meminta izin penyimpanan. Pilih \"Izinkan\"."},
             {"Allow", "Izinkan"}, {"Open settings again", "Buka pengaturan lagi"}, {"Keep it hidden", "Biarkan tersembunyi"},
             {"The game's data is not included. Use your own disc (USA, SLUS-20174).", "Data game tidak disertakan. Pakai disk milikmu sendiri (USA, SLUS-20174)."},
             {"Put its .bin or .iso in the folder RumbleRacing or Download on this phone.", "Taruh file .bin atau .iso-nya di folder RumbleRacing atau Download di HP ini."},
@@ -87,6 +96,35 @@ namespace android_setup
         return en;
     }
     static constexpr Color kGold{255, 230, 0, 255}, kWords{240, 240, 240, 255}, kWarn{255, 150, 70, 255};
+    // LoadFontFromMemory, with an atlas that always fits. raylib's own one is too small for Roboto at 96 px (1024x512, full at
+    // '}'), and the place of the first letter left out stays uninitialised memory: ImageFromImage then read anywhere, a crash
+    // by luck on any phone (#235, Xiaomi). Here rows are laid out first and the height follows; every place is set.
+    static Font loadFont(const unsigned char *data, int size)
+    {
+        constexpr int px = 96, count = 95, pad = 4, width = 1024;
+        Font f{}; f.baseSize = px; f.glyphCount = count; f.glyphPadding = pad;
+        f.glyphs = LoadFontData(data, size, px, nullptr, count, FONT_DEFAULT);
+        if (!f.glyphs) return Font{};
+        f.recs = static_cast<Rectangle *>(MemAlloc(count * sizeof(Rectangle)));
+        int x = pad, y = pad, row = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            const Image &g = f.glyphs[i].image; const bool drawn = g.data && g.width > 0 && g.height > 0 && g.width <= width - 2 * pad;
+            const int w = drawn ? g.width : 0, h = drawn ? g.height : 0;
+            if (x + w + pad > width) { x = pad; y += row + 2 * pad; row = 0; }
+            f.recs[i] = Rectangle{float(x), float(y), float(w), float(h)};
+            x += w + 2 * pad; row = std::max(row, h);
+        }
+        int height = 64; while (height < y + row + pad) height *= 2;
+        std::vector<unsigned char> atlas(size_t(width) * height * 2); // white, the letter in alpha
+        for (size_t i = 0; i < atlas.size(); i += 2) atlas[i] = 255;
+        for (int i = 0; i < count; ++i)
+            for (int v = 0; v < int(f.recs[i].height); ++v)
+                for (int u = 0; u < int(f.recs[i].width); ++u)
+                    atlas[((size_t(f.recs[i].y) + v) * width + size_t(f.recs[i].x) + u) * 2 + 1] = static_cast<const unsigned char *>(f.glyphs[i].image.data)[v * f.glyphs[i].image.width + u];
+        f.texture = LoadTextureFromImage(Image{atlas.data(), width, height, 1, PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA});
+        return f;
+    }
     static Font uiFont()
     {
         static Font f{}; static bool tried = false;
@@ -99,7 +137,7 @@ namespace android_setup
                     std::vector<unsigned char> d; unsigned char part[65536];
                     while (const size_t n = std::fread(part, 1, sizeof part, in)) d.insert(d.end(), part, part + n);
                     std::fclose(in);
-                    if (!d.empty() && (f = LoadFontFromMemory(".ttf", d.data(), int(d.size()), 96, nullptr, 0)).texture.id) { GenTextureMipmaps(&f.texture); SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR); break; }
+                    if (!d.empty() && (f = loadFont(d.data(), int(d.size()))).texture.id) { GenTextureMipmaps(&f.texture); SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR); break; }
                 }
             if (!f.texture.id) f = GetFontDefault();
         }
@@ -185,7 +223,7 @@ namespace android_setup
     {
         if (std::string x = std::filesystem::path(image).extension().string(); x == ".rrpk" || x == ".RRPK")
         {
-            FILE *f = std::fopen(image.c_str(), "rb"); if (!f) return false;
+            FILE *f = android_pick::openFile(image); if (!f) return false;
             std::vector<std::pair<std::string, uint64_t>> names; char magic[8]; uint32_t n = 0; bool found = false;
             if (std::fread(magic, 1, 8, f) == 8 && !std::memcmp(magic, "RRPA1\0\0\0", 8) && std::fread(&n, 4, 1, f) == 1 && n < 5000)
                 for (uint32_t i = 0; i < n; ++i)
@@ -235,7 +273,7 @@ namespace android_setup
     static bool isArchive(const std::string &path) { std::string x = std::filesystem::path(path).extension().string(); for (char &c : x) c = char(std::tolower(uint8_t(c))); return x == ".rrpk"; }
     static std::string installArchive(const std::string &image, const std::string &files, Progress &p)
     {
-        namespace fs = std::filesystem; FILE *f = std::fopen(image.c_str(), "rb"); if (!f) return "This file is not a disc image.";
+        namespace fs = std::filesystem; FILE *f = android_pick::openFile(image); if (!f) return "This file is not a disc image.";
         std::vector<Entry> all; bool game = false; uint64_t total = 0;
         if (!readArchive(f, all)) { std::fclose(f); return "The disc image is damaged."; }
         for (const auto &e : all) { total += e.size; game = game || e.name == "SLUS_201.74"; }
@@ -306,6 +344,38 @@ namespace android_setup
 }
 namespace android_setup
 {
+    // Android 8 to 10 (a tester's Samsung, 1.0): "All files access" is only there from Android 11 on, and the page opened for it was the
+    // app's empty permission list, so the player was stuck. There the storage permission is asked for (the phone's own question);
+    // once that was refused for good, the app's page in the settings is opened. debug.rumble.sdk=29 tries this way on a newer phone.
+    static bool oldStorage()
+    {
+        static const int sdk = [] { char v[PROP_VALUE_MAX] = {}; const int n = __system_property_get("debug.rumble.sdk", v) > 0 ? std::atoi(v) : 0; return n > 0 ? n : android_get_device_api_level(); }();
+        return sdk < 30;
+    }
+    static void askStorage(bool again)
+    {
+        android_app *app = GetAndroidApp(); JNIEnv *env = nullptr; JavaVM *vm = app->activity->vm; const bool attached = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK;
+        if (!attached && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        env->PushLocalFrame(16);
+        jobject activity = app->activity->clazz; jclass type = env->GetObjectClass(activity); jstring write = env->NewStringUTF("android.permission.WRITE_EXTERNAL_STORAGE");
+        const bool may = !again || env->CallBooleanMethod(activity, env->GetMethodID(type, "shouldShowRequestPermissionRationale", "(Ljava/lang/String;)Z"), write);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (may)
+        {
+            jobjectArray names = env->NewObjectArray(2, env->FindClass("java/lang/String"), write); env->SetObjectArrayElement(names, 1, env->NewStringUTF("android.permission.READ_EXTERNAL_STORAGE"));
+            env->CallVoidMethod(activity, env->GetMethodID(type, "requestPermissions", "([Ljava/lang/String;I)V"), names, jint(1));
+        }
+        else
+        {
+            jclass uriClass = env->FindClass("android/net/Uri"), intentClass = env->FindClass("android/content/Intent");
+            jobject uri = env->CallStaticObjectMethod(uriClass, env->GetStaticMethodID(uriClass, "parse", "(Ljava/lang/String;)Landroid/net/Uri;"), env->NewStringUTF("package:com.rumble.port"));
+            jobject intent = env->NewObject(intentClass, env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;Landroid/net/Uri;)V"), env->NewStringUTF("android.settings.APPLICATION_DETAILS_SETTINGS"), uri);
+            env->CallVoidMethod(activity, env->GetMethodID(type, "startActivity", "(Landroid/content/Intent;)V"), intent);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        RUNTIME_LOG("[setup] storage permission: " << (may ? "asked" : "settings opened") << std::endl);
+        env->PopLocalFrame(nullptr); if (!attached) vm->DetachCurrentThread();
+    }
     // Settings > "All files access" for this app; Android has no other way to share a folder the player can see.
     static void askAllFiles()
     {
@@ -370,12 +440,12 @@ bool RumbleSetup() // false: the window was closed
             if (WindowShouldClose()) return false;
             if (GetTime() > next) { next = GetTime() + 0.5; if (rr_path::pick()) break; }
             bool allow = false, hidden = false;
-            show({"Rumble Racing", "The game keeps its files in the folder RumbleRacing on this phone, so you can see them.", "Android asks you to allow \"All files access\" for that."}, -1, [&] {
+            show({"Rumble Racing", "The game keeps its files in the folder RumbleRacing on this phone, so you can see them.", oldStorage() ? "Android asks you to allow access to the storage for that." : "Android asks you to allow \"All files access\" for that."}, -1, [&] {
                 const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), bw = h * 0.62f, bh = h * 0.11f, y = panelBottom + h * 0.07f;
                 allow = button({w / 2 + h * 0.03f, y, bw, bh}, asked ? "Open settings again" : "Allow", true);
                 hidden = button({w / 2 - bw - h * 0.03f, y, bw, bh}, "Keep it hidden", false);
             });
-            if (allow) { askAllFiles(); asked = true; }
+            if (allow) { if (oldStorage()) askStorage(asked); else askAllFiles(); asked = true; }
             if (hidden) { fs::create_directories(rr_path::kOld, ec); if (FILE *f = std::fopen(stay.c_str(), "w")) std::fclose(f); break; }
         }
     }
@@ -408,13 +478,14 @@ bool RumbleSetup() // false: the window was closed
         if (WindowShouldClose()) return false;
         if (GetTime() > next) { next = GetTime() + 2; scan(); }
         // 1. which image
-        static const char *dots[] = {"", ".", "..", "..."}; std::string chosen;
+        static const char *dots[] = {"", ".", "..", "..."}; std::string chosen; bool browse = false;
         show({"Choose your disc", rr_path::visible ? "Put the .bin or .iso of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here."
                                                   : "Copy the .bin or .iso of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.",
               wrong.empty() ? "" : "!" + std::string(T(wrong.c_str()))}, -1, [&] {
             const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), wide = std::min(w * 0.86f, h * 1.55f), rh = h * 0.105f; float y = panelBottom + h * 0.04f;
+            const float pw = h * 0.62f, py = h * 0.885f; browse = button({(w - pw) / 2, py, pw, h * 0.09f}, "Choose from a folder", found.empty()); // the phone's own file picker
             if (found.empty()) { text((std::string(T("Looking for disc images")) + dots[int(GetTime() * 2) % 4]).c_str(), w / 2, y + h * 0.02f, h * 0.042f, kWords); return; }
-            for (size_t i = 0; i < found.size() && i < 4; ++i, y += rh + h * 0.02f)
+            for (size_t i = 0; i < found.size() && i < 4 && y + rh < py; ++i, y += rh + h * 0.02f)
             {
                 const auto &f = found[i]; const Rectangle r{(w - wide) / 2, y, wide, rh};
                 char size[32]; std::snprintf(size, sizeof size, "%.0f MB", double(f.size) / 1e6);
@@ -425,7 +496,16 @@ bool RumbleSetup() // false: the window was closed
                 text((std::string(size) + "  -  " + (folder == "0" ? "/" : folder) + (note.empty() ? "" : "  -  " + note)).c_str(), r.x + h * 0.04f, r.y + h * 0.060f, h * 0.030f, note.empty() ? kWords : kWarn, false, false);
             }
         });
-        if (chosen.empty()) continue;
+        if (browse && !android_pick::open()) wrong = "This file cannot be read. Copy it to the phone's storage first.";
+        if (chosen.empty())
+        {
+            std::string picked; const int got = android_pick::take(picked);
+            if (got == -2) wrong = "This file cannot be read. Copy it to the phone's storage first.";
+            if (got != 1) continue;
+            RUNTIME_LOG("[setup] chosen in the file picker" << std::endl);
+            if (!isRumble(picked)) { Disc d; wrong = d.open(picked) ? "This is not Rumble Racing USA (SLUS-20174)." : "This file is not a disc image."; continue; }
+            wrong.clear(); chosen = picked;
+        }
         // 2. packed or plain
         int how = isArchive(chosen) ? 2 : 0; // 1 packed, 2 plain, -1 back; an .rrpk is packed already
         while (!how)

@@ -28,6 +28,10 @@ extern ALooper *gRumbleUiLooper; // main.cpp
 #include <ucontext.h>
 #include <sys/syscall.h>
 #include <chrono>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <atomic>
 namespace android_touch
@@ -410,12 +414,25 @@ namespace android_touch
         if (mode == 1 && t - lastTime < 0.5) { frames += f - lastFrames; waits += w - lastWaits; raced += t - lastTime; }
         lastFrames = f; lastWaits = w; lastTime = t;
         if (mode != 0 || raced < (test ? 5 : 20)) { if (mode == 0) frames = waits = 0, raced = 0; return; }
-        static constexpr int kTarget[4] = {60, 30, 90, 120};
+        static constexpr int kTarget[5] = {60, 30, 90, 120, 45};
         const double fps = frames / raced, share = frames ? double(waits) / frames : 0; const int target = kTarget[get(gFps)], res = get(gRes);
         const bool slow = test || (share >= 0.30 && fps < target * 0.95);
         RUNTIME_LOG("[gfx] auto resolution: race " << int(raced) << " s, " << int(share * 100) << "% frames waited for the GPU, " << int(fps) << " of " << target << " fps"
                     << (slow && get(gAutoRes) && res > 1 ? ", lowered" : ", kept") << " (res " << res << (test ? ", test" : "") << ")" << std::endl);
+        // Slow without waiting for the GPU: the CPU cannot make the world in time, and a lower resolution does not help (#288,
+        // Mali-G52 MC2: 28 of 60 fps with 3% of the frames waiting, world detail Original by hand; the same chip runs 57-59 on
+        // Low and Medium). So the world detail goes down: to Low when far too slow, else one step.
+        const int detail = get(gDetail); const double want = std::min(target, 60);
+        const bool cpu = get(gAutoRes) && detail > 0 && (test ? res <= 1 : share < 0.30 && fps < want * 0.85);
         frames = waits = 0; raced = 0;
+        if (cpu)
+        {
+            const int to = fps < want * 0.6 ? 0 : std::min(1, detail - 1); value[gDetail] = to; save();
+            const std::string name = rr_lang::tr(kOption[gDetail].names[to]);
+            RUNTIME_LOG("[gfx] the CPU was too slow: world detail " << detail << " -> " << to << std::endl);
+            autoNote = (rr_lang::indonesian() ? "Detail dunia diturunkan ke " : "World detail lowered to ") + name + (rr_lang::indonesian() ? " supaya lancar. Bisa diubah di Pengaturan." : " for smoother play. Change it in Settings.");
+            autoNoteAt = t; return;
+        }
         if (!slow || !get(gAutoRes) || res <= 1) return;
         value[gRes] = res - 1; save();
         autoNote = std::string(rr_lang::indonesian() ? "Resolusi diturunkan ke " : "Resolution lowered to ") + kOption[gRes].names[res - 1] + (rr_lang::indonesian() ? " supaya lancar. Bisa diubah di Pengaturan." : " for smoother play. Change it in Settings.");
@@ -1276,6 +1293,7 @@ namespace android_touch
         autoGraphics(); autoResolution(mode);
         gyro::tick(mode == 1 && rr_gfx::get(rr_gfx::gGyro));
         if (reportPage && (mode != 1 || GetTime() - reportSince > 1.5)) reportScreen();
+        else if (gpuNote()) {}
         else if (mode == 1) raceControls(g);
         else if (editing) editor();
         else if (padPage) padScreen();

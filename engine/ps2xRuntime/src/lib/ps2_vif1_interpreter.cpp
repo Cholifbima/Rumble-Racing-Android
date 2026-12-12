@@ -6,7 +6,10 @@
 #include <cstring>
 #include <chrono>
 #define PS2_VIFSTAT
+#include <atomic>
+#include <cstdlib>
 #include <map>
+#include <vector>
 #include <cstdio>
 
 enum VIFCmd : uint8_t
@@ -277,6 +280,37 @@ void PS2Memory::processVIF1DataObserved(const uint8_t *data, uint32_t sizeBytes,
     if (sizeBytes == 0u)
         return;
 
+    // Rumble: one call is the whole 3D picture of a frame. A list with rubbish in it (#260: many power-ups by cheats, True Grits
+    // 60 s) ran two STMOD codes, which the game never uses: every later UNPACK added the row register and the 3D stayed black
+    // until the app was closed, the HUD went on. A code the game never sends or the VIF does not have means rubbish: the rest of
+    // that frame is dropped and the VIF and the VU data go back to the start of it. PS2_VIF_GUARD=0 turns it off;
+    // PS2_TEST_VIFJUNK=n puts rubbish in the middle of list number n (a test).
+    static const bool guardOn = [] { const char *e = std::getenv("PS2_VIF_GUARD"); return !(e && *e == '0'); }();
+    static const unsigned long junkAt = [] { const char *e = std::getenv("PS2_TEST_VIFJUNK"); return e ? std::strtoul(e, nullptr, 10) : 0ul; }();
+    const bool guard = guardOn && m_vu1Data && sizeBytes >= 1024u;
+    static thread_local std::vector<uint8_t> vuBefore;
+    const auto regsBefore = vif1_regs;
+    if (guard) vuBefore.assign(m_vu1Data, m_vu1Data + PS2_VU1_DATA_SIZE);
+    std::vector<uint8_t> junked;
+    if (junkAt && sizeBytes >= 1024u)
+    {
+        static std::atomic<unsigned long> lists{0};
+        if (++lists == junkAt)
+        {
+            junked.assign(data, data + sizeBytes); uint32_t x = 0x12345678u;
+            for (uint32_t i = (sizeBytes / 2u) & ~15u; i + 4u <= sizeBytes; i += 4u) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; const uint32_t v = (i & 63u) ? x : 0x05000001u; std::memcpy(junked.data() + i, &v, 4); }
+            data = junked.data(); std::fprintf(stderr, "[vif] test: rubbish in list %lu of %u bytes%c", junkAt, sizeBytes, 10);
+        }
+    }
+    const auto rubbish = [&](uint32_t code)
+    {
+        const uint32_t op = (code >> 24) & 0x7Fu;
+        if (op == VIF_STMOD) return (code & 3u) != 0u;
+        if ((op & 0x60u) == 0x60u) return (op & 3u) == 3u && (op & 0xCu) != 0xCu; // a three-word five-bit format there is none of
+        return !(op <= 7u || op == 0x10u || op == 0x11u || op == 0x13u || op == 0x14u || op == 0x15u || op == 0x17u || op == 0x20u
+                 || op == 0x30u || op == 0x31u || op == 0x4Au || op == 0x50u || op == 0x51u);
+    };
+
     uint32_t pos = 0;
     size_t sourceIndex = 0;
     const uint64_t sourceGeneration = m_dmaObserverGeneration;
@@ -345,6 +379,19 @@ void PS2Memory::processVIF1DataObserved(const uint8_t *data, uint32_t sizeBytes,
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
         pos += 4;
+        if (guard && rubbish(cmd))
+        {
+            static std::atomic<uint32_t> told{0};
+            if (told.fetch_add(1) < 12u)
+            {
+                std::fprintf(stderr, "[vif] rubbish %08x at %u of %u bytes, the rest of this frame dropped; around it:", cmd, pos - 4u, sizeBytes);
+                for (uint32_t i = pos > 68u ? pos - 68u : 0u; i < pos + 28u && i + 4u <= sizeBytes; i += 4u) { uint32_t w; std::memcpy(&w, data + i, 4); std::fprintf(stderr, " %08x", w); }
+                std::fprintf(stderr, "%c", 10);
+            }
+            vif1_regs = regsBefore; m_vif1PendingPath2ImageQwc = 0u; m_vif1PendingPath2DirectHl = false;
+            std::memcpy(m_vu1Data, vuBefore.data(), vuBefore.size());
+            return;
+        }
 
         #ifdef PS2_VIFSTAT
         {

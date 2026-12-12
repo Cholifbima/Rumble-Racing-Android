@@ -80,8 +80,9 @@ namespace rr_touch
     // The game measures its steps from the guest clock (164D80, 10..40 in 1/1200 s), so 120 a second is its shortest step, 10.
     inline std::atomic<int> vsyncHz{60};
     inline std::atomic<bool> away{false}; // the app is not on the screen: everything stands still
+    inline std::atomic<bool> covered{false}; // something over the game has the focus (notification shade, a popup, a side panel): raylib draws nothing until it is back
     inline std::atomic<uint32_t> backAt{0}; // now() when the app last came back on the screen
-    inline bool settling() { return away || (backAt && now() - backAt < 20000); } // pictures may stand still for a while
+    inline bool settling() { return away || covered || (backAt && now() - backAt < 20000); } // pictures may stand still for a while
     inline std::atomic<float> wide{1}; // picture width compared with 4:3, for the race camera
     inline std::atomic<float> hud{1};  // while a race fills the screen: how much wider than 4:3 its picture is, so the flat HUD can be narrowed
     inline std::atomic<float> lookYaw{0}, lookPitch{0}; // free camera, radians

@@ -1,14 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.rumble.port" android:versionCode="7" android:versionName="1.0">
-  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.rumble.port" android:versionCode="8" android:versionName="1.0.1">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
-  <application android:label="Rumble Racing" android:icon="@mipmap/icon" android:hasCode="true" android:isGame="true" android:extractNativeLibs="true" android:appCategory="game">
+  <!-- Android 8 to 10 have no "All files access": the storage permission and the old way of reading storage instead. -->
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+  <application android:requestLegacyExternalStorage="true" android:label="Rumble Racing" android:icon="@mipmap/icon" android:hasCode="true" android:isGame="true" android:extractNativeLibs="true" android:appCategory="game">
     <profileable android:shell="true"/>
     <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="sensorLandscape" android:theme="@style/Game"
       android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
       <meta-data android:name="android.app.lib_name" android:value="ps2EntryRunner"/>
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
+    <activity android:name="com.rumble.port.PickFile" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar"
+      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"/>
   </application>
 </manifest>

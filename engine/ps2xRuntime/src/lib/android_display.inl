@@ -141,11 +141,12 @@ namespace android_display
     {
         static ANativeWindow *asked = nullptr; static float askedRate = 0;
         ANativeWindow *window = GetAndroidApp() ? GetAndroidApp()->window : nullptr;
-        const int fps = rr_gfx::get(rr_gfx::gFps); const float rate = fps == 2 ? 90.0f : fps == 3 ? 120.0f : 60.0f;
+        const int fps = rr_gfx::get(rr_gfx::gFps); const float rate = fps == 2 ? 90.0f : fps == 3 ? 120.0f : fps == 4 ? 90.0f : 60.0f; // 45: each picture twice on a 90 Hz panel
         if (static int checks = 0; checks < 9 && window) // the display state now and then, for reports
             if (static double next = 0; GetTime() > next) { next = GetTime() + 20; if (checks++) mode::ask('q'); }
-        if (!window || (window == asked && rate == askedRate)) return;
-        asked = window; askedRate = rate;
+        static int askedFps = -1;
+        if (!window || (window == asked && rate == askedRate && fps == askedFps)) return;
+        asked = window; askedRate = rate; askedFps = fps;
         using Set = int32_t (*)(ANativeWindow *, float, int8_t);
         static const auto set = reinterpret_cast<Set>(dlsym(dlopen("libnativewindow.so", RTLD_NOW), "ANativeWindow_setFrameRate"));
         const int32_t said = set ? set(window, rate, 1) : -1;
@@ -156,12 +157,12 @@ namespace android_display
         EGLint swapOk = -1, minSwap = -1;
         if (const EGLDisplay d = eglGetCurrentDisplay(); d != EGL_NO_DISPLAY)
         {
-            swapOk = eglSwapInterval(d, rate > 60 ? 0 : 1);
+            swapOk = eglSwapInterval(d, rate > 60 && fps != 4 ? 0 : 1);
             EGLint cfgId = 0; EGLConfig cfg = nullptr; EGLint n = 0;
             if (eglQueryContext(d, eglGetCurrentContext(), EGL_CONFIG_ID, &cfgId)) { EGLint q[] = {EGL_CONFIG_ID, cfgId, EGL_NONE}; if (eglChooseConfig(d, q, &cfg, 1, &n) && n) eglGetConfigAttrib(d, cfg, EGL_MIN_SWAP_INTERVAL, &minSwap); }
         }
-        std::fprintf(stderr, "[gs] display: frame rate %.0f asked (setFrameRate %d), swap interval %d (ok %d, smallest allowed %d)%c", rate, int(said), rate > 60 ? 0 : 1, int(swapOk), int(minSwap), 10);
-        SetTargetFPS(rate > 60 ? int(rate) : 80);
+        std::fprintf(stderr, "[gs] display: frame rate %.0f asked (setFrameRate %d), swap interval %d (ok %d, smallest allowed %d)%c", rate, int(said), rate > 60 && fps != 4 ? 0 : 1, int(swapOk), int(minSwap), 10);
+        SetTargetFPS(fps == 4 ? 150 : rate > 60 ? int(rate) : 80); // 45: the panel paces the loop, whatever rate it has
     }
 
     // ADPF: tell the scheduler which threads make a frame and how long they were busy,

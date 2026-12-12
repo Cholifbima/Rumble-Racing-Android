@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><b>Download 1.0</b></a> ·
+  <a href="../../releases/latest"><b>Download 1.0.1</b></a> ·
   <a href="docs/PLAYING.md"><b>How to play</b></a> ·
   <a href="#tested-phones"><b>Tested phones</b></a> ·
   <a href="#bahasa-indonesia"><b>Bahasa Indonesia</b></a>
@@ -70,7 +70,7 @@
 3. Put your own `.bin` or `.iso` in `RumbleRacing` or `Download`, then choose it on the game's screen.
 4. Choose **Compress** (about 310 MB, a few minutes) or **Plain** (about 520 MB, faster). Afterwards the disc image can be deleted.
 
-**Requirements:** Android 10 or newer, a 64-bit ARM phone with Vulkan, and about 1 GB free during setup. More in [PLAYING](docs/PLAYING.md).
+**Requirements:** Android 10 or newer (8 and 9 can install it, not tested yet), a 64-bit ARM phone with Vulkan, and about 1 GB free during setup. More in [PLAYING](docs/PLAYING.md).
 
 ## Tested phones
 

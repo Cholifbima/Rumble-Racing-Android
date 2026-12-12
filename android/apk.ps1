@@ -11,10 +11,10 @@ foreach ($f in 'avcodec', 'avutil', 'swscale') { & "$n\llvm-strip.exe" --strip-u
 if ($LASTEXITCODE) { exit 1 }
 & "$bt\aapt2.exe" link -o "$o\raw.apk" "$o\res.zip" "$o\icon.zip" --manifest "$PSScriptRoot\AndroidManifest.xml" $(if ($debug) { '--debug-mode' }) -I "$sdk\platforms\android-34\android.jar"
 if ($LASTEXITCODE) { exit 1 }
-# The one Java class (the gamepad's motion sensor), as classes.dex
+# The Java classes (the gamepad's motion sensor, the file picker), as classes.dex
 Remove-Item -Recurse -Force "$o\java", "$o\dex" -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$o\java", "$o\dex" | Out-Null
 & "$env:JAVA_HOME\bin\javac.exe" --release 11 -cp "$sdk\platforms\android-34\android.jar" -d "$o\java" (Get-ChildItem -Recurse "$PSScriptRoot\java" -Filter *.java).FullName; if ($LASTEXITCODE) { exit 1 }
-& "$bt\d8.bat" --release --min-api 29 --lib "$sdk\platforms\android-34\android.jar" --output "$o\dex" (Get-ChildItem -Recurse "$o\java" -Filter *.class).FullName; if ($LASTEXITCODE) { exit 1 }
+& "$bt\d8.bat" --release --min-api 26 --lib "$sdk\platforms\android-34\android.jar" --output "$o\dex" (Get-ChildItem -Recurse "$o\java" -Filter *.class).FullName; if ($LASTEXITCODE) { exit 1 }
 Copy-Item "$o\dex\classes.dex" "$o\classes.dex" -Force
 Push-Location $o
 # Compressed (extractNativeLibs="true"): a 13 MB download instead of 43; the phone unpacks the libraries once at install.

@@ -104,8 +104,40 @@
 #include "android_save.inl"
     // The menus' pictures are wide whenever wide pictures are on (from files or made here, the screen not set to 4:3): the words
     // take the wide places from the first frame, so they do not jump from the 4:3 middle when the attract film hands back.
-    static bool menuWide() { return rr_touch::fresh(rr_touch::wideShown) || (rr_touch::menuFiles.load() && rr_gfx::get(rr_gfx::gScreen) < 3); }
+    // The main menu (screen 100) fills the wide frame on every phone, also without the wide files: its words stood in the 4:3 middle there (#238).
+    static bool mainMenuWide() { const uint32_t fe = peek<uint32_t>(0x1f28fc); return fe && peek<int16_t>(fe) == 100 && rr_touch::hud > 1.01f; }
+    static bool menuWide() { return rr_touch::fresh(rr_touch::wideShown) || (rr_touch::menuFiles.load() && rr_gfx::get(rr_gfx::gScreen) < 3) || mainMenuWide(); }
     // The list as the game shows it: slanted words straight on the picture, the chosen one yellow. Only the rows are further apart.
+    // Quit, the last row of the main menu (players had to end the app from the recent apps). Back there asks as well.
+    static bool quitAsked = false;
+    static void quitGame()
+    {
+        saveNow(); RUNTIME_LOG("[front] quit from the menu" << std::endl);
+#if defined(__ANDROID__)
+        if (android_app *app = GetAndroidApp())
+        {
+            JNIEnv *env = nullptr; JavaVM *vm = app->activity->vm;
+            if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK || vm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+            {
+                jobject activity = app->activity->clazz; env->CallVoidMethod(activity, env->GetMethodID(env->GetObjectClass(activity), "finishAndRemoveTask", "()V"));
+                if (env->ExceptionCheck()) { env->ExceptionClear(); ANativeActivity_finish(app->activity); }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300)); // Android hears of it before the process is gone, or it counts as died
+        }
+#endif
+        std::_Exit(0);
+    }
+    static void quitBox()
+    {
+        focusPage(3005);
+        const float wide = 1.15f * H, high = 0.40f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 110}); DrawRectangleRec(box, Color{4, 4, 10, 190}); silver(box);
+        say(indo() ? "Keluar dari game?" : "Quit the game?", W / 2, box.y + 0.085f * H, 0.058f * H, kYellow, true);
+        say(indo() ? "Progres tersimpan otomatis." : "Your progress is saved by itself.", W / 2, box.y + 0.165f * H, 0.042f * H, WHITE, true);
+        const float w = 0.38f * H, y = box.y + high - 0.155f * H;
+        if (pill({W / 2 - w - 0.025f * H, y, w, 0.11f * H}, "No", false) || padBack() || IsKeyPressed(KEY_BACK)) { quitAsked = false; press.armed = false; return; }
+        if (pill({W / 2 + 0.025f * H, y, w, 0.11f * H}, "Yes", true)) quitGame();
+    }
     static void listMenu(uint32_t fe, int id)
     {
         auto &m = rr_touch::menu; const uint32_t list = m.list, count = std::min<uint32_t>(m.count, 12);
@@ -117,6 +149,7 @@
             if (id == 100 && i == 5) rows.push_back(-2);
             if (id != 400 || (i != 2 && i != 5)) rows.push_back(int(i)); // without the PS2's memory card and controller pages
         }
+        if (id == 100) rows.push_back(-8);
         if (id == 400) { rows.push_back(-3); rows.push_back(-7); rows.push_back(-1); }
         const int n = int(rows.size()), chosen = peek<uint8_t>(fe + 8);
         // Laid out on the picture as it is shown: the whole width for a wide one, else the 4:3 middle.
@@ -126,7 +159,7 @@
         std::vector<std::string> labels; float wideName = 0;
         for (const int i : rows)
         {
-            labels.push_back(i == -1 ? std::string(indo() ? "Pengaturan Game" : "Game Settings") : i == -2 ? std::string(indo() ? "Muat dan Simpan" : "Load and Save") : i == -3 ? std::string(indo() ? "Kode Cheat" : "Cheat Codes") : i == -4 ? std::string(indo() ? "Bahasa" : "Language") : i == -5 ? std::string("Gamepad") : i == -7 ? std::string(indo() ? "Kontrol" : "Controls") : i == -6 ? std::string(indo() ? "Atur Tata Letak" : "Edit Layout") : spoken(peek<uint32_t>(list + i * 0x20)));
+            labels.push_back(i == -8 ? std::string(indo() ? "Keluar" : "Quit") : i == -1 ? std::string(indo() ? "Pengaturan Game" : "Game Settings") : i == -2 ? std::string(indo() ? "Muat dan Simpan" : "Load and Save") : i == -3 ? std::string(indo() ? "Kode Cheat" : "Cheat Codes") : i == -4 ? std::string(indo() ? "Bahasa" : "Language") : i == -5 ? std::string("Gamepad") : i == -7 ? std::string(indo() ? "Kontrol" : "Controls") : i == -6 ? std::string(indo() ? "Atur Tata Letak" : "Edit Layout") : spoken(peek<uint32_t>(list + i * 0x20)));
             const bool beside = i == -4 || (i >= 0 && ((id == 500 && i < 4) || (m.values >> i & 1)));
             if (id == 100 && i == 1) labels.back() = indo() ? "Mabar" : "Multiplayer"; // 2 Players, inside Multiplayer
             if (beside) wideName = std::max(wideName, wordWidth(labels.back().c_str(), size));
@@ -179,6 +212,7 @@
                 lastPick = i; pickedAt = GetTime();
                 if (id == 800 && i < 2) { openSaves(i == 1); return; } // the memory card's Load and Save
                 if (id == 100 && i == 1) { openSettings(spMabar); press.armed = false; return; } // Multiplayer: 2 Players or Online
+                if (i == -8) { quitAsked = true; press.armed = false; return; }
                 if (i == -1) { openSettings(spRoot); return; }
                 else if (i == -7) { openSettings(spControls); return; }
                 else if (i == -5) { padPage = true; press.armed = false; return; }
@@ -199,6 +233,7 @@
             say(help.c_str(), L + 0.54f * PW, H - 0.095f * H, hs, kYellow, true);
         }
         if (id != 100 && backKnob()) tap(0x10);
+        if (id == 100 && (padBack() || IsKeyPressed(KEY_BACK))) { quitAsked = true; press.armed = false; }
     }
     // 190D00: the letters sit in a 9 x 4 grid with Space, Back and End below. +932/+936 hold the cursor, +91D the name.
     static void nameMenu(uint32_t fe)
@@ -408,6 +443,7 @@
         {
             if (list && frontPage == fpSave) saveMenu();
             else if (list && frontPage == fpCode) codeMenu();
+            else if (list && id == 100 && quitAsked) quitBox();
             else if (list) listMenu(fe, id);
             else if (id == 1100) nameMenu(fe);
             else if (!ours) { pictureMenu(fe, id); pictureSeen = GetTime(); pictureFe = fe; }
@@ -419,7 +455,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0";
+    static constexpr const char *kNotesVersion = "1.0.1";
     static bool notesDue()
     {
         static int due = -1;
@@ -433,14 +469,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"Version 1.0: thank you to every tester!", "More protection against freezes in long races.",
-             "Memory that grew with every screen change: fixed.", "Back and Continue no longer blink on the car screen.",
-             "Setting renamed: Dust, debris and fire (power-up flames).", "A little less work for the phone on every track.",
-             "Multiplayer menu: 2 Players on one phone; Online is coming.", "Mod Loader in the settings: coming soon."},
-            {"Versi 1.0: terima kasih untuk semua tester!", "Perlindungan lebih dari macet di balapan panjang.",
-             "Memori yang naik tiap ganti layar: diperbaiki.", "Tombol Kembali dan Lanjut tidak berkedip lagi di layar mobil.",
-             "Setelan berganti nama: Debu, serpihan dan api (api power-up).", "Beban HP sedikit lebih ringan di semua trek.",
-             "Menu Mabar: 2 Pemain di satu HP; Online segera hadir.", "Mod Loader di Pengaturan: segera hadir."}};
+            {"Fixed: crash on the very first screen on some phones.", "Fixed: races that froze or turned black for good.",
+             "Fixed: the GPU test note that could not be closed.", "Fixed: the storage permission step on Android 10.",
+             "Pick your disc image and import saves with the file manager.", "New save slots can start from the beginning.",
+             "45 FPS, and Auto quality for phones that cannot keep up.", "Quit button, and a main menu that fits wide screens."},
+            {"Diperbaiki: crash di layar pertama pada beberapa HP.", "Diperbaiki: balapan yang beku atau hitam terus.",
+             "Diperbaiki: pesan tes GPU yang tidak bisa ditutup.", "Diperbaiki: langkah izin penyimpanan di Android 10.",
+             "Pilih file disk dan impor save lewat file manager.", "Slot save baru bisa mulai dari nol.",
+             "45 FPS, dan Kualitas otomatis untuk HP yang tidak kuat.", "Tombol Keluar, dan menu utama pas di layar lebar."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});
@@ -545,7 +581,7 @@
         std::vector<Row> rows;
         const auto pick = [&](Id id, const char *help) {
             const auto &o = kOption[id];
-            rows.push_back({spoken(o.label), spoken(o.names[get(id)]), help, 1, [id](int d) { const auto &o = kOption[id]; value[id] = (get(id) + d + o.count) % o.count; save(); }});
+            rows.push_back({spoken(o.label), spoken(o.names[get(id)]), help, 1, [id](int d) { value[id] = turned(id, get(id), d); save(); }});
         };
         const auto page = [&](const char *label, const char *help, SetPage to) { rows.push_back({spoken(label), "", help, 0, [to](int) { setPage = to; press.armed = false; }}); };
         const char *title = "Game Settings";
@@ -567,7 +603,7 @@
             break;
         }
         case spDisplay: title = "Display";
-            pick(gRes, get(gRes) > tierRes() ? "Heavy for this phone. Sharper costs more power." : "Sharper costs more power."); pick(gAutoRes, "Lowers the resolution after a race that ran slow."); pick(gScreen, "Wide fills the phone's screen."); pick(gFps, "30 FPS saves battery and heat."); pick(gCounter, "Shows the frame rate in a corner."); pick(gVersion, "Shows the version and build in a corner.");
+            pick(gRes, get(gRes) > tierRes() ? "Heavy for this phone. Sharper costs more power." : "Sharper costs more power."); pick(gAutoRes, "Lowers resolution or world detail after a slow race."); pick(gScreen, "Wide fills the phone's screen."); pick(gFps, "30 and 45 FPS save battery and heat."); pick(gCounter, "Shows the frame rate in a corner."); pick(gVersion, "Shows the version and build in a corner.");
             break;
         case spQuality: title = "Quality";
             pick(gDetail, "How far and how much of the world is drawn."); pick(gHd, "Sharper pictures on the cars and roads."); pick(gAniso, "Keeps the road sharp in the distance.");

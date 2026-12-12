@@ -389,7 +389,7 @@ class GSHwBackend final : public GSRasterBackend
     {
         if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "w"))
         {
-            std::fputs(sharedOff ? "shared=0\n" : "shared=1\n", f);
+            std::fputs(sharedOff ? "shared=0\nsure=1\n" : "shared=1\n", f);
             if (stage) std::fprintf(f, "depth=%d\n", stage);
             if (safeUv) std::fputs("uv=1\n", f);
             if (!runs) std::fputs("runs=0\n", f);
@@ -553,7 +553,8 @@ class GSHwBackend final : public GSRasterBackend
             if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "r"))
             {
                 char text[512] = {}; text[std::fread(text, 1, sizeof text - 1, f)] = 0; std::fclose(f);
-                if (std::strstr(text, "shared=0") && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
+                // Without sure=1 or a step it comes from 1.0, whose watch also wrote it when something only covered the game: try again.
+                if (std::strstr(text, "shared=0") && (std::strstr(text, "sure=1") || std::strstr(text, "depth=")) && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
                 if (const char *at = std::strstr(text, "depth=")) stage = std::clamp(std::atoi(at + 6), 0, kLastStep);
                 else if (std::strstr(text, "ladder=") || std::strstr(text, "stage=") || std::strstr(text, "drop=")) stage = 1; // PowerVR8-10 stopped: start at 1
             }

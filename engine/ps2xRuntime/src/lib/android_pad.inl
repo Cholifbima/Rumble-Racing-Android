@@ -168,7 +168,9 @@
     {
         if (what == APP_CMD_PAUSE) { rr_touch::away = true; if (IsAudioDeviceReady()) SetMasterVolume(0); }
         if (what == APP_CMD_RESUME) { cameBack = rr_touch::away.load(); rr_touch::backAt = rr_touch::now(); rr_touch::away = false; if (IsAudioDeviceReady()) SetMasterVolume(1); }
-        if (what == APP_CMD_DESTROY) rr_touch::away = false;
+        if (what == APP_CMD_LOST_FOCUS) rr_touch::covered = true;
+        if (what == APP_CMD_GAINED_FOCUS) { rr_touch::backAt = rr_touch::now(); rr_touch::covered = false; }
+        if (what == APP_CMD_DESTROY) rr_touch::away = rr_touch::covered = false;
         if (appNext) appNext(app, what);
     }
     static float padStick(float v) { const float a = std::abs(v); return a < 0.14f ? 0.0f : std::copysign(std::min((a - 0.14f) / 0.82f, 1.0f), v); }

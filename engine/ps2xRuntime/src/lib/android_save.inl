@@ -49,6 +49,11 @@
         if (unsigned char *png = ExportImageToMemory(lastShot, ".png", &size)) { writeFile(savePath(id, ".png"), png, size_t(size)); RL_FREE(png); }
     }
     static bool shotNew = false;
+    static void saveNow() // the game closes: what saveTick has not written yet
+    {
+        std::vector<uint8_t> d; { std::lock_guard lock(rr_save::mutex); d = rr_save::state; }
+        if (const auto old = readFile(savePath("auto", ".sav").c_str(), 1u << 16); rr_save::good(d) && old != d) { writeFile(savePath("auto", ".sav"), d.data(), d.size()); writeMark("auto", playing); }
+    }
     static void saveTick(const Game &g) // every picture
     {
         static bool wasPaused = false, wasOver = false; const bool over = rr_touch::fresh(rr_touch::menu.resultTime);
@@ -97,6 +102,13 @@
     {
         if (rr_save::good(d)) return d;
         try { for (auto &f : unzip(d)) if (rr_save::good(f)) return f; } catch (const std::exception &) {}
+        // An emulator's memory card (.ps2) with 16 check bytes after every 512: without them it reads as the plain kind.
+        if (d.size() > 1u << 20 && d.size() % 528 == 0 && !std::memcmp(d.data(), "Sony PS2 Memory Card Format", 27))
+        {
+            std::vector<uint8_t> plain; plain.reserve(d.size() / 528 * 512);
+            for (size_t at = 0; at < d.size(); at += 528) plain.insert(plain.end(), d.begin() + long(at), d.begin() + long(at + 512));
+            return foreign(plain);
+        }
         for (size_t at = 0; at + rr_save::kSize <= d.size(); at += 4) // psu, and memory cards holding it in one piece
             if (d[at] == 8 && d[at + 1] == 0 && d[at + 0x18] < 2) { std::vector<uint8_t> one(d.begin() + long(at), d.begin() + long(at + rr_save::kSize)); if (rr_save::good(one)) return one; }
         return {};
@@ -221,7 +233,8 @@
         if (percent > 0) DrawRectangleRounded({r.x, r.y, std::max(r.height, r.width * percent / 100.0f), r.height}, 1, 6, kYellow);
     }
     static void note(const char *id, const char *en) { slotNote = indo() ? id : en; slotNoteAt = GetTime(); }
-    static void openSaves(bool saving = false) { saveOnly = saving; frontPage = fpSave; slotNoteAt = -10; slotScroll = 0; scanSaves(); press.armed = false; }
+    static bool importing = false, newAsked = false; // the import list is up; New Slot asks: from the start, or a copy of the game in play
+    static void openSaves(bool saving = false) { saveOnly = saving; importing = newAsked = false; frontPage = fpSave; slotNoteAt = -10; slotScroll = 0; scanSaves(); press.armed = false; }
     static std::vector<uint8_t> nowState() { std::lock_guard lock(rr_save::mutex); return rr_save::state; }
     static std::string playerOf(const Slot &s) { return s.sum.name.empty() ? (indo() ? "Pemain 1" : "Player 1") : s.sum.name; }
     static bool putSave(const std::string &id)
@@ -234,6 +247,165 @@
         return true;
     }
     static void nameEditor(const Slot &s);
+    static std::string freeSlot() { int n = 1; while (FileExists(savePath("slot-" + std::to_string(n), ".sav").c_str())) ++n; return "slot-" + std::to_string(n); }
+    static void keepBackup() // the game in play, before another one takes its place
+    {
+        copyFile(savePath("auto", ".sav"), savePath("auto-before", ".sav")); copyFile(savePath("auto", ".png"), savePath("auto-before", ".png")); copyFile(savePath("auto", ".mark"), savePath("auto-before", ".mark"));
+    }
+    static void startFresh() // a new slot with the game's own new data, and that is the game in play from now on
+    {
+        std::vector<uint8_t> d, now = nowState(); { std::lock_guard lock(rr_save::mutex); d = rr_save::blank; }
+        if (!rr_save::good(d)) { note("Gagal membuat data baru.", "Could not make new data."); return; }
+        if (rr_save::good(now)) { std::copy_n(now.begin() + 0x1900, 14, d.begin() + 0x1900); const uint32_t sum = rr_save::sum(d.data()); std::memcpy(d.data() + 0x2540, &sum, 4); } // the sound settings stay
+        const std::string id = freeSlot();
+        saveNow();
+        if (!writeFile(savePath(id, ".sav"), d.data(), d.size())) { note("Gagal menyimpan.", "Could not save."); return; }
+        keepBackup(); std::remove(savePath("auto", ".png").c_str()); writeFile(savePath("auto", ".sav"), d.data(), d.size()); // shown right away
+        if (lastShot.data) { UnloadImage(lastShot); lastShot = {}; }
+        shotNew = false; setCurrent(id); playing = {}; rr_touch::cheatUsed = false; writeMark(id, playing); writeMark("auto", playing);
+        { std::lock_guard lock(rr_save::mutex); rr_save::load = std::move(d); }
+        RUNTIME_LOG("[save] new data in " << id << std::endl);
+        note("Data baru dimulai.", "New data started.");
+    }
+    static void newSlotBox()
+    {
+        focusPage(4004);
+        const float wide = 1.50f * H, high = 0.48f * H; const Rectangle box{(W - wide) / 2, (H - high) / 2, wide, high};
+        DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 170}); DrawRectangleRec(box, Color{6, 6, 22, 240}); silver(box);
+        say(indo() ? "Slot Baru" : "New Slot", W / 2, box.y + 0.080f * H, 0.060f * H, kYellow, true);
+        say(indo() ? "Mulai Baru: data kosong, dari nol." : "Start Fresh: empty data, from the beginning.", W / 2, box.y + 0.165f * H, 0.042f * H, WHITE, true);
+        say(indo() ? "Progres sekarang masuk ke Cadangan Otomatis." : "The game in play goes to Autosave Backup.", W / 2, box.y + 0.225f * H, 0.042f * H, kText, true);
+        const float w = 0.42f * H, g = 0.035f * H, y = box.y + high - 0.150f * H, x = W / 2 - w * 1.5f - g;
+        if (pill({x, y, w, 0.10f * H}, indo() ? "Batal" : "Cancel", false) || padBack() || IsKeyPressed(KEY_BACK)) { newAsked = false; press.armed = false; return; }
+        if (pill({x + w + g, y, w, 0.10f * H}, indo() ? "Salin Progres" : "Copy Progress", false)) { putSave(freeSlot()); scanSaves(); newAsked = false; press.armed = false; return; }
+        if (pill({x + (w + g) * 2, y, w, 0.10f * H}, indo() ? "Mulai Baru" : "Start Fresh", true)) { startFresh(); scanSaves(); newAsked = false; press.armed = false; }
+    }
+    // ---- import: the saves of this game found on the phone (RumbleRacing, Download, Documents and the folders in them), to choose from
+    struct Import { std::string name, folder; std::vector<uint8_t> data; rr_save::Summary sum; time_t time = 0; };
+    static std::vector<Import> imports; static std::mutex importMutex; static std::atomic<bool> importBusy{false};
+    static float importScroll = 0;
+    static void findImports() // on its own thread: many files may have to be read
+    {
+        namespace fs = std::filesystem;
+        std::vector<Import> now; std::set<std::string> seen; int files = 0;
+        const std::string own = savesDir();
+        const std::function<void(const fs::path &, int)> walk = [&](const fs::path &dir, int depth) {
+            std::error_code ec;
+            for (fs::directory_iterator i(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && i != end; i.increment(ec))
+            {
+                std::error_code one; const std::string path = i->path().string(), name = i->path().filename().string();
+                if (name.empty() || name[0] == '.') continue;
+                if (i->is_directory(one))
+                {
+                    if (depth > 0 && name != "Android" && name != "disc" && path + "/" != own) walk(i->path(), depth - 1);
+                    continue;
+                }
+                const uint64_t size = i->file_size(one); if (one || !size || size > 17u << 20) continue;
+                std::string x = i->path().extension().string(); for (char &ch : x) ch = char(std::tolower(uint8_t(ch)));
+                static const std::set<std::string> kinds{".psu", ".zip", ".sav", ".ps2", ".mc2", ".mcd", ".bin", ".xps", ".sps"};
+                if ((!kinds.count(x) && size != rr_save::kSize) || (size < rr_save::kSize && x != ".zip") || /* a packed one can be small */ !seen.insert(path).second || ++files > 600) continue;
+                auto d = foreign(readFile(path.c_str(), 17u << 20)); if (d.empty()) continue;
+                Import f; f.name = name; f.folder = i->path().parent_path().filename().string(); f.sum = rr_save::look(d); f.data = std::move(d);
+                struct stat st{}; if (!stat(path.c_str(), &st)) f.time = st.st_mtime;
+                now.push_back(std::move(f));
+            }
+        };
+        walk(rr_path::dir(), 2);
+        if (rr_path::visible) { walk("/storage/emulated/0/Download", 2); walk("/storage/emulated/0/Documents", 2); walk("/storage/emulated/0", 2); }
+        std::sort(now.begin(), now.end(), [](const Import &a, const Import &b) { return a.time > b.time; });
+        RUNTIME_LOG("[save] import: " << now.size() << " saves in " << files << " files" << std::endl);
+        { std::lock_guard lock(importMutex); imports = std::move(now); }
+        importBusy = false;
+    }
+    static void openImport()
+    {
+        importing = true; importScroll = 0; press.armed = false;
+        if (!importBusy.exchange(true)) { { std::lock_guard lock(importMutex); imports.clear(); } std::thread(findImports).detach(); }
+    }
+    static void takeImport(const Import &f) // into the save folder, then its page is open with the Load button
+    {
+        std::string id;
+        for (const Slot &s : slots) if (s.id != "auto" && s.id != "auto-before" && s.data == f.data) id = s.id;
+        if (!id.empty()) note("Save ini sudah ada.", "This save is already here.");
+        else
+        {
+            for (const char ch : f.name.substr(0, f.name.rfind('.'))) if ((nameChar(ch) || ch == '-' || ch == '_' || ch == '(' || ch == ')') && id.size() < 20) id += ch;
+            while (!id.empty() && id.back() == ' ') id.pop_back();
+            while (!id.empty() && id.front() == ' ') id.erase(id.begin());
+            if (id.empty() || id == "auto" || id == "auto-before" || id == "current") id = indo() ? "Impor" : "Import";
+            if (FileExists(savePath(id, ".sav").c_str())) { int n = 2; while (FileExists(savePath(id + " " + std::to_string(n), ".sav").c_str())) ++n; id += " " + std::to_string(n); }
+            if (!writeFile(savePath(id, ".sav"), f.data.data(), f.data.size())) { note("Gagal mengimpor.", "Could not import."); return; }
+            writeMark(id, {false, true}); note("Berhasil diimpor.", "Imported.");
+        }
+        scanSaves(); importing = false; slotScroll = 0; slotSure = 0; press.armed = false;
+        for (size_t i = 0; i < slots.size(); ++i) if (slots[i].id == id) slotOpen = int(i);
+    }
+    static void importMenu()
+    {
+        focusPage(4003);
+        DrawRectangle(0, 0, int(W), int(H), Color{4, 4, 16, 175});
+        const float left = 0.07f * W, wide = 0.86f * W, top = 0.235f * H, rh = 0.125f * H, gap = 0.020f * H, low = H - 0.16f * H;
+        say(indo() ? "Impor Save" : "Import Save", left, 0.075f * H, 0.072f * H, kYellow);
+        if (GetTime() - slotNoteAt < 3) say(slotNote.c_str(), left + wide - wordWidth(slotNote.c_str(), 0.050f * H), 0.078f * H, 0.050f * H, WHITE);
+        sayFit(rr_path::visible ? (indo() ? "Save Rumble Racing di folder RumbleRacing, Download dan Documents (.psu, .zip, .sav, .ps2):" : "Rumble Racing saves in the folders RumbleRacing, Download and Documents (.psu, .zip, .sav, .ps2):")
+                                : (indo() ? "Save Rumble Racing di Android/data/com.rumble.port/files (.psu, .zip, .sav, .ps2):" : "Rumble Racing saves in Android/data/com.rumble.port/files (.psu, .zip, .sav, .ps2):"), left, 0.165f * H, 0.038f * H, wide, kText);
+        std::unique_lock lock(importMutex); const int n = int(imports.size());
+        const float most = std::max(0.0f, n * (rh + gap) - (low - top));
+        static float from = 0; static bool slid = false;
+        if (press.pressed) { from = importScroll; slid = false; }
+        if (press.down && press.armed) { const float d = press.now.y - press.start.y; if (std::abs(d) > 0.03f * H) slid = true; if (slid) importScroll = from - d; }
+        if (padMode && focusSet && focus.height == rh) { if (focus.y < top) importScroll -= top - focus.y; else if (focus.y + rh > low) importScroll += focus.y + rh - low; }
+        importScroll = std::clamp(importScroll, 0.0f, most);
+        if (static float shown = 0; shown != importScroll) { if (padMode && focus.height == rh) focus.y -= importScroll - shown; shown = importScroll; }
+        int taken = -1;
+        BeginScissorMode(0, int(top - 0.01f * H), int(W), int(low - top + 0.02f * H));
+        for (int i = 0; i < n; ++i)
+        {
+            const Import &f = imports[size_t(i)]; const Rectangle r{left, top + i * (rh + gap) - importScroll, wide, rh};
+            if (!padMode && (r.y > low || r.y + rh < top)) continue;
+            const bool on = !slid && held(r); char t[120], when[40]; std::strftime(when, sizeof when, "%d-%m-%Y", std::localtime(&f.time));
+            DrawRectangleRec(r, Color{6, 6, 24, 225}); DrawRectangleLinesEx(r, on ? 4 : 2, on ? kYellow : Color{170, 178, 190, 220});
+            std::snprintf(t, sizeof t, "%d%%", f.sum.percent); const float pw = wordWidth(t, 0.054f * H);
+            say(t, r.x + wide - pw - 0.03f * H, r.y + rh / 2, 0.054f * H, kYellow);
+            sayFit(f.name, r.x + 0.03f * H, r.y + rh * 0.32f, 0.044f * H, wide - pw - 0.10f * H, on ? kYellow : WHITE);
+            std::snprintf(t, sizeof t, "%s   %s %d/13   %s", f.sum.name.empty() ? (indo() ? "Pemain 1" : "Player 1") : f.sum.name.c_str(), indo() ? "Piala" : "Cups", f.sum.cups, when);
+            sayFit(std::string(t) + "   " + f.folder, r.x + 0.03f * H, r.y + rh * 0.72f, 0.035f * H, wide - pw - 0.10f * H, Color{170, 175, 230, 255});
+            if (!slid && clicked(r) && (padMode || (press.now.y > top && press.now.y < low))) taken = i;
+        }
+        EndScissorMode();
+        if (!n)
+        {
+            const bool busy = importBusy; static const char *dots[] = {"", ".", "..", "..."};
+            const std::string a = busy ? std::string(indo() ? "Mencari save" : "Looking for saves") + dots[int(GetTime() * 2) % 4] : indo() ? "Belum ada save yang ditemukan." : "No save found yet.";
+            say(a.c_str(), W / 2, 0.46f * H, 0.056f * H, WHITE, true);
+            if (!busy) say(indo() ? "Taruh file save di folder Download, lalu tekan Cari Lagi." : "Put the save file in the Download folder, then press Search Again.", W / 2, 0.55f * H, 0.042f * H, kText, true);
+        }
+        const float by = H - 0.135f * H, bw = 0.42f * H; static bool waiting = false;
+        if (taken >= 0) { const Import f = imports[size_t(taken)]; lock.unlock(); takeImport(f); return; }
+        lock.unlock();
+        if (pill({W - 0.07f * H - bw, by, bw, 0.080f * H}, indo() ? "Pilih dari Folder" : "Choose from Folder", n == 0)) { waiting = android_pick::open(); press.armed = false; if (!waiting) note("File tidak bisa dibaca.", "Cannot read the file."); }
+        if (!importBusy && pill({W - 0.11f * H - bw * 2, by, bw, 0.080f * H}, indo() ? "Cari Lagi" : "Search Again", false)) openImport();
+        if (std::string path; waiting)
+            if (const int got = android_pick::take(path); got)
+            {
+                waiting = false; Import f;
+                if (got == 1)
+                {
+                    std::vector<uint8_t> d;
+                    if (FILE *in = android_pick::openFile(path))
+                    {
+                        std::fseek(in, 0, SEEK_END); const long size = std::ftell(in); std::rewind(in);
+                        if (size > 0 && size <= 17 << 20) { d.resize(size_t(size)); d.resize(std::fread(d.data(), 1, d.size(), in)); }
+                        std::fclose(in);
+                    }
+                    f.data = foreign(d); f.name = std::filesystem::path(path).filename().string();
+                    if (!f.data.empty()) { takeImport(f); return; }
+                    note("Bukan save Rumble Racing USA.", "Not a Rumble Racing USA save.");
+                }
+                else if (got == -2) note("File tidak bisa dibaca.", "Cannot read the file.");
+            }
+        if (backKnob()) { importing = false; press.armed = false; }
+    }
     static void eggList(const Slot &s) // the easter eggs of a save: the car each one gives, found or not
     {
         focusPage(4003);
@@ -255,6 +427,7 @@
     }
     static void saveMenu()
     {
+        if (importing && !saveOnly) { importMenu(); return; }
         focusPage(slotOpen < 0 ? 4000 : 4001);
         DrawRectangle(0, 0, int(W), int(H), Color{4, 4, 16, 175});
         const float left = 0.07f * W, wide = 0.86f * W, gap = 0.035f * H, top = 0.155f * H, cw = (wide - gap * 2) / 3, ph = cw * 0.45f, ch = ph + 0.165f * H;
@@ -275,7 +448,7 @@
         {
             const Rectangle r{left + float(i % 3) * (cw + gap), top + float(i / 3) * (ch + gap) - slotScroll, cw, ch};
             if (!padMode && (r.y > H || r.y + r.height < 0)) continue;
-            const bool on = slotOpen < 0 && !slid && held(r);
+            const bool on = slotOpen < 0 && !newAsked && !slid && held(r);
             DrawRectangleRec(r, Color{6, 6, 24, 225});
             if (i == 0)
             {
@@ -298,20 +471,22 @@
             }
             const bool used = i > 0 && slots[size_t(i - 1)].id == currentId;
             DrawRectangleLinesEx(r, on || used ? 4 : 2, on || used ? kYellow : Color{170, 178, 190, 220});
-            if (slotOpen < 0 && !slid && clicked(r) && (padMode || (press.now.y > top && press.now.y < H - 0.15f * H))) pickedCard = i;
+            if (slotOpen < 0 && !newAsked && !slid && clicked(r) && (padMode || (press.now.y > top && press.now.y < H - 0.15f * H))) pickedCard = i;
         }
         EndScissorMode();
         say(saveOnly ? (indo() ? "Simpan ke Slot Mana?" : "Save to Which Slot?") : indo() ? "Muat dan Simpan" : "Load and Save", left, 0.075f * H, 0.072f * H, kYellow);
         if (GetTime() - slotNoteAt < 3) say(slotNote.c_str(), left + wide - wordWidth(slotNote.c_str(), 0.050f * H), 0.078f * H, 0.050f * H, WHITE);
         if (pickedCard == 0)
         {
-            int n = 1; while (FileExists(savePath("slot-" + std::to_string(n), ".sav").c_str())) ++n;
-            putSave("slot-" + std::to_string(n)); scanSaves(); return;
+            if (!saveOnly) { newAsked = true; press.armed = false; return; }
+            putSave(freeSlot()); scanSaves(); return;
         }
+        if (newAsked) { newSlotBox(); return; }
         if (pickedCard > 0) { slotOpen = pickedCard - 1; slotSure = 0; press.armed = false; return; }
         if (slotOpen < 0)
         {
             say(saveOnly ? (indo() ? "Pilih slot baru, atau slot lama untuk ditimpa." : "Choose a new slot, or an old one to overwrite.") : indo() ? "Progres tersimpan otomatis." : "Your progress is saved by itself.", W / 2, H - 0.095f * H, 0.040f * H, Color{200, 200, 220, 255}, true);
+            if (!saveOnly && pill({W - 0.07f * H - 0.42f * H, H - 0.135f * H, 0.42f * H, 0.080f * H}, indo() ? "Impor Save" : "Import Save", false)) { openImport(); return; }
             if (backKnob()) { frontPage = fpNone; press.armed = false; }
             return;
         }
@@ -362,7 +537,7 @@
         {
             if (s.id != "auto") // what was being played stays available
             {
-                if (s.id != "auto-before") { copyFile(savePath("auto", ".sav"), savePath("auto-before", ".sav")); copyFile(savePath("auto", ".png"), savePath("auto-before", ".png")); copyFile(savePath("auto", ".mark"), savePath("auto-before", ".mark")); }
+                if (s.id != "auto-before") keepBackup();
                 copyFile(savePath(s.id, ".png"), savePath("auto", ".png"));
             }
             if (lastShot.data) { UnloadImage(lastShot); lastShot = {}; }

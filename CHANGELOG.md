@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.1
+
+- Crash on the very first screen on some phones (setup font, reports #233, #234, #235, #255): fixed
+- A race that turned black for good while the buttons and the timer went on (#260): fixed. A damaged 3D list now costs one frame instead of the whole picture
+- A race that froze for good after many power-ups (#275, #276): fixed
+- The GPU test note that could not be closed (#263): fixed
+- The storage permission step on Android 10: fixed. The app can also be installed on Android 8 and 9 now
+- **Auto quality** (on by default, was Auto resolution): after a race the processor could not keep up with, world detail goes down too, with a note (#288)
+- **45 FPS** option
+- Pick your disc image and import saves with the phone's file manager
+- New save slots can start from the beginning, or copy your progress
+- Quit button, and the main menu's words sit right on wide screens
+
+Tested on the development phone (moto g57 power): the black picture and the freeze were caused on purpose, with and without the fix; Auto quality after a race held at 30 fps; new slots; 45 FPS; True Grits at 60 fps. Not tested: a real Android 8, 9 or 10 phone (the Android 10 step was only simulated). Still open: some phones with a PowerVR GE8320 on Android 11 (OPPO CPH2269, realme RMX2180) stop in the race.
+
 ## 1.0
 
 - More protection against freezes in long races: the game's track grid, memory table and drawing list are kept in bounds (found with a stress test that fires a power-up ten times a second; ordinary races on PC did not hit them)

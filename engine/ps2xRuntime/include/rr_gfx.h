@@ -19,7 +19,7 @@ namespace rr_gfx
     inline constexpr Option kOption[gCount] = {
         {"resolution", "Resolution", 6, 5, {"512 x 448 (PS2)", "1024 x 896", "1536 x 896", "1536 x 1344", "2048 x 1344", "2560 x 1792"}},
         {"screen", "Screen", 5, 0, {"Widescreen", "21:9", "16:9", "4:3 original", "4:3 stretched"}},
-        {"fps", "Frame rate", 4, 0, {"60 FPS", "30 FPS", "90 FPS", "120 FPS"}},
+        {"fps", "Frame rate", 5, 0, {"60 FPS", "30 FPS", "90 FPS", "120 FPS", "45 FPS"}}, // shown in the order of kFpsOrder
         {"counter", "FPS counter", 3, 1, {"Off", "FPS only", "Full"}},
         {"detail", "World detail", 4, 1, {"Low", "Medium", "Original", "Maximum"}},
         {"hd_textures", "HD textures", 2, 1, {"Off", "On"}},
@@ -42,9 +42,16 @@ namespace rr_gfx
         {"auto_steer", "Auto steer", 2, 0, {"Off", "On"}},
         {"fixed_stick", "Fixed stick", 2, 0, {"Off", "On"}},
         {"slide_pedals", "Slide gas, brake and drift", 2, 1, {"Off", "On"}}, // was pedal_slide (off by default)
-        {"auto_res", "Auto resolution", 2, 1, {"Off", "On"}}, // lowers gRes after a race the GPU could not keep up with
+        {"auto_res", "Auto quality", 2, 1, {"Off", "On"}}, // lowers gRes after a race the GPU could not keep up with, gDetail after one the CPU could not
         {"build_version", "Build version", 2, 0, {"Off", "On"}}, // the version and build in the top left corner
         {"update_check", "Check for updates", 2, 1, {"Off", "On"}}}; // a newer release on GitHub, told on the main menu (android_update.inl)
+    inline constexpr int kFpsOrder[5] = {1, 4, 0, 2, 3}; // 30, 45, 60, 90, 120 (45 came later: the numbers in graphics.cfg stay)
+    inline int turned(Id id, int v, int d) // the value after a step of d
+    {
+        if (id != gFps) return (v + d + kOption[id].count) % kOption[id].count;
+        int at = 0; for (int i = 0; i < 5; ++i) if (kFpsOrder[i] == v) at = i;
+        return kFpsOrder[(at + d + 5) % 5];
+    }
     struct Scale { unsigned x, y; };
     inline constexpr Scale kScale[6] = {{1, 1}, {2, 2}, {3, 2}, {3, 3}, {4, 3}, {5, 4}};
     // Everything a preset decides; the screen shape, the fps limit and the counter stay the player's.

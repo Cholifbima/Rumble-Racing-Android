@@ -298,7 +298,7 @@
             const auto option = [&](int i, Id id) {
                 const auto &o = kOption[id]; const int v = get(id);
                 if (o.count == 2 && !std::strcmp(o.names[1], "On")) { if (onOff(at(i), o.label, v)) { value[id] = !v; changed = true; } }
-                else if (const int d = choice(at(i), o.label, o.names[v], 0.66f * H)) { value[id] = (v + d + o.count) % o.count; changed = true; }
+                else if (const int d = choice(at(i), o.label, o.names[v], 0.66f * H)) { value[id] = turned(id, v, d); changed = true; }
             };
             if (tab == 0)
             {
