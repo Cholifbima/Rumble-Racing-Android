@@ -33,7 +33,7 @@
   </a>
 </p>
 
-<p align="center"><sub>Recorded on the phone itself. Click for the full video (47 seconds).</sub></p>
+<p align="center"><sub>Recorded on the phone itself; the game's own AI drives here so the stunt could be filmed. Click for the full video (47 seconds).</sub></p>
 
 ## Screenshots
 
