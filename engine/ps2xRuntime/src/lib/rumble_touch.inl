@@ -132,7 +132,7 @@
             {
                 const float lower[3] = {c[0] / top, c[1] / top, c[2] / top};
                 std::memcpy(ram + sun + 0x10, lower, 12);
-                sunGlare(ram, ctx, runtime);
+                { const EeScheduler::Whole whole(runtime->eeScheduler()); sunGlare(ram, ctx, runtime); }
                 std::memcpy(ram + sun + 0x10, c, 12);
                 return;
             }
@@ -316,7 +316,7 @@
             const uint32_t pad = checked(word(ram, car + 0x158), 0x20), held = word(ram, pad + 0xc);
             const uint32_t rear = word(ram, 0x1f2824 + (ram[pad] & 1) * 0x34);
             put(ram, pad + 0xc, back ? held | rear : held & ~rear);
-            powerUp(ram, ctx, runtime);
+            { const EeScheduler::Whole whole(runtime->eeScheduler()); powerUp(ram, ctx, runtime); }
             put(ram, pad + 0xc, held);
             return;
         }
@@ -666,12 +666,12 @@
             for (int k = 0; k < 4; ++k) put(ram, table + 8 + 4 * k, wordsLayer[k]);
             const R5900Context saved = *ctx;
             ctx->pc = 0x12b700; ctx->r[31] = _mm_set_epi64x(0, 0x193260);
-            runtime->lookupFunction(0x12b700)(ram, ctx, runtime);
+            { const EeScheduler::Whole whole(runtime->eeScheduler()); runtime->lookupFunction(0x12b700)(ram, ctx, runtime); }
             *ctx = saved;
             for (int k = 0; k < 4; ++k) put(ram, table + 8 + 4 * k, now[k]);
             wordsSeen = false;
         }
-        viewLayer(ram, ctx, runtime);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); viewLayer(ram, ctx, runtime); }
         if (good && back == 0x1a3354) { for (int k = 0; k < 4; ++k) wordsLayer[k] = word(ram, table + 8 + 4 * k); wordsSeen = true; }
     }
     void onFrontCycle(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)

@@ -1,5 +1,6 @@
 #include "rr_touch.h"
 #include "../pace_log.h"
+#include "rr_hud.h"
 #include "rr_lag.h"
 #include <utility>
 #include "runtime/graphics_thread.h"
@@ -407,6 +408,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
     accountCycles(cycles);
 
+    if (m_whole) return false; // what is due stays due until the wrapper is done
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
     {
@@ -1956,6 +1958,10 @@ void EeScheduler::processDueDeadlines()
                 const auto now = std::chrono::steady_clock::now();
                 if (now > hostBase + period)
                     hostBase = now;
+                // local: in a race the vsyncs slide to where the display takes each picture just after the GPU finished it (rr_lag.h).
+                rr_lag::vblankAt = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+                if (rr_hud::racing)
+                    hostBase += std::chrono::nanoseconds(rr_lag::phase(std::chrono::duration_cast<std::chrono::nanoseconds>((hostBase + period).time_since_epoch()).count(), std::chrono::duration_cast<std::chrono::nanoseconds>(period).count()));
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});

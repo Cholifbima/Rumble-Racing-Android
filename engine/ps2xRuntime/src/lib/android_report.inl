@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0.4";
+    static constexpr const char *kVersion = "1.0.5";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -340,7 +340,7 @@
         }
         if (std::string t = ime::current(); t != reportText) // printable ASCII only: the server and the game's font know no more
             { reportText.clear(); for (const char c : t) if (uint8_t(c) >= 32 && uint8_t(c) < 127 && reportText.size() < 400) reportText += c; }
-        bool leave = padBack() || IsKeyPressed(KEY_BACK); const float bw = 0.36f * H, bh = 0.085f * H, by = 0.017f * H;
+        bool leave = padBack() || backKey(); const float bw = 0.36f * H, bh = 0.085f * H, by = 0.017f * H;
         if (key({0.04f * H, by, bw, bh}, indo() ? "Batal" : "Cancel")) leave = true;
         const size_t letters = size_t(std::count_if(reportText.begin(), reportText.end(), [](char c) { return c != ' '; })); const bool ready = reportKind >= 0 && letters >= 10;
         if (key({W - 0.04f * H - bw, by, bw, bh}, indo() ? "Kirim" : "Send", ready))
@@ -491,7 +491,7 @@
             // the return and the first picture, and reported the whole time away as a freeze). backAt is read after away. The
             // same for the time without the focus (#228, #239, #243, #245, #249, #253): the notification shade for 8 s also
             // turned shared pictures off for good, so such a gpu.cfg of 1.0 is not believed any more (sure=1, gs_hw_backend.inl).
-            const bool away = rr_touch::away || rr_touch::covered; const uint32_t backAt = rr_touch::backAt;
+            const bool away = rr_touch::away || rr_touch::covered || rr_touch::windowless; const uint32_t backAt = rr_touch::backAt;
             const double sinceBack = backAt ? (rr_touch::now() - backAt) / 1000.0 : 1e9;
             const double still = std::min(steadySeconds() - lastPicture.load(), sinceBack);
             // The loop may still run while the game's own picture stays old: the GPU never says it finished one.
@@ -504,8 +504,8 @@
             if (!rr_touch::settling() && (still >= limit || gameStill >= 8) && ((rr_touch::sharedOn && hw_share::stalled()) || rr_touch::gpuSafe == 1))
             {
                 { const std::string at = rr_path::file(rr_touch::kGpuFile); std::string keep; // the other lines (drop=) stay
-                  if (FILE *f = std::fopen(at.c_str(), "r")) { char line[300]; while (std::fgets(line, sizeof line, f)) if (std::strncmp(line, "shared=", 7) && std::strncmp(line, "sure=", 5)) keep += line; std::fclose(f); }
-                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\nsure=2\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
+                  if (FILE *f = std::fopen(at.c_str(), "r")) { char line[300]; while (std::fgets(line, sizeof line, f)) if (std::strncmp(line, "shared=", 7) && std::strncmp(line, "sure=", 5) && std::strncmp(line, "real=", 5)) keep += line; std::fclose(f); }
+                  if (FILE *f = std::fopen(at.c_str(), "w")) { std::fputs("shared=0\nsure=2\nreal=1\n", f); std::fputs(keep.c_str(), f); std::fclose(f); } }
                 if (rr_touch::gpuSafe != 2) RUNTIME_LOG("[gs] the picture stays still: shared pictures off from the next start" << std::endl);
                 rr_touch::sharedOn = false; rr_touch::gpuSafe = 2;
             }
@@ -638,6 +638,7 @@
         }
         if (reportWanted) { reportWanted = false; if (!modes) shootReport(); rr_touch::captureDone = false; rr_touch::captureWanted = true; /* two frames of the game's drawing, for a Visual report */ reportText.clear(); reportKind = -1; reportWarnAt = -10; reportTrack = g.racing ? guestText(0x228724) : ""; reportPage = true; reportSince = GetTime(); if (g.racing && !g.paused) race.pulse[kPause] = GetTime() + 0.15; return; }
         if (!reporting() || reportPage || padPage || editing || rr_touch::fresh(rr_touch::introTime)) return;
+        { static bool clean = false; const bool was = clean; clean = g.racing && !g.paused && replayClean(); if (clean || (was && g.racing && !g.paused)) return; } // a replay without buttons (#675)
         const float x = W / 2, y = 0.042f * H, s = 0.070f * H; const Color c{255, 255, 255, uint8_t(g.racing && !g.paused ? 150 : 220)};
         for (int i = 0; more && i < count; ++i) { const Vector2 p = GetTouchPosition(i); if (std::abs(p.x - x) < 0.06f * H && p.y < 0.085f * H) { reportWanted = true; for (auto &f : fingers) f.role = kDead; press.armed = false; return; } }
         DrawCircleV({x, y}, s / 2, Color{12, 14, 20, 120});

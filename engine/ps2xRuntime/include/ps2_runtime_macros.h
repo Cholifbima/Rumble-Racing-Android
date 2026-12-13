@@ -141,11 +141,22 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
 #define PS2_PNOR(a, b) _mm_xor_si128(_mm_or_si128((__m128i)(a), (__m128i)(b)), _mm_set1_epi32(0xFFFFFFFF))
 
 // PS2 VU (Vector Unit) operations
-#define PS2_VADD(a, b) _mm_add_ps((__m128)(a), (__m128)(b))
-#define PS2_VSUB(a, b) _mm_sub_ps((__m128)(a), (__m128)(b))
-#define PS2_VMUL(a, b) _mm_mul_ps((__m128)(a), (__m128)(b))
+// The PS2 has no NaN: there 0 times a very large number is 0, and large minus large is 0. Where the host gives NaN (from the same
+// numbers read as infinity or NaN, often a w the game never filled in), 0 is that answer; without it the NaN went from an object's
+// spin to its matrix, its smoke trail and on.
+// (No ?: here and in PS2_DIV0_S: one more choice in a function and the Android build's old profile no longer fits it.)
+#if defined(__aarch64__)
+static inline __m128 PS2_VREAL(__m128 v) { return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), vcageq_f32(v, vdupq_n_f32(0)))); }
+static inline float PS2_REAL(float v) { const float32x2_t f = vdup_n_f32(v); return vget_lane_f32(vreinterpret_f32_u32(vand_u32(vreinterpret_u32_f32(f), vcage_f32(f, vdup_n_f32(0)))), 0); }
+#else
+static inline __m128 PS2_VREAL(__m128 v) { return _mm_and_ps(v, _mm_cmpeq_ps(v, v)); }
+static inline float PS2_REAL(float v) { return v == v ? v : 0.0f; }
+#endif
+#define PS2_VADD(a, b) PS2_VREAL(_mm_add_ps((__m128)(a), (__m128)(b)))
+#define PS2_VSUB(a, b) PS2_VREAL(_mm_sub_ps((__m128)(a), (__m128)(b)))
+#define PS2_VMUL(a, b) PS2_VREAL(_mm_mul_ps((__m128)(a), (__m128)(b)))
 #define PS2_VDIV(a, b) _mm_div_ps((__m128)(a), (__m128)(b))
-#define PS2_VMULQ(a, q) _mm_mul_ps((__m128)(a), _mm_set1_ps(q))
+#define PS2_VMULQ(a, q) PS2_VREAL(_mm_mul_ps((__m128)(a), _mm_set1_ps(q)))
 #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
 
 // Memory access helpers - Hybrid Fast/Slow Path
@@ -605,11 +616,15 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 
 // FPU (COP1) operations
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
-#define FPU_ADD_S(a, b) ((float)(a) + (float)(b))
-#define FPU_SUB_S(a, b) ((float)(a) - (float)(b))
-#define FPU_MUL_S(a, b) ((float)(a) * (float)(b))
-#define FPU_DIV_S(a, b) ((float)(a) / (float)(b))
-#define FPU_SQRT_S(a) sqrtf((float)(a))
+#define FPU_ADD_S(a, b) PS2_REAL((float)(a) + (float)(b))
+#define FPU_SUB_S(a, b) PS2_REAL((float)(a) - (float)(b))
+#define FPU_MUL_S(a, b) PS2_REAL((float)(a) * (float)(b))
+// The EE has no infinity and no NaN: a division by zero (0/0 too) gives the largest number, which times 0 is 0 again, and SQRT.S
+// takes the size of a negative number. Games lean on it: normalizing a vector of no length gave NaN here, and NaN spread from there.
+static inline float PS2_DIV0_S(float a, float b) { return std::bit_cast<float>(((std::bit_cast<uint32_t>(a) ^ std::bit_cast<uint32_t>(b)) & 0x80000000u) | 0x7f7fffffu); }
+static inline float PS2_DIV_S(float a, float b) { return b == 0.0f ? PS2_DIV0_S(a, b) : a / b; }
+#define FPU_DIV_S(a, b) PS2_DIV_S((float)(a), (float)(b))
+#define FPU_SQRT_S(a) sqrtf(fabsf((float)(a)))
 #define FPU_ABS_S(a) fabsf((float)(a))
 #define FPU_MOV_S(a) ((float)(a))
 #define FPU_NEG_S(a) (-(float)(a))

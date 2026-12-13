@@ -63,7 +63,7 @@ namespace android_setup
         if (v < 0)
         {
             if (std::filesystem::exists(rr_path::file("graphics.cfg"), ec)) v = rr_lang::indonesian();
-            else { char l[PROP_VALUE_MAX]{}; __system_property_get("persist.sys.locale", l); if (!*l) __system_property_get("ro.product.locale", l); v = !std::strncmp(l, "in", 2) || !std::strncmp(l, "id", 2); }
+            else v = rr_gfx::phoneIndonesian();
         }
         return v == 1;
     }

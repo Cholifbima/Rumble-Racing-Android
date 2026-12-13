@@ -65,7 +65,7 @@
         void onFetch(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const bool start = ctx->pc == 0x1a75a0; const uint32_t id = getRegU32(ctx, 4), back = getRegU32(ctx, 31);
-            fetch(ram, ctx, runtime);
+            { const EeScheduler::Whole whole(runtime->eeScheduler()); fetch(ram, ctx, runtime); }
             static constexpr uint32_t joined[] = {2103, 2105, 2106, 2507, 2608, 2609, 2610, 2611, 2612, 4002, 4003};
             if (start && ctx->pc == back && std::find(std::begin(joined), std::end(joined), id) != std::end(joined))
                 ctx->r[2] = _mm_set_epi64x(0, swap(ram, getRegU32(ctx, 2)));

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.rumble.port" android:versionCode="11" android:versionName="1.0.4">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.rumble.port" android:versionCode="12" android:versionName="1.0.5">
   <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
@@ -11,11 +11,11 @@
   <application android:requestLegacyExternalStorage="true" android:label="Rumble Racing" android:icon="@mipmap/icon" android:hasCode="true" android:isGame="true" android:extractNativeLibs="true" android:appCategory="game">
     <profileable android:shell="true"/>
     <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="sensorLandscape" android:theme="@style/Game"
-      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|touchscreen|keyboard|keyboardHidden|navigation|uiMode|density">
+      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|touchscreen|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|mcc|mnc">
       <meta-data android:name="android.app.lib_name" android:value="ps2EntryRunner"/>
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
     <activity android:name="com.rumble.port.PickFile" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar"
-      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"/>
+      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|mcc|mnc"/>
   </application>
 </manifest>

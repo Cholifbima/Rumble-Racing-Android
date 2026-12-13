@@ -321,6 +321,10 @@ class GSHwBackend final : public GSRasterBackend
     void Probe(const char *what)
     {
         if (fenceStuck || !Probing()) return;
+        // Not during a film (#473, #559, #530, all GE8320 at step 9 or 10: a minute and a half of black, taken for a freeze; at
+        // step 1 the same GPU shows it). Its frames hold none of the passes these steps are for.
+        static const bool filmOld = [] { const char *e = std::getenv("PS2_TEST_FILMSUBMIT"); return e && *e == '1'; }();
+        if (!filmOld && Filming()) return;
         if (stage == 10) { ctx->Flush(); return; }
         if (!probe) return;
         ctx->EnqueueSignal(probe, ++probeSerial);
@@ -369,10 +373,12 @@ class GSHwBackend final : public GSRasterBackend
         // Step 9: the usual drawing (24-bit depth, nothing left out) with probes (Probe) after each piece of the frame.
         if (!ladder) return;
         const int was = stage;
-        if (stage < kLastStep) ++stage;
-        else if (was == 11) stage = 9; // 10 and 11 both stopped: back to step 9, which ran (#186)
+        // Only the steps that draw everything: 2 to 8 have no shadows, no depth or missing pieces, and stopped wherever 1 did, while
+        // 10 ran on every GE8320 that got there (#309, #393, #530). 0, 1, 10, 9, 11; then 10 again, and the app does not reopen.
+        const int next = was == 0 ? 1 : was < 9 ? 10 : was == 10 ? 9 : was == 9 ? 11 : -1;
+        stage = next < 0 ? 10 : next;
 #if defined(__ANDROID__)
-        hw_share::ladderNext = was < kLastStep || was == 11 ? stage : kLastStep + 1; // the app opens itself again at the next step (android_report.inl)
+        hw_share::ladderNext = next < 0 ? kLastStep + 1 : next; // the app opens itself again at the next step (android_report.inl)
 #endif
         WriteGpuFile(!sharing); if (!rr_touch::gpuSafe) rr_touch::gpuSafe = 1; // the still picture then asks for a new start
         std::fprintf(stderr, "[gs] the GPU stopped: from the next start, step %d (%s)%c", stage, kStep[stage], 10);
@@ -395,6 +401,7 @@ class GSHwBackend final : public GSRasterBackend
             if (stage) std::fprintf(f, "depth=%d\n", stage);
             if (safeUv) std::fputs("uv=1\n", f);
             if (!runs) std::fputs("runs=0\n", f);
+            std::fputs("real=1\n", f); // written after a stop of seconds, not of 0.3 s (Pace)
             if (stage >= 4) std::fputs("drops=1\n", f);
             std::fclose(f);
         }
@@ -431,15 +438,20 @@ class GSHwBackend final : public GSRasterBackend
             static int fake = 0; if (++fake >= 3) { std::fprintf(stderr, "[mem] gpu fence does not move (test)%c", 10); if (std::getenv("PS2_TEST_LADDER")) ladder = true; StuckNotes(paced->GetCompletedValue() - 3); fenceStuck = true; if (sharing) { sharing = false; hw_share::withdraw(); SafeFromNowOn("PS2_TEST_STALL"); } }
             return;
         }
+        static uint64_t doneSeen = 0; static auto doneAt = std::chrono::steady_clock::now();
+        if (const uint64_t done = paced->GetCompletedValue(); done != doneSeen || behind <= ahead || rr_touch::settling()) { doneSeen = done; doneAt = std::chrono::steady_clock::now(); }
         if (behind <= ahead) return;
         // Waited for by polling, at most 100 ms: a driver whose fence never moves (0.4 on PowerVR GE8320: stuck at the first
-        // screen) must not hang the game. Three such misses in a row turn the pacing off for the run.
+        // screen) must not hang the game. A fence that has stood still for 4 s turns the pacing off for the run. Until 1.0.4 three
+        // misses did, 0.3 s: a Galaxy A12 (#596) that had drawn 55227 frames was late once, and its fence moved again at once, but
+        // the GPU counted as stopped and the next starts went down to the step without depth, everything drawn in the wrong order.
         static int misses = 0; const uint64_t want = paceSerial - ahead;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         while (paced->GetCompletedValue() < want && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(500));
         ++paceWaits; rr_touch::gpuWaits.fetch_add(1, std::memory_order_relaxed);
         if (paced->GetCompletedValue() >= want || rr_touch::settling()) { misses = 0; return; }
-        if (++misses >= 3)
+        if (++misses == 3) std::fprintf(stderr, "[mem] gpu late: completed %llu of %llu%c", (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial, 10);
+        if (misses >= 3 && std::chrono::steady_clock::now() - doneAt > std::chrono::seconds(4))
         {
             std::fprintf(stderr, "[mem] gpu fence does not move (completed %llu of %llu): pacing off, GPU idled every 30 frames%c", (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial, 10);
             StuckNotes(paced->GetCompletedValue()); fenceStuck = true; // kept: releasing it waits for the GPU
@@ -556,8 +568,16 @@ class GSHwBackend final : public GSRasterBackend
             {
                 char text[512] = {}; text[std::fread(text, 1, sizeof text - 1, f)] = 0; std::fclose(f);
                 // Without sure=2 or a step it comes from 1.0 to 1.0.3, whose watch also wrote it when the GPU was not the cause: try again.
-                if (std::strstr(text, "shared=0") && (std::strstr(text, "sure=2") || std::strstr(text, "depth=")) && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
+                // The same without real=1: 1.0.4 and before took a GPU that was late for 0.3 s for a stopped one (Pace, #596).
+                if (std::strstr(text, "shared=0") && (std::strstr(text, "real=1") || std::strstr(text, "depth=")) && !(share && *share == '1')) { sharing = false; std::fprintf(stderr, "[gs] shared pictures off: gpu.cfg%c", 10); }
                 if (const char *at = std::strstr(text, "depth=")) stage = std::clamp(std::atoi(at + 6), 0, kLastStep);
+                if (stage >= 2 && stage <= 8 && !std::strstr(text, "real=1")) // steps that leave things out, reached that way: the whole picture again
+                {
+                    std::fprintf(stderr, "[gs] step %d came from a short delay: back to step 1%c", stage, 10); stage = 1;
+                    if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fputs("== 1.0.5: back to step 1 ==\n", g); std::fclose(g); }
+                    WriteGpuFile(!sharing);
+                }
+                if (std::strstr(text, "depth=")) {}
                 else if (std::strstr(text, "ladder=") || std::strstr(text, "stage=") || std::strstr(text, "drop=")) stage = 1; // PowerVR8-10 stopped: start at 1
             }
             // PowerVR13: step 0 (24-bit depth) stopped the GE8320 at the first depth frame twice (#97 frame 359, #101 frame 322),
@@ -798,6 +818,9 @@ class GSHwBackend final : public GSRasterBackend
         }
         device->CreateTexture(d, &data, &t.tex);
         if (!t.tex) throw std::runtime_error("HW GS: texture creation failed");
+        // A film's frame is a new texture drawn once or twice. Its upload is a submit of its own, and where passes are submitted at
+        // once too (steps 9-11) the draw seems to come before the texels are there: wait for the upload first.
+        if (stage >= 9 && t.bytes >= 512u << 10 && !fenceStuck && Filming()) device->IdleGPU();
     }
 
     RefCntAutoPtr<IPipelineState> pointPso; RefCntAutoPtr<IBuffer> pointBuf; uint64_t drawnUploads = 0; bool pointsFailed = false;
@@ -2218,6 +2241,7 @@ public:
                 hw_share::release(device, ctx, s.tex);
                 ctx->EnqueueSignal(fence, s.serial = ++serial);
                 if (rr_lag::on()) { s.frame.mark = t->mark; s.frame.mark.latch = rr_lag::now(); }
+                s.frame.vsync = std::exchange(rr_lag::handed, 0); s.frame.ready = 0;
                 pace::note('d', (long long)serial); sent = &s; lastDrawn = t->drawn; lastFbp = fbp;
                 break;
             }

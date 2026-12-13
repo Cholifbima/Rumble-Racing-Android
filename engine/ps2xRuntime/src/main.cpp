@@ -21,6 +21,8 @@
 #include "rr_test_env.h"
 #include "rr_touch.h"
 #include <unistd.h>
+#include <sched.h>
+#include <dirent.h>
 #include <thread>
 #include <cstdio>
 #include <cstring>
@@ -243,6 +245,22 @@ int main(int argc, char *argv[])
             const size_t end = rest.find(';'); const std::string one = rest.substr(0, end); rest = end == std::string::npos ? "" : rest.substr(end + 1);
             if (const size_t eq = one.find('='); eq != std::string::npos) { setenv(one.substr(0, eq).c_str(), one.substr(eq + 1).c_str(), 1); std::fprintf(stderr, "[test] %s%c", one.c_str(), 10); }
         }
+    }
+    // A test: PS2_TEST_CORES=0f keeps the game on those cores (the small ones), so a fast phone runs as a slow one.
+    if (const char *v = std::getenv("PS2_TEST_CORES"))
+    {
+        // Again and again: Android gives all cores back when the app comes to the front.
+        std::thread([mask = std::strtoul(v, nullptr, 16)] {
+            cpu_set_t set; CPU_ZERO(&set);
+            for (int i = 0; i < 32; ++i) if (mask >> i & 1) CPU_SET(i, &set);
+            for (int round = 0;; ++round)
+            {
+                int done = 0, all = 0;
+                if (DIR *d = opendir("/proc/self/task")) { while (auto *e = readdir(d)) if (const int tid = std::atoi(e->d_name); tid > 0) { ++all; done += sched_setaffinity(tid, sizeof set, &set) == 0; } closedir(d); }
+                if (round % 20 == 5) std::fprintf(stderr, "[test] cores %lx for %d of %d threads%c", mask, done, all, 10);
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }).detach();
     }
     android_profiler::Start();
 #endif

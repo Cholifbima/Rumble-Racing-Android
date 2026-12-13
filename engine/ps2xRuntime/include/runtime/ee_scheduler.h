@@ -276,6 +276,18 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // local: while one of these lives (game thread), guest code runs on past its checkpoints. Our wrappers that work on what a guest
+    // function left behind need it: paused midway (a vsync came in), the function returned to the wrapper half done and went on
+    // later without it. Only around functions that end by themselves and wait for nothing.
+    class Whole
+    {
+        EeScheduler &m;
+    public:
+        explicit Whole(EeScheduler &scheduler) noexcept : m(scheduler) { ++m.m_whole; }
+        ~Whole() { --m.m_whole; }
+        Whole(const Whole &) = delete;
+        Whole &operator=(const Whole &) = delete;
+    };
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
@@ -433,6 +445,7 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
+    uint32_t m_whole = 0; // local: Whole, game thread only
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;

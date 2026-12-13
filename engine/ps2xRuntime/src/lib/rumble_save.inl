@@ -6,8 +6,11 @@
         const char *const kCars[] = {"EHTBANREG", "REVSTRKAE", "CSSAKKSOI", "OMENLENOM", "EETMANEET", "SUMCLERAC", "ITSBERSUI", "OMENDENOM", "MNAININAV", "GOHENAROT", "PRULEHEZA", "NOGDRANOG",
             "AMENDREKA", "EAMLSTMOR", "TACACLMSI", "SETCARTOG", "LEODIAOLB", "ORLADKLLI", "LLOYROREG", "ECIMALECI", "PUSERBDRI", "ULBEDELIV", "TLACOBTLA", "PTOATRTOI", "HGIROLREL", "AMHBRAAMH",
             "UBTCKSTOH", "OPSRTISUC", "BSUIGASUM", "VTYANIYTT", "KCEROCTEK", "THTORHROT", "ABOGOBOGA", "CDAAPTNIA", "NALDSHHSD", "1AREXT1AR"};
-        int code(uint8_t *ram, const std::string &t)
+        // 0 and O, 1 and I look alike on the keyboard and in the lists players copy from (#597: KCER0CTEK): either is taken.
+        std::string plain(std::string t) { for (char &c : t) c = c == '0' ? 'O' : c == '1' ? 'I' : c; return t; }
+        int code(uint8_t *ram, const std::string &typed)
         {
+            const std::string t = plain(typed);
             uint8_t *cars = ram + 0x228742, *tracks = cars + 108, *cups = tracks + 16;
             if (t == "APMSSWDRO") // 186FC0
             {
@@ -15,7 +18,7 @@
                 ram[0x228723] = 1; return 2;
             }
             for (int n = 0; n < int(std::size(kCups)); ++n) // 1870C0: everything up to this championship
-                if (t == kCups[n])
+                if (t == plain(kCups[n]))
                 {
                     int classes = 0;
                     for (int i = 0; i <= n; ++i)
@@ -36,7 +39,7 @@
                     return 100 + n;
                 }
             for (int n = 0; n < int(std::size(kCars)); ++n)
-                if (t == kCars[n]) { cars[n * 3] = 1; for (int c = 1; c < 3; ++c) if (cars[c] == 1) cars[n * 3 + c] = 1; return 200 + n; }
+                if (t == plain(kCars[n])) { cars[n * 3] = 1; for (int c = 1; c < 3; ++c) if (cars[c] == 1) cars[n * 3 + c] = 1; return 200 + n; }
             return 1;
         }
         void tick(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)

@@ -1157,7 +1157,7 @@ namespace ps2_stubs
         if (!rr_lag::quick() || !graphics_thread::enabled() || rr_lag::flipShown || !hw_share::inUse.load(std::memory_order_relaxed)) return;
         rr_lag::flipShown = true;
         GS &gs = runtime->gs(); const auto display = gs.captureDisplayRegisters();
-        graphics_thread::orderedGs([&gs, display] { gs.latchHostPresentationFrame(&display); });
+        graphics_thread::orderedGs([&gs, display, vsync = rr_lag::vblankAt.load()] { rr_lag::handed = vsync; gs.latchHostPresentationFrame(&display); });
 #endif
     }
 

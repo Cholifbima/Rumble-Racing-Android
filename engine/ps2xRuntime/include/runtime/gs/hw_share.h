@@ -19,7 +19,7 @@ namespace hw_share
     inline std::function<long()> gpuKB;
     inline std::function<int(const std::function<void(const std::string &)> &)> leakTest;
     inline std::atomic<int> filmWay{0};
-    struct Frame { AHardwareBuffer *buffer = nullptr; uint32_t width = 0, height = 0, generation = 0; int slot = -1; rr_lag::Mark mark; };
+    struct Frame { AHardwareBuffer *buffer = nullptr; uint32_t width = 0, height = 0, generation = 0; int slot = -1; rr_lag::Mark mark; int64_t vsync = 0, ready = 0; }; // the game's vsync it was handed over at; when the GPU was seen to have finished it
     inline std::atomic<bool> inUse{false};        // pictures go to the display this way
     inline std::atomic<uint64_t> shown{0};        // pictures that reached the screen
     void submit(const Frame &frame, uint64_t serial); // GS thread: complete once done() reaches serial
@@ -27,5 +27,7 @@ namespace hw_share
     void withdraw();                    // GS thread: the CPU path shows the picture instead
     bool writable(int slot);            // GS thread: neither on screen nor about to be
     bool stalled();                     // any thread: the GPU has not finished a picture it was given
+    bool look();                        // display thread, every ms or two: notes when waiting pictures are finished (rr_lag::needed); true: one can be taken
+    bool expected();                    // display thread: a picture was handed over that is not finished
     bool latest(Frame &frame);          // display thread, once per refresh: the next picture in order
 }

@@ -854,7 +854,7 @@ namespace
             ram[car + 0x134] == 0xff || ram[car + 0x135] == 0xff) { orbNext(ram, ctx, runtime); return; }
         const uint8_t had = ram[car + 0x135]; const uint32_t hadTime = word(ram, car + 0x128), hadHold = word(ram, car + 0x130);
         ram[car + 0x135] = 0xff;
-        orbNext(ram, ctx, runtime);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); orbNext(ram, ctx, runtime); }
         const uint8_t got = ram[car + 0x135];
         ram[car + 0x135] = had; put(ram, car + 0x128, hadTime); put(ram, car + 0x130, hadHold);
         if (got != 0xff) { keepPowerUp(got); if (forced) std::fprintf(stderr, "[cheat] orb kept kind %d, list %d\n", got, rr_touch::keptCount(rr_touch::kept.load())); }
@@ -926,7 +926,7 @@ namespace
         const uint8_t had = ram[car + 0x134]; const uint32_t hadTime = word(ram, car + 0x124), hadHold = word(ram, car + 0x12c);
         ram[car + 0x134] = uint8_t(fire); put(ram, car + 0x124, 36000); put(ram, car + 0x12c, 0);
         SET_GPR_U32(ctx, 6, getRegU32(ctx, 6) | 1u);
-        cheatNext(ram, ctx, runtime);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); cheatNext(ram, ctx, runtime); }
         if (fromList >= 0 && ram[car + 0x134] == uint8_t(fire) && ++listRefused >= 45) rr_touch::keptUse = 0, listRefused = 0; // not taken for 3/4 s: let go
         if (fromList >= 0 && ram[car + 0x134] != uint8_t(fire)) { takePowerUp(fromList); rr_touch::keptUse = 0; listRefused = 0; }
         if (ram[car + 0x134] == uint8_t(fire)) { if (tapped && ++refused < 45) { rr_touch::nitroTaps++; if (kept) rr_touch::nitros++; } else { refused = 0; if (kept) rr_touch::nitros++; } if (forced && refused == 1) std::fprintf(stderr, "[cheat] nitro refused, wheels %d\n", ram[(word(ram, car + 0xec) & 0x1ffffff) + 0x6b0]); ram[car + 0x134] = had; put(ram, car + 0x124, hadTime); put(ram, car + 0x12c, hadHold); return; } // not used this frame
@@ -935,12 +935,62 @@ namespace
         ram[car + 0x135] = ram[car + 0x134]; put(ram, car + 0x128, word(ram, car + 0x124)); put(ram, car + 0x130, word(ram, car + 0x12c));
         ram[car + 0x134] = had; put(ram, car + 0x124, hadTime); put(ram, car + 0x12c, hadHold);
     }
+    // Power-up 5 (146F50 calls 14B4F0 with kind 11) scatters pieces that stay 120 seconds (the kinds of debris: 72 bytes each
+    // from 1EA780, +14 the seconds), each tested against the road every step. With endless power-ups that became hundreds (190
+    // uses: 1249 moving objects instead of 16, the race 8 times slower, more than the 300 objects there is room to draw). With
+    // that cheat only: about five scatters at a time, so the faster they come the sooner each one goes.
+    PS2Runtime::RecompiledFunction scatterNext;
+    void scatterUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static std::array<uint32_t, 5> uses{}; static unsigned at = 0; static uint32_t last = 0;
+        constexpr uint32_t kSeconds = 0x1ea780 + 11 * 72 + 0x14; constexpr float kStay = 120;
+        if (getRegU32(ctx, 8) == 11)
+        {
+            const uint32_t clock = word(ram, 0x1f22b8); float stay = kStay;
+            if (clock < last) uses.fill(0); // another race
+            last = clock;
+            if (extra.on & rr_touch::cPowerUps && uses[at]) stay = std::clamp((clock - uses[at]) / 1200.0f, 1.5f, kStay);
+            uses[at] = clock; at = (at + 1) % uses.size();
+            std::memcpy(ram + kSeconds, &stay, 4);
+        }
+        scatterNext(ram, ctx, runtime);
+    }
     // 143150 moves a vehicle (a0 not the vehicle; the player's is told by its body moving). Its rigid body (vehicle +C): +A0 +B0 +C0
     // the rows of its turn (unit vectors; B0 up), +D0 its place (+100 the place before), +60 its speed in the world, held under
     // the car's top speed inside 143150 (tested: pushed past it, back to it after 143150). So the cheats work on what one run of
     // it did: super speed moves the car on 1.7 times as far (about 330 mph with the Nitro it keeps), fast stunts turn it on 5 times as far while a stunt
     // is held in the air (vehicle +A14 roll, +A15 flip; +6B0 wheels touching).
-    PS2Runtime::RecompiledFunction moveNext;
+    // Where the 0.7 goes matters. 143150 keeps the place before the step (collider, vehicle +10, its +130), steps the body (148760,
+    // called from 143354) and only then looks whether the car left the world (collider +1A0 bit 08000000): if so it is put back to
+    // the kept place and bounced off the wall (14CC40). Added after all that, as it was up to 1.0.4, a place behind the wall became the
+    // kept one, and a car thrown at a wall ended outside the track for good (#648, #612). Now the step itself is longer.
+    PS2Runtime::RecompiledFunction moveNext, stepNext, backNext;
+    uint32_t pushBody = 0; float pushFast = 0; // the body to push in this run; how fast it went (units a second), 0: not pushed
+    const bool pushOld = std::getenv("PS2_TEST_PUSH_OLD") != nullptr; // a test: the way up to 1.0.4
+    float pushOn(uint8_t *ram, uint32_t body, float dx, float dz)
+    {
+        // This run's time: the frame's step (1/1200 s; with 120 FPS or a split frame, 10-20). The limits were for 1/60 s a run
+        // (0.08 and 1.0 units): with shorter runs the push went on and off run by run (reports #145 120 FPS, #158 split frames).
+        const float dt = std::clamp(float(word(ram, 0x1f22b4)), 1.0f, 120.0f) / 1200.0f, fast = std::hypot(dx, dz) / dt;
+        if (!(fast > 4.8f && fast < 60.0f)) return 0; // moving (about 5 units a second and more), not a reset
+        for (uint32_t at : {0xd0u, 0x100u}) { float p[3]; std::memcpy(p, ram + body + at, 12); p[0] += dx * 0.7f; p[2] += dz * 0.7f; std::memcpy(ram + body + at, p, 12); }
+        return fast;
+    }
+    void stepUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t body = getRegU32(ctx, 4) & 0x1ffffff;
+        if (!pushBody || body != pushBody || getRegU32(ctx, 31) != 0x14335c || ctx->pc != 0x148760) { stepNext(ram, ctx, runtime); return; }
+        float was[3], now[3]; std::memcpy(was, ram + body + 0xd0, 12);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); stepNext(ram, ctx, runtime); }
+        std::memcpy(now, ram + body + 0xd0, 12); pushFast = pushOn(ram, body, now[0] - was[0], now[2] - was[2]);
+    }
+    void backUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) // a test only: every reset onto the road
+    {
+        std::fprintf(stderr, "[back] clock %u vehicle %x from %x\n", word(ram, 0x1f22b8), getRegU32(ctx, 4), getRegU32(ctx, 31));
+        static const bool stay = std::getenv("PS2_TEST_NO_BACK") != nullptr; // the autopilot (179C70) does not save itself: a player cannot either
+        if (stay && getRegU32(ctx, 31) == 0x179d80) { ctx->pc = 0x179d80; return; }
+        backNext(ram, ctx, runtime);
+    }
     float slantAt = 0; // fast stunts: the angle between the nose and the flip axis when a slant began (0: none going)
     void moveUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -953,7 +1003,23 @@ namespace
         if ((roll == 1 || roll == 2) && !ram[vehicle + 0x6b0]) { ram[vehicle + 0xa14] = 1; if (roll == 2) ram[vehicle + 0xa15] = 1; }
         float was[3], turn[3][4]; std::memcpy(was, ram + body + 0xd0, 12); std::memcpy(turn, ram + body + 0xa0, 48);
         const bool spinning = !ram[vehicle + 0x6b0] && (ram[vehicle + 0xa14] || ram[vehicle + 0xa15]), slant = ram[vehicle + 0xa14] && ram[vehicle + 0xa15]; // read first: 143150 clears the stunt way (+A14 +A15, 1447A0)
-        moveNext(ram, ctx, runtime);
+        // Test: PS2_TEST_SHOVE="every speed [from [up]]": throws the car in another direction every so many clocks (a tornado, a blast).
+        static const std::array<float, 4> shove = [] { std::array<float, 4> a{0, 0, 7200, 0}; if (const char *v = std::getenv("PS2_TEST_SHOVE")) std::sscanf(v, "%f %f %f %f", &a[0], &a[1], &a[2], &a[3]); return a; }();
+        static uint32_t lastShove = 0; static uint32_t dice = [] { const char *v = std::getenv("PS2_TEST_SEED"); return v ? uint32_t(std::atoi(v)) * 7919u + 1 : 1u; }();
+        if (const uint32_t c = word(ram, 0x1f22b8); shove[0] > 0 && float(c) > shove[2] && float(c - lastShove) >= shove[0])
+        {
+            lastShove = c; dice = dice * 1103515245u + 12345u; const float a = float(dice >> 16 & 0x3fff) / 16384.0f * 6.2831853f, v[2] = {std::cos(a) * shove[1], std::sin(a) * shove[1]};
+            std::memcpy(ram + body + 0x60, &v[0], 4); std::memcpy(ram + body + 0x68, &v[1], 4); if (shove[3] > 0) std::memcpy(ram + body + 0x64, &shove[3], 4);
+        }
+        pushBody = on & rr_touch::cSpeed && !pushOld ? body : 0; pushFast = 0;
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); moveNext(ram, ctx, runtime); }
+        pushBody = 0;
+        if (shove[0] > 0) // the game's own mark that the car is nowhere in the world
+            if (const uint32_t col = word(ram, vehicle + 0x10) & 0x1ffffff; col >= 0x100000 && col < 0x1fff000)
+            {
+                static bool lost = false; const bool out = word(ram, col + 0x1a0) & 0x08000000u;
+                if (out != lost) { float p[3]; std::memcpy(p, ram + body + 0xd0, 12); std::fprintf(stderr, "[lost] clock %u %s at %.1f %.1f %.1f\n", word(ram, 0x1f22b8), out ? "outside" : "inside", p[0], p[1], p[2]); lost = out; }
+            }
         float now[3]; std::memcpy(now, ram + body + 0xd0, 12);
         if (now[0] == was[0] && now[1] == was[1] && now[2] == was[2]) return; // another vehicle's run
         if (roll) { static bool told = false; if (!told) { told = true; std::fprintf(stderr, "[spin] masks"); for (int i = 0; i < 13; ++i) std::fprintf(stderr, " %d=%x", i, word(ram, 0x1f2800 + i * 4)); std::fprintf(stderr, "\n"); } }
@@ -985,19 +1051,16 @@ namespace
         }
         if (on & rr_touch::cSpeed) // on the road and in the air (the climb and fall stay as they are)
         {
-            // This run's time: the frame's step (1/1200 s; with 120 FPS or a split frame, 10-20). The limits were for 1/60 s a run
-            // (0.08 and 1.0 units): with shorter runs the push went on and off run by run (reports #145 120 FPS, #158 split frames).
-            const float dx = now[0] - was[0], dz = now[2] - was[2], dt = std::clamp(float(word(ram, 0x1f22b4)), 1.0f, 120.0f) / 1200.0f;
-            if (const float step = std::hypot(dx, dz), fast = step / dt; fast > 4.8f && fast < 60.0f) // moving (about 5 units a second and more), not a reset
+            if (pushOld) pushFast = pushOn(ram, body, now[0] - was[0], now[2] - was[2]);
+            if (const float fast = pushFast; fast > 0)
             {
-                for (uint32_t at : {0xd0u, 0x100u}) { float p[3]; std::memcpy(p, ram + body + at, 12); p[0] += dx * 0.7f; p[2] += dz * 0.7f; std::memcpy(ram + body + at, p, 12); }
                 float shown; std::memcpy(&shown, ram + car + 0xd8, 4); // the speedometer's speed: as far as the car really goes
                 if (const float real = fast * 1.7f; real > shown)
                 {
                     std::memcpy(ram + car + 0xd8, &real, 4);
                     // (body +154, +74 and +60 are not what the speedometer shows: written, they stop the car or grow in the air)
                 }
-                if (forced) { static uint32_t n = 0; if (n++ % 30 == 0) std::fprintf(stderr, "[super] step %.3f in %u (x1.7 = %.2f a second) racer %.2f\n", step, word(ram, 0x1f22b4), fast * 1.7f, shown); }
+                if (forced) { static uint32_t n = 0; if (n++ % 30 == 0) std::fprintf(stderr, "[super] step %u (x1.7 = %.2f a second) racer %.2f\n", word(ram, 0x1f22b4), fast * 1.7f, shown); }
             }
         }
         if (on & rr_touch::cStunt && spinning)
@@ -1084,6 +1147,16 @@ namespace
     // became 0x163A350 at race 105.8 s, 16BA20 kept adding past it (pointers written all over RAM) and 16B4C0 looped
     // over 23 million objects: the freeze. Fix: after 16B160, a list A over 300 is cut to 300 and what it wrote past its
     // array is put back. Second guard: a count B over 300 is cleared before 16BA20 or 16B4C0 use it.
+    // The film player (1B9090) waits for each picture's time by asking the clock (163E60) over and over until 30.3 ms have gone by. The
+    // clock only runs with the instructions done, so on a slow or hot phone the asking itself took longer than that: films at 12 to 20
+    // pictures a second and broken sound (#615, #543, #483; Adreno 505/610). Each question now counts as 0.07 ms; the vsyncs still keep
+    // to the real time. PS2_FILM_SPIN=1: as before (a test).
+    PS2Runtime::RecompiledFunction clockNext;
+    void filmWait(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (uint32_t(GPR_U64(ctx, 31)) == 0x1b9368u) runtime->eeScheduler().accountCycles(20000);
+        clockNext(ram, ctx, runtime);
+    }
     PS2Runtime::RecompiledFunction listFillNext, drawListNext, addListNext;
     constexpr uint32_t kViewSize = 0x119c, kListMax = 300, kKeep = 0x4000;
     uint32_t viewRoot(uint8_t *ram)
@@ -1099,7 +1172,7 @@ namespace
         static std::vector<uint8_t> before;
         const uint32_t from = root + 8 + 0xccc, to = std::min<uint32_t>(root + 8 + views * kViewSize + kKeep, 0x2000000);
         if (views) before.assign(ram + from, ram + to);
-        listFillNext(ram, ctx, runtime);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); listFillNext(ram, ctx, runtime); }
         for (uint32_t k = 0; k < views; ++k)
         {
             const uint32_t view = root + 8 + k * kViewSize, count = word(ram, view + 0x818);
@@ -1176,7 +1249,7 @@ namespace
         const auto before = emit;
         emit.emitter = e < 0x100000 || e > 0x2000000 - 0x80 ? 0 : e; emit.calls = 0; emit.dt = ctx->f[12];
         if (emit.emitter) { std::memcpy(&emit.rate, ram + e + 0x18, 4); std::memcpy(&emit.every, ram + e + 0x6c, 4); }
-        emitNext(ram, ctx, runtime);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); emitNext(ram, ctx, runtime); }
         const int told = emit.told; emit = before; emit.told = told; // 172A30 does not nest, but keep the outer state if it ever does
     }
     void poolGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1200,6 +1273,8 @@ namespace
         static PS2Runtime *done = nullptr;
         if (done == &runtime || !runtime.hasFunction(0x17f790)) return;
         done = &runtime; cheatNext = runtime.lookupFunction(0x17f790); runtime.replaceFunction(0x17f790, cheatUpdate);
+        if (const char *spin = std::getenv("PS2_FILM_SPIN"); runtime.hasFunction(0x163e60) && !(spin && *spin == '1')) { clockNext = runtime.lookupFunction(0x163e60); runtime.replaceFunction(0x163e60, filmWait); }
+        if (runtime.hasFunction(0x14b4f0)) { scatterNext = runtime.lookupFunction(0x14b4f0); runtime.replaceFunction(0x14b4f0, scatterUpdate); }
         if (runtime.hasFunction(0x180c00)) { orbNext = runtime.lookupFunction(0x180c00); runtime.replaceFunction(0x180c00, orbUpdate); }
         if (runtime.hasFunction(0x16b160) && runtime.hasFunction(0x16b4c0) && runtime.hasFunction(0x16ba20)) // the object list guards, for everyone
         {
@@ -1213,6 +1288,8 @@ namespace
             poolNext = runtime.lookupFunction(0x155f50); runtime.replaceFunction(0x155f50, poolGuard);
         }
         if (runtime.hasFunction(0x143150)) { moveNext = runtime.lookupFunction(0x143150); runtime.replaceFunction(0x143150, moveUpdate); } // before the clamp test wraps it
+        if (runtime.hasFunction(0x148760)) { stepNext = runtime.lookupFunction(0x148760); runtime.replaceFunction(0x148760, stepUpdate); }
+        if (std::getenv("PS2_TEST_SHOVE") && runtime.hasFunction(0x1361f0)) { backNext = runtime.lookupFunction(0x1361f0); runtime.replaceFunction(0x1361f0, backUpdate); }
         if (std::getenv("PS2_TEST_CLAMP")) clampHooks(runtime, std::make_index_sequence<std::size(kClampTried)>{});
     }
     void applySkills(PS2Runtime &runtime)

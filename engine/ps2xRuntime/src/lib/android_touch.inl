@@ -368,7 +368,9 @@ namespace android_touch
     static float H = 1080, W = 2400;
     struct Button { Role role; float x, y, size; bool on; int e; };
 
-    struct Race { bool parked = false, stopped = false, braked = false, rear = false, gasLock = false, air = false; double airSince = 0, rearUntil = 0, lastGas = -10, pulse[kRoles]{}; } race;
+    struct Race { bool parked = false, stopped = false, braked = false, rear = false, gasLock = false, air = false; double airSince = 0, rearUntil = 0, rearAt = -10, lastGas = -10, pulse[kRoles]{}; } race;
+    // The whole view turned back, not the small mirror: the game's own choice (Settings > Rear View), 228880: 0 mirror, 1 look back.
+    static bool lookingBack() { return race.rear && peek<uint8_t>(0x228880) == 1; }
 
 #include "android_gyro.inl"
     // First start: graphics from the phone's GPU and memory (the owner's Adreno 710 / 8 GB runs his own settings at 60 fps).
@@ -505,6 +507,13 @@ namespace android_touch
         rr_touch::state.store(uint64_t(mask & 0xffff) | uint64_t(wheel(lx)) << 16 | uint64_t(axis(ly)) << 24 | 0x80ull << 32 | uint64_t(ry == 0 ? 0x80 : axis(ry)) << 40, std::memory_order_relaxed);
     }
 
+    // Android's back, counted as it comes in (padEvent): the back swipe sends press and release together, which raylib's
+    // IsKeyPressed never sees.
+    static int backDowns = 0; static bool backNow = false;
+    static bool backKey() { return backNow || IsKeyPressed(KEY_BACK); }
+    // A quick tap on a slow phone (or at 30 FPS) can begin and end between two pictures, and raylib shows no finger at all: it counts as down for one picture.
+    static int tapDowns = 0; static bool tapNow = false; static Vector2 tapAt{};
+    static int touchHere(Vector2 &p) { const int n = GetTouchPointCount(); if (n) p = GetTouchPosition(0); else if (tapNow) p = tapAt; return n ? n : tapNow; }
     static Vector2 panelFrom{}; static bool panelMoved = false; // the full FPS panel being dragged; saved once let go
     // The same finger keeps the job it started with, wherever it slides.
     template <typename Pick> static void track(Pick pick)
@@ -546,6 +555,13 @@ namespace android_touch
     }
 #include "android_pad.inl"
 #include "android_ime.inl"
+    // The race's replay (its config +2C, as in rumble_dev.cpp): only the game's own HUD stays, to watch it (#675). A touch brings
+    // pause and camera out for 3 seconds; a drag turns the camera as in the race; the back gesture pauses.
+    static double replayShown = 0;
+    static bool replaying() { const uint32_t config = peek<uint32_t>(0x1f21c0); return config >= 0x100000 && config < 0x1fff000 && peek<uint32_t>(config + 0x2c); }
+    // "Press any button for results menu..." (1B0370-1B03A0: a replay, its time left 1F21DC used up): then a touch anywhere is that button.
+    static bool replayOver() { return peek<uint8_t>(0x1f21b1) == 1 && peek<int32_t>(0x1f21dc) <= 0; }
+    static bool replayClean() { return replaying() && GetTime() > replayShown; }
     static void raceControls(const Game &g, bool onlyInput = false) // onlyInput: between two pictures, for an event that just came in
     {
         const double t = GetTime();
@@ -560,23 +576,25 @@ namespace android_touch
             if (std::getenv("PS2_TOUCH_LOG"))
                 RUNTIME_LOG("[touch] stunt pad " << (race.air ? "out" : "in") << " time=" << g.airTime << " left=" << g.airLeft << " height=" << g.height << " jump=" << jump << std::endl);
         }
+        const bool replay = replaying(), live = !replay, over = replay && replayOver(), shown = live || (t < replayShown && !over);
         const Button buttons[] = {
-            at(kDrift, rr_hud::eDrift, true), at(kGas, rr_hud::eGas, !autoGas || race.parked), at(kRear, rr_hud::eRear, true), at(kBrake, rr_hud::eBrake, true), at(kStunt, rr_hud::eStunt, true),
-            at(kSkill1, rr_hud::eSkill1, g.held[0] != 0xff), at(kSkill2, rr_hud::eSkill2, g.held[1] != 0xff), at(kPause, rr_hud::ePause, true),
-            at(kReset, rr_hud::eReset, true), at(kCamera, rr_hud::eCamera, true), at(kHorn, rr_hud::eHorn, true), at(kAuto, rr_hud::eAuto, rr_gfx::get(rr_gfx::gAutoSteer) != 0),
-            at(kNitro, rr_hud::eNitro, (rr_touch::cheats.load() & rr_touch::cNitro) || rr_touch::nitros.load() > 0)}; // the Nitro slot: picked-up Nitros (rr_touch::nitros), endless with the cheat
+            at(kDrift, rr_hud::eDrift, live), at(kGas, rr_hud::eGas, live && (!autoGas || race.parked)), at(kRear, rr_hud::eRear, live), at(kBrake, rr_hud::eBrake, live), at(kStunt, rr_hud::eStunt, live),
+            at(kSkill1, rr_hud::eSkill1, live && g.held[0] != 0xff), at(kSkill2, rr_hud::eSkill2, live && g.held[1] != 0xff), at(kPause, rr_hud::ePause, shown),
+            at(kReset, rr_hud::eReset, live), at(kCamera, rr_hud::eCamera, shown), at(kHorn, rr_hud::eHorn, live), at(kAuto, rr_hud::eAuto, live && rr_gfx::get(rr_gfx::gAutoSteer) != 0),
+            at(kNitro, rr_hud::eNitro, live && ((rr_touch::cheats.load() & rr_touch::cNitro) || rr_touch::nitros.load() > 0))}; // the Nitro slot: picked-up Nitros (rr_touch::nitros), endless with the cheat
         const auto &pad = rr_hud::place[rr_hud::eSteer]; const float padX = pad.x * W, padY = pad.y * H, padS = pad.s * H;
         // Analog stick (option): one thumb steers and, while the stunt button is held in the air, picks the stunt way, as on the PS2.
         // A thumb landing on the stick's ring uses its middle; anywhere else on the left the stick starts under the thumb.
         // Fixed stick (option): the middle is always the stick's own place, wherever the thumb lands.
         // Steering hidden in the layout: the left side is the camera's; the tilt (gyro) or a gamepad still steers.
-        const bool fixedStick = rr_gfx::get(rr_gfx::gFixedStick) != 0, steerShown = !pad.off;
+        const bool fixedStick = rr_gfx::get(rr_gfx::gFixedStick) != 0, steerShown = live && !pad.off;
         // PS2 + arrows (#337): arrows on the ground; in the air they turn into the stick and the hold-to-stunt button comes out. A thumb
         // that was on an arrow keeps its place on the stick, so the steering goes on and only the stunt button starts a stunt.
         const bool mixed = rr_gfx::get(rr_gfx::gStick) == 2 && !padMode, analog = (rr_gfx::get(rr_gfx::gStick) == 1 && !padMode) || (mixed && race.air); const float ring = 0.12f * padS; // (ring was a bool: a 1 px stick)
         const auto stickMiddle = [&](const Finger &f) { return fixedStick || (mixed && std::abs(f.start.x - padX) < 0.27f * padS && std::abs(f.start.y - padY) < 0.20f * padS) || std::hypot(f.start.x - padX, f.start.y - padY) < ring * 1.5f ? Vector2{padX, padY} : f.start; };
         track([&](Vector2 p) {
-            if (!rr_hud::place[rr_hud::eKept].off && !padMode)
+            if (over) { race.pulse[kGas] = t + 0.12; return kDead; }
+            if (live && !rr_hud::place[rr_hud::eKept].off && !padMode)
                 for (int i = rr_touch::keptCount(rr_touch::kept.load()) - 1; i >= 0; --i)
                     if (float size; std::hypot(p.x - keptSpot(i, size).x, p.y - keptSpot(i, size).y) < size * 0.55f)
                         { rr_touch::keptUse = i + 1; rr_touch::throwBack = 0; rr_touch::throwFront = rr_touch::now() + 400; race.pulse[kKept] = t + 0.12; return kKept; } // used in rumble_dev.cpp cheatUpdate
@@ -593,14 +611,18 @@ namespace android_touch
                 panelFrom = {android_overlay::box.x, android_overlay::box.y};
                 return kPanel;
             }
-            if (role == kPause || role == kReset || role == kCamera) race.pulse[role] = t + 0.12;
-            if (role == kRear) race.rear = !race.rear;
+            if (role == kPause || role == kReset || (role == kCamera && !lookingBack())) race.pulse[role] = t + 0.12;
+            // Looking back stays on until the mirror is tapped again. A player took it for a broken camera that the camera button
+            // could not put right (#634): that button leaves it too, and a line says how.
+            if (role == kCamera && lookingBack()) race.rear = false;
+            if (role == kRear && (race.rear = !race.rear)) { race.rearAt = t; }
             if (role == kNitro) rr_touch::nitroTaps = std::min(rr_touch::nitroTaps.load() + 1, 2); // used in rumble_dev.cpp cheatUpdate
             if (role == kAuto) { autoSteer.engaged = !autoSteer.engaged; autoSteer.handsOn = -10; }
             if (role == kGas) race.gasLock = false; // any touch unlocks; the finger itself still gives gas
             if (role == kGas) { if (t - race.lastGas < 0.4) race.parked = false; race.lastGas = t; }
             return role;
         });
+        if (replay && !over && GetTouchPointCount() > 0) replayShown = t + 3; // after the pick: the first tap only brings them out
         for (const auto &f : fingers)
         {
             if (f.role != kPanel || !android_overlay::box.width) continue;
@@ -631,7 +653,7 @@ namespace android_touch
         // keeps its place for the next jump. In the air a steering or camera finger that slides onto it joins too.
         if (race.air)
             for (auto &f : fingers)
-                if (const Button b = at(kStunt, rr_hud::eStunt, true); b.on && f.seen && (f.role == kLook || (f.role == kSteer && !analog) || f.role == kDead) &&
+                if (const Button b = at(kStunt, rr_hud::eStunt, live); b.on && f.seen && (f.role == kLook || (f.role == kSteer && !analog) || f.role == kDead) &&
                     (std::hypot(f.now.x - b.x, f.now.y - b.y) < b.size * 0.5f ||
                      (f.role == kLook && f.since >= race.airSince && std::hypot(f.start.x - b.x, f.start.y - b.y) < b.size * 1.6f))) // landed beside it: not the camera
                     { f.role = kStunt; f.kind = -1; }
@@ -694,7 +716,9 @@ namespace android_touch
         // On the arrows: how far from the middle between them. Anywhere else on the left: how far from where the thumb landed.
         if (steer)
         {
-            const bool arrows = std::abs(steer->start.x - padX) < 0.27f * padS && std::abs(steer->start.y - padY) < 0.20f * padS;
+            // Between the arrows and the screen's edge is the arrow too: a thumb that landed there did nothing until it slid (#600).
+            const float from = padX - 0.27f * padS, to = padX + 0.27f * padS, at = steer->start.x;
+            const bool arrows = (at > from || from < 0.10f * W) && (at < to || to > 0.90f * W) && std::abs(steer->start.y - padY) < 0.20f * padS;
 // An arrow is a full turn, like the d-pad; the drag is analog.
             if (analog)
             {
@@ -720,7 +744,7 @@ namespace android_touch
         if (race.rear || padDoes(padNow, aRear) || backward || (!aiming && t < race.rearUntil)) press(9); // look back
         for (Role r : {kSkill1, kSkill2})
             if (t < race.pulse[r]) press(r == kSkill1 ? 7 : 8);
-        if (rr_hud::place[rr_hud::ePause].off && IsKeyPressed(KEY_BACK)) race.pulse[kPause] = t + 0.12; // pause hidden: the back gesture pauses
+        if ((replay || rr_hud::place[rr_hud::ePause].off) && backKey()) race.pulse[kPause] = t + 0.12; // pause hidden: the back gesture pauses
         if (t < race.pulse[kPause]) mask |= 0x800;
         if (t < race.pulse[kReset]) press(6);
         if (t < race.pulse[kCamera]) press(11);
@@ -745,7 +769,7 @@ namespace android_touch
             if (helper.want && !helper.done) RUNTIME_LOG("[touch] stunt assist: the player took over" << std::endl);
             helper.done = true;
         }
-        else if (rr_gfx::get(rr_gfx::gStuntAssist) && !helper.done && !helper.want && g.airTime > 0.1f && g.height > 0.25f)
+        else if (live && rr_gfx::get(rr_gfx::gStuntAssist) && !helper.done && !helper.want && g.airTime > 0.1f && g.height > 0.25f)
         {
             static std::mt19937 dice{std::random_device{}()};
             const float room = g.airLeft - kSettle;
@@ -820,7 +844,8 @@ namespace android_touch
             if (flip) mask |= flip > 0 ? 0x1000u : 0x4000u;
         }
         rr_touch::nitroSlot = !padMode; // a gamepad has no Nitro button: picked-up Nitros stay in the game's slots
-        publish(mask, lx, ly, padStickJobs() ? 0.0f : padNow[bRY]); // jobs of its own: the right stick does only those
+        if (replay) { if (!over || !padMode) mask &= 0x800u | g.masks[11] | g.masks[9]; if (over && t < race.pulse[kGas]) press(3); lx = ly = 0; rr_touch::stunt = 0; } // the recorded pad drives: here only pause, camera, look back
+        publish(mask, lx, ly, replay || padStickJobs() ? 0.0f : padNow[bRY]); // jobs of its own: the right stick does only those
         if (onlyInput) { drop(); return; }
 
         float yaw = rr_touch::lookYaw, pitch = rr_touch::lookPitch;
@@ -848,13 +873,13 @@ namespace android_touch
 
         // ---- drawing
         fade = rr_hud::place[rr_hud::eEffects].a;
-        for (int i = 0; i < (rr_hud::place[rr_hud::eEffects].off ? 0 : g.works); ++i) // power-ups at work, newest to the left
+        for (int i = 0; i < (replay || rr_hud::place[rr_hud::eEffects].off ? 0 : g.works); ++i) // power-ups at work, newest to the left
         {
             const auto &at = rr_hud::place[rr_hud::eEffects]; const float size = rr_hud::kBase[rr_hud::eEffects].w * at.s * H, x = at.x * W - i * size * 1.1f;
             timer(x, at.y * H, size, g.work[i].left); show(skillPicture(g.work[i].kind), {}, x, at.y * H, size * 0.82f, 0, 255);
             if (g.work[i].count > 1) { char n[8]; std::snprintf(n, sizeof n, "%dx", g.work[i].count); word(n, x + size * 0.34f, at.y * H + size * 0.40f, size * 0.44f, Color{255, 220, 40, 255}); }
         }
-        if (const uint64_t list = rr_touch::kept.load(); !rr_hud::place[rr_hud::eKept].off && rr_touch::keptCount(list) > 0)
+        if (const uint64_t list = rr_touch::kept.load(); live && !rr_hud::place[rr_hud::eKept].off && rr_touch::keptCount(list) > 0)
         {
             fade = rr_hud::place[rr_hud::eKept].a; const int chosen = rr_touch::keptUse.load() - 1;
             for (int i = 0; i < rr_touch::keptCount(list); ++i)
@@ -868,7 +893,7 @@ namespace android_touch
         // PS2_SHOW_AI_INPUT=1 (rumble.cfg, filming only): the buttons light up with what the game's own AI drives (PS2_RUMBLE_DEV_AI).
         // After publish(): only the picture changes, not what reaches the game.
         static const bool showAi = [] { const char *v = std::getenv("PS2_SHOW_AI_INPUT"); return v && *v == '1'; }();
-        if (showAi && g.racing && peek<uint32_t>(0x1f22b8) - rr_touch::aiClock.load() < 240)
+        if (showAi && live && g.racing && peek<uint32_t>(0x1f22b8) - rr_touch::aiClock.load() < 240)
         {
             const int m = rr_touch::aiMode;
             lx = std::clamp(rr_touch::aiSteer.load(), -1.0f, 1.0f); if (std::abs(lx) < 0.12f) lx = 0;
@@ -900,7 +925,7 @@ namespace android_touch
         for (const auto &b : buttons)
         {
             if (!b.on || (padMode && b.role != kSkill1 && b.role != kSkill2 && b.role != kNitro)) continue; // a gamepad needs no buttons on the screen
-            fade = rr_hud::place[b.e].a;
+            fade = rr_hud::place[b.e].a * (replay ? std::clamp(float(replayShown - t) / 0.4f, 0.0f, 1.0f) : 1.0f);
             const float lit = down[b.role] ? 1.0f : 0.0f;
             float x = b.x, y = b.y;
             switch (b.role)
@@ -1300,6 +1325,7 @@ namespace android_touch
     {
         static const bool off = [] { const char *v = std::getenv("PS2_TOUCH"); return v && *v == '0'; }();
         if (off) return;
+        backNow = std::exchange(backDowns, 0) > 0; tapNow = std::exchange(tapDowns, 0) > 0;
         ram = memory; screen = whole = picture;
         if (const float w = picture.height * 4 / 3; w < picture.width - 1 && rr_gfx::get(rr_gfx::gScreen) != 4) { screen.x += (picture.width - w) / 2; screen.width = w; } // the flat menus sit in the middle
         W = float(GetScreenWidth()); H = float(GetScreenHeight());
@@ -1308,6 +1334,12 @@ namespace android_touch
         static int lastMode = -1;
         const Game g = look();
         saveTick(g); markTick();
+        {
+            const auto &s = rr_hud::place[rr_hud::eSteer]; const float x = s.x * W, half = 0.27f * s.s * H, tall = 0.20f * s.s * H;
+            const bool l = x - half < 0.10f * W, r = x + half > 0.90f * W;
+            if (g.racing && !g.paused && !padMode && !s.off && !replaying() && (l || r)) android_display::edge::keep(l ? 0 : int(x), std::max(0, int(s.y * H - tall)), l ? int(x) : int(W), std::min(int(H), int(s.y * H + tall)));
+            else android_display::edge::keep(0, 0, 0, 0);
+        }
         padTick(g); focusMove(); reportTick(g);
         if (frontPage != fpNone || reportPage || padPage || frontSettings || GetTouchPointCount() > 0 || padUsed) rr_touch::busy = rr_touch::now();
         const int mode = g.racing ? g.paused ? 2 : 1 : 0;
@@ -1329,7 +1361,8 @@ namespace android_touch
         if (mode != 1) rr_touch::stunt = 0;
         if (panelMoved && std::none_of(fingers.begin(), fingers.end(), [](const Finger &f) { return f.role == kPanel; })) { panelMoved = false; saveLayout(); }
         autoGraphics(); autoResolution(mode);
-        gyro::tick(mode == 1 && rr_gfx::get(rr_gfx::gGyro));
+        gyro::tick((mode == 1 || mode == 2) && rr_gfx::get(rr_gfx::gGyro));
+        gyro::settle(mode == 1 && g.clock < 3600, mode == 2, padMode);
         racingNow = false; inputsSeen = rr_lag::inputs;
         if (reportPage && (mode != 1 || GetTime() - reportSince > 1.5)) reportScreen();
         else if (gpuNote()) {}
@@ -1346,6 +1379,25 @@ namespace android_touch
             menuControls(false);
         }
         if (mode) rr_touch::front = 0;
+        if (mode == 1 && lookingBack() && GetTime() - race.rearAt < 3)
+        {
+            const char *note = rr_lang::indonesian() ? "Melihat ke belakang. Ketuk spion atau kamera untuk kembali." : "Looking back. Tap the mirror or the camera to return.";
+            const float size = 0.040f * H, wide = wordWidth(note, size) + 0.06f * H;
+            DrawRectangleRounded({W / 2 - wide / 2, 0.20f * H, wide, size * 1.8f}, 0.4f, 6, Color{4, 4, 16, 190});
+            say(note, W / 2, 0.20f * H + size * 0.9f, size, kYellow, true);
+        }
+        if (static double since = -10; mode == 1 && replaying()) // where the buttons went
+        {
+            if (since < 0) since = GetTime();
+            if (!padMode && GetTime() - since < 3 && GetTime() > replayShown)
+            {
+                const char *note = rr_lang::indonesian() ? "Ketuk layar untuk tombol jeda dan kamera." : "Tap the screen for the pause and camera buttons.";
+                const float size = 0.036f * H, wide = wordWidth(note, size) + 0.06f * H;
+                DrawRectangleRounded({W / 2 - wide / 2, 0.20f * H, wide, size * 1.8f}, 0.4f, 6, Color{4, 4, 16, 150});
+                say(note, W / 2, 0.20f * H + size * 0.9f, size, Color{255, 255, 255, 230}, true);
+            }
+        }
+        else if (mode != 2) since = -10;
         if (mode == 0 && GetTime() - autoNoteAt < 6) // above the result screen's buttons, on its own dark strip (they were under it)
         {
             const float size = 0.040f * H, wide = wordWidth(autoNote.c_str(), size) + 0.06f * H;

@@ -7,6 +7,9 @@
     struct Mark { bool cheat = false, outside = false; }; // see "marks" below
     static Mark playing;
     static void writeMark(const std::string &id, Mark m);
+    // The slot in play: what is played is saved by itself into it as well as into auto.sav, and the list shows the two as one.
+    // Empty: the game in play has no slot of its own, only the autosave. Kept in saves/current.txt.
+    static std::string currentId;
     static bool writeFile(const std::string &path, const void *data, size_t size)
     {
         const std::string fresh = path + ".new"; FILE *f = std::fopen(fresh.c_str(), "wb");
@@ -49,10 +52,20 @@
         if (unsigned char *png = ExportImageToMemory(lastShot, ".png", &size)) { writeFile(savePath(id, ".png"), png, size_t(size)); RL_FREE(png); }
     }
     static bool shotNew = false;
+    static bool keepState(const std::vector<uint8_t> &d) // the game in play, into the autosave and its slot
+    {
+        const auto put = [&](const std::string &id) {
+            if (const auto old = readFile(savePath(id, ".sav").c_str(), 1u << 16); old == d) return true;
+            if (!writeFile(savePath(id, ".sav"), d.data(), d.size())) { RUNTIME_ERROR("[save] cannot write " << id << ".sav" << std::endl); return false; }
+            writeMark(id, playing); return true;
+        };
+        const bool ok = put("auto");
+        return (currentId.empty() || put(currentId)) && ok;
+    }
     static void saveNow() // the game closes: what saveTick has not written yet
     {
         std::vector<uint8_t> d; { std::lock_guard lock(rr_save::mutex); d = rr_save::state; }
-        if (const auto old = readFile(savePath("auto", ".sav").c_str(), 1u << 16); rr_save::good(d) && old != d) { writeFile(savePath("auto", ".sav"), d.data(), d.size()); writeMark("auto", playing); }
+        if (rr_save::good(d)) keepState(d);
     }
     static void saveTick(const Game &g) // every picture
     {
@@ -64,11 +77,10 @@
         {
             written = v; next = GetTime() + 1;
             std::vector<uint8_t> d; { std::lock_guard lock(rr_save::mutex); d = rr_save::state; }
-            if (const auto old = readFile(savePath("auto", ".sav").c_str(), 1u << 16); rr_save::good(d) && old != d)
+            if (rr_save::good(d))
             {
-                if (!writeFile(savePath("auto", ".sav"), d.data(), d.size())) RUNTIME_ERROR("[save] cannot write auto.sav" << std::endl);
-                writeMark("auto", playing);
-                if (shotNew) { writeShot("auto"); shotNew = false; }
+                keepState(d);
+                if (shotNew) { writeShot("auto"); if (!currentId.empty()) writeShot(currentId); shotNew = false; }
             }
         }
     }
@@ -127,7 +139,7 @@
     }
     static void markTick() // every picture: a cheat used now marks the game in play
     {
-        if (rr_touch::cheatUsed && !playing.cheat) { playing.cheat = true; writeMark("auto", playing); }
+        if (rr_touch::cheatUsed && !playing.cheat) { playing.cheat = true; writeMark("auto", playing); if (!currentId.empty()) writeMark(currentId, playing); }
     }
     static void markTag(float right, float y, Mark m) // red tags, right-aligned at right
     {
@@ -143,8 +155,6 @@
     static bool saveOnly = false; // choosing where to save
     struct Slot { std::string id, when; std::vector<uint8_t> data; rr_save::Summary sum; time_t time = 0; Texture2D picture{}; Mark mark; };
     static std::vector<Slot> slots;
-    // The slot the game in play came from (loaded) or went to (saved): saves/current.txt. The autosave is always the game in play.
-    static std::string currentId;
     static void setCurrent(const std::string &id) { currentId = id; writeFile(savesDir() + "current.txt", id.data(), id.size()); }
     // Names: the player's name is the first of two 11-byte records at 2 (8 letters and a 0, as the game's name entry writes them);
     // the record tables (0x180-0x1900) and the championship results (0x1918 + 100 each) hold the name of whoever set them,
@@ -165,6 +175,7 @@
     }
     static int editWhat = 0; static std::string editText, editId; // 1 a save's name, 2 the player's name
     static int slotOpen = -1, slotSure = 0; static float slotScroll = 0; static std::string slotNote; static double slotNoteAt = -10;
+    static bool inPlay(const std::string &id) { return id == (currentId.empty() ? "auto" : currentId); }
     static void scanSaves()
     {
         for (auto &s : slots) if (s.picture.id) UnloadTexture(s.picture);
@@ -198,9 +209,10 @@
                 if (Image im = LoadImageFromMemory(".png", p.data(), int(p.size())); im.data) { s.picture = LoadTextureFromImage(im); UnloadImage(im); GenTextureMipmaps(&s.picture); SetTextureFilter(s.picture, TEXTURE_FILTER_TRILINEAR); }
             slots.push_back(std::move(s));
         }
-        { const auto c = readFile((savesDir() + "current.txt").c_str(), 256); currentId.assign(c.begin(), c.end()); }
-        if (saveOnly) std::erase_if(slots, [](const Slot &s) { return s.id == "auto" || s.id == "auto-before"; });
-        std::sort(slots.begin(), slots.end(), [](const Slot &a, const Slot &b) { if ((a.id == "auto") != (b.id == "auto")) return a.id == "auto"; return a.time > b.time; });
+        if (!currentId.empty() && !has(currentId + ".sav")) setCurrent("");
+        // The autosave and the slot in play are the same game: one card. Without a slot of its own the autosave is that card.
+        std::erase_if(slots, [](const Slot &s) { return (s.id == "auto" && (saveOnly || !currentId.empty())) || (s.id == "auto-before" && saveOnly); });
+        std::sort(slots.begin(), slots.end(), [](const Slot &a, const Slot &b) { if (inPlay(a.id) != inPlay(b.id)) return inPlay(a.id); return a.time > b.time; });
     }
     static std::string slotTitle(const std::string &id)
     {
@@ -234,12 +246,12 @@
     }
     static void note(const char *id, const char *en) { slotNote = indo() ? id : en; slotNoteAt = GetTime(); }
     static bool importing = false, newAsked = false; // the import list is up; New Slot asks: from the start, or a copy of the game in play
-    static void openSaves(bool saving = false) { saveOnly = saving; importing = newAsked = false; frontPage = fpSave; slotNoteAt = -10; slotScroll = 0; scanSaves(); press.armed = false; }
+    static void openSaves(bool saving = false) { saveOnly = saving; importing = newAsked = false; frontPage = fpSave; slotNoteAt = -10; slotScroll = 0; saveNow(); scanSaves(); press.armed = false; }
     static std::vector<uint8_t> nowState() { std::lock_guard lock(rr_save::mutex); return rr_save::state; }
     static std::string playerOf(const Slot &s) { return s.sum.name.empty() ? (indo() ? "Pemain 1" : "Player 1") : s.sum.name; }
     static bool putSave(const std::string &id)
     {
-        const auto d = nowState();
+        const auto d = nowState(); saveNow(); // the slot played until now keeps all of it
         if (!rr_save::good(d) || !writeFile(savePath(id, ".sav"), d.data(), d.size())) { note("Gagal menyimpan.", "Could not save."); return false; }
         setCurrent(id); writeMark(id, playing);
         if (lastShot.data) writeShot(id); else copyFile(savePath("auto", ".png"), savePath(id, ".png"));
@@ -248,8 +260,10 @@
     }
     static void nameEditor(const Slot &s);
     static std::string freeSlot() { int n = 1; while (FileExists(savePath("slot-" + std::to_string(n), ".sav").c_str())) ++n; return "slot-" + std::to_string(n); }
-    static void keepBackup() // the game in play, before another one takes its place
+    static void keepBackup() // the game in play, before another one takes its place: a slot has it already, one without goes to the backup
     {
+        saveNow();
+        if (!currentId.empty()) return;
         copyFile(savePath("auto", ".sav"), savePath("auto-before", ".sav")); copyFile(savePath("auto", ".png"), savePath("auto-before", ".png")); copyFile(savePath("auto", ".mark"), savePath("auto-before", ".mark"));
     }
     static void startFresh() // a new slot with the game's own new data, and that is the game in play from now on
@@ -258,12 +272,11 @@
         if (!rr_save::good(d)) { note("Gagal membuat data baru.", "Could not make new data."); return; }
         if (rr_save::good(now)) { std::copy_n(now.begin() + 0x1900, 14, d.begin() + 0x1900); const uint32_t sum = rr_save::sum(d.data()); std::memcpy(d.data() + 0x2540, &sum, 4); } // the sound settings stay
         const std::string id = freeSlot();
-        saveNow();
         if (!writeFile(savePath(id, ".sav"), d.data(), d.size())) { note("Gagal menyimpan.", "Could not save."); return; }
         keepBackup(); std::remove(savePath("auto", ".png").c_str()); writeFile(savePath("auto", ".sav"), d.data(), d.size()); // shown right away
         if (lastShot.data) { UnloadImage(lastShot); lastShot = {}; }
         shotNew = false; setCurrent(id); playing = {}; rr_touch::cheatUsed = false; writeMark(id, playing); writeMark("auto", playing);
-        { std::lock_guard lock(rr_save::mutex); rr_save::load = std::move(d); }
+        { std::lock_guard lock(rr_save::mutex); rr_save::state = d; rr_save::load = std::move(d); }
         RUNTIME_LOG("[save] new data in " << id << std::endl);
         note("Data baru dimulai.", "New data started.");
     }
@@ -274,9 +287,10 @@
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 170}); DrawRectangleRec(box, Color{6, 6, 22, 240}); silver(box);
         say(indo() ? "Slot Baru" : "New Slot", W / 2, box.y + 0.080f * H, 0.060f * H, kYellow, true);
         say(indo() ? "Mulai Baru: data kosong, dari nol." : "Start Fresh: empty data, from the beginning.", W / 2, box.y + 0.165f * H, 0.042f * H, WHITE, true);
-        say(indo() ? "Progres sekarang masuk ke Cadangan Otomatis." : "The game in play goes to Autosave Backup.", W / 2, box.y + 0.225f * H, 0.042f * H, kText, true);
+        const std::string old = currentId.empty() ? (indo() ? "Progres sekarang masuk ke Cadangan Otomatis." : "The game in play goes to Autosave Backup.") : (indo() ? "Progres sekarang tetap ada di " : "The game in play stays in ") + slotTitle(currentId) + ".";
+        say(old.c_str(), W / 2, box.y + 0.225f * H, 0.042f * H, kText, true);
         const float w = 0.42f * H, g = 0.035f * H, y = box.y + high - 0.150f * H, x = W / 2 - w * 1.5f - g;
-        if (pill({x, y, w, 0.10f * H}, indo() ? "Batal" : "Cancel", false) || padBack() || IsKeyPressed(KEY_BACK)) { newAsked = false; press.armed = false; return; }
+        if (pill({x, y, w, 0.10f * H}, indo() ? "Batal" : "Cancel", false) || padBack() || backKey()) { newAsked = false; press.armed = false; return; }
         if (pill({x + w + g, y, w, 0.10f * H}, indo() ? "Salin Progres" : "Copy Progress", false)) { putSave(freeSlot()); scanSaves(); newAsked = false; press.armed = false; return; }
         if (pill({x + (w + g) * 2, y, w, 0.10f * H}, indo() ? "Mulai Baru" : "Start Fresh", true)) { startFresh(); scanSaves(); newAsked = false; press.armed = false; }
     }
@@ -423,7 +437,7 @@
             say(car.c_str(), x + 0.04f * H, y, 0.040f * H, got ? WHITE : Color{140, 146, 160, 255});
             say(got ? (indo() ? "sudah" : "found") : (indo() ? "belum" : "not yet"), x + 0.58f * H, y, 0.032f * H, got ? kYellow : Color{140, 146, 160, 255}, true);
         }
-        if (pill({W / 2 - 0.18f * H, box.y + box.height - 0.12f * H, 0.36f * H, 0.085f * H}, "Back", true) || padBack() || IsKeyPressed(KEY_BACK)) { editWhat = 0; press.armed = false; }
+        if (pill({W / 2 - 0.18f * H, box.y + box.height - 0.12f * H, 0.36f * H, 0.085f * H}, "Back", true) || padBack() || backKey()) { editWhat = 0; press.armed = false; }
     }
     static void saveMenu()
     {
@@ -460,16 +474,16 @@
                 const Slot &s = slots[size_t(i - 1)]; const float x = r.x + 0.025f * H, y = r.y + ph; char t[80];
                 slotPicture(s, {r.x, r.y, cw, ph});
                 std::snprintf(t, sizeof t, "%d%%", s.sum.percent); const float pw = wordWidth(t, 0.046f * H);
-                sayFit(slotTitle(s.id), x, y + 0.033f * H, 0.044f * H, cw - 0.05f * H - pw - 0.03f * H, on || s.id == "auto" ? kYellow : WHITE);
+                sayFit(slotTitle(s.id), x, y + 0.033f * H, 0.044f * H, cw - 0.05f * H - pw - 0.03f * H, on || inPlay(s.id) ? kYellow : WHITE);
                 say(t, r.x + cw - 0.025f * H - pw, y + 0.033f * H, 0.046f * H, kYellow);
-                if (s.id == currentId) inUse(r.x + 0.015f * H, r.y + 0.015f * H);
+                if (inPlay(s.id)) inUse(r.x + 0.015f * H, r.y + 0.015f * H);
                 markTag(r.x + cw - 0.015f * H, r.y + 0.015f * H, s.mark);
                 bar({x, y + 0.063f * H, cw - 0.05f * H, 0.010f * H}, s.sum.percent);
                 std::snprintf(t, sizeof t, "%s   %s %d/13   %s %d/%d", playerOf(s).c_str(), indo() ? "Piala" : "Cups", s.sum.cups, indo() ? "Telur" : "Eggs", s.sum.eggs, rr_save::kEggs);
                 sayFit(t, x, y + 0.098f * H, 0.036f * H, cw - 0.05f * H, kText);
-                say(s.when.c_str(), x, y + 0.138f * H, 0.034f * H, Color{170, 175, 230, 255});
+                sayFit(inPlay(s.id) && s.id != "auto" ? s.when + (indo() ? "   Otomatis" : "   Autosave") : s.when, x, y + 0.138f * H, 0.034f * H, cw - 0.05f * H, Color{170, 175, 230, 255});
             }
-            const bool used = i > 0 && slots[size_t(i - 1)].id == currentId;
+            const bool used = i > 0 && inPlay(slots[size_t(i - 1)].id);
             DrawRectangleLinesEx(r, on || used ? 4 : 2, on || used ? kYellow : Color{170, 178, 190, 220});
             if (slotOpen < 0 && !newAsked && !slid && clicked(r) && (padMode || (press.now.y > top && press.now.y < H - 0.15f * H))) pickedCard = i;
         }
@@ -485,7 +499,7 @@
         if (pickedCard > 0) { slotOpen = pickedCard - 1; slotSure = 0; press.armed = false; return; }
         if (slotOpen < 0)
         {
-            say(saveOnly ? (indo() ? "Pilih slot baru, atau slot lama untuk ditimpa." : "Choose a new slot, or an old one to overwrite.") : indo() ? "Progres tersimpan otomatis." : "Your progress is saved by itself.", W / 2, H - 0.095f * H, 0.040f * H, Color{200, 200, 220, 255}, true);
+            say(saveOnly ? (indo() ? "Pilih slot baru, atau slot lama untuk ditimpa." : "Choose a new slot, or an old one to overwrite.") : indo() ? "Progres tersimpan otomatis ke slot yang dipakai." : "Your progress is saved by itself into the slot in use.", W / 2, H - 0.095f * H, 0.040f * H, Color{200, 200, 220, 255}, true);
             if (!saveOnly && pill({W - 0.07f * H - 0.42f * H, H - 0.135f * H, 0.42f * H, 0.080f * H}, indo() ? "Impor Save" : "Import Save", false)) { openImport(); return; }
             if (backKnob()) { frontPage = fpNone; press.armed = false; }
             return;
@@ -500,7 +514,7 @@
         const Rectangle pic{box.x + 0.05f * H, box.y + 0.06f * H, 0.80f * H, 0.80f * H * 0.45f}; slotPicture(s, pic); DrawRectangleLinesEx(pic, 2, Color{170, 178, 190, 220});
         const float x = pic.x + pic.width + 0.05f * H, vx = x + 0.22f * H, room = box.x + box.width - 0.05f * H - vx; float y = pic.y + 0.10f * H; char t[96];
         const auto row = [&](const char *a, const std::string &v) { say(a, x, y, 0.040f * H, Color{170, 175, 230, 255}); sayFit(v, vx, y, 0.040f * H, room, WHITE); y += 0.052f * H; };
-        const bool mine = s.id != "auto" && s.id != "auto-before";
+        const bool used = inPlay(s.id), mine = s.id != "auto" && s.id != "auto-before", other = mine && !used; // the one in play is neither loaded, overwritten nor deleted
         sayFit(slotTitle(s.id), x, pic.y + 0.03f * H, 0.056f * H, box.x + box.width - 0.05f * H - x, kYellow);
         row(indo() ? "Pemain" : "Player", playerOf(s));
         std::snprintf(t, sizeof t, "%d/13 (%d %s)", s.sum.cups, s.sum.gold, indo() ? "emas" : "gold"); row(indo() ? "Piala" : "Cups", t);
@@ -508,7 +522,7 @@
         std::snprintf(t, sizeof t, "%d/15", std::min(s.sum.tracks, 15)); row(indo() ? "Trek" : "Tracks", t);
         std::snprintf(t, sizeof t, "%d/%d", s.sum.eggs, rr_save::kEggs); row(indo() ? "Telur" : "Eggs", t);
         row(indo() ? "Tanggal" : "Date", s.when);
-        if (s.id == currentId) inUse(pic.x + 0.015f * H, pic.y + 0.015f * H);
+        if (used) inUse(pic.x + 0.015f * H, pic.y + 0.015f * H);
         markTag(pic.x + pic.width - 0.015f * H, pic.y + 0.015f * H, s.mark);
         const float careerY = pic.y + pic.height + 0.060f * H;
         std::snprintf(t, sizeof t, "%s %d%%", indo() ? "Karier" : "Career", s.sum.percent); say(t, pic.x, careerY, 0.048f * H, kYellow);
@@ -520,31 +534,33 @@
             if (small(indo() ? "Ganti Nama Pemain" : "Rename Player")) { editWhat = 2; editId = s.id; editText = s.sum.name; ime::show(editText); press.armed = false; }
             if (small(indo() ? "Lihat Telur" : "See Eggs")) { editWhat = 3; press.armed = false; }
         }
-        const int n = saveOnly ? 3 : mine ? 4 : 2; const float bw = 0.36f * H, bg = 0.045f * H, by = box.y + box.height - 0.135f * H; float bx = W / 2 - (bw * n + bg * (n - 1)) / 2;
+        const int n = 1 + (other ? 2 : 0) + (saveOnly && used) + (!saveOnly && !used); const float bw = 0.36f * H, bg = 0.045f * H, by = box.y + box.height - 0.135f * H; float bx = W / 2 - (bw * n + bg * (n - 1)) / 2;
         const auto button = [&](const char *label, bool bright) { const Rectangle r{bx, by, bw, 0.090f * H}; bx += bw + bg; return pill(r, label, bright); };
-        if (button("Back", false) || padBack() || IsKeyPressed(KEY_BACK)) { slotOpen = -1; press.armed = false; return; }
-        if (mine && button(slotSure == 1 ? (indo() ? "Yakin hapus?" : "Really?") : indo() ? "Hapus" : "Delete", slotSure == 1))
+        if (button("Back", false) || padBack() || backKey()) { slotOpen = -1; press.armed = false; return; }
+        if (other && button(slotSure == 1 ? (indo() ? "Yakin hapus?" : "Really?") : indo() ? "Hapus" : "Delete", slotSure == 1))
         {
             if (slotSure != 1) slotSure = 1;
             else { std::remove(savePath(s.id, ".sav").c_str()); std::remove(savePath(s.id, ".png").c_str()); std::remove(savePath(s.id, ".mark").c_str()); note("Dihapus.", "Deleted."); scanSaves(); return; }
         }
-        if (mine && button(slotSure == 2 ? (indo() ? "Yakin timpa?" : "Really?") : indo() ? "Timpa" : "Overwrite", saveOnly || slotSure == 2))
+        if (saveOnly && used && button(indo() ? "Simpan" : "Save", true)) { putSave(s.id); scanSaves(); return; }
+        if (other && button(slotSure == 2 ? (indo() ? "Yakin timpa?" : "Really?") : indo() ? "Timpa" : "Overwrite", saveOnly || slotSure == 2))
         {
             if (slotSure != 2) slotSure = 2;
             else { putSave(s.id); scanSaves(); return; }
         }
-        if (!saveOnly && button(indo() ? "Muat" : "Load", true))
+        if (!saveOnly && !used && button(indo() ? "Muat" : "Load", true))
         {
-            if (s.id != "auto") // what was being played stays available
-            {
-                if (s.id != "auto-before") keepBackup();
-                copyFile(savePath(s.id, ".png"), savePath("auto", ".png"));
-            }
+            // What was being played stays available: in its slot, or as the backup (which may be the one loaded now: its picture first).
+            copyFile(savePath(s.id, ".png"), savePath("auto-next", ".png"));
+            if (!mine && !currentId.empty()) for (const char *end : {".sav", ".png", ".mark"}) std::remove(savePath(s.id, end).c_str()); // the backup is the game in play now
+            keepBackup();
+            std::remove(savePath("auto", ".png").c_str()); std::rename(savePath("auto-next", ".png").c_str(), savePath("auto", ".png").c_str());
             if (lastShot.data) { UnloadImage(lastShot); lastShot = {}; }
-            shotNew = false; if (s.id != "auto") setCurrent(s.id);
-            { std::lock_guard lock(rr_save::mutex); rr_save::load = s.data; }
-            playing = s.mark; rr_touch::cheatUsed = false; writeMark("auto", playing); // the cheats still on mark it again in the next race
-            note("Berhasil dimuat.", "Loaded."); slotOpen = -1; press.armed = false;
+            shotNew = false; playing = s.mark; rr_touch::cheatUsed = false; writeMark("auto", playing); // the cheats still on mark it again in the next race
+            { std::lock_guard lock(rr_save::mutex); rr_save::load = rr_save::state = s.data; }
+            writeFile(savePath("auto", ".sav"), s.data.data(), s.data.size());
+            setCurrent(mine ? s.id : "");
+            note("Berhasil dimuat.", "Loaded."); scanSaves(); press.armed = false; return;
         }
     }
     // Typing a new name with the phone's keyboard (it covers the lower half, so everything sits at the top).
@@ -566,7 +582,7 @@
         if (clicked(field)) ime::show(editText);
         std::string name = editText; while (!name.empty() && name.back() == ' ') name.pop_back(); while (!name.empty() && name.front() == ' ') name.erase(name.begin());
         const float bw = 0.36f * H, bh = 0.085f * H;
-        const bool leave = pill({0.04f * H, 0.02f * H, bw, bh}, indo() ? "Batal" : "Cancel", false) || padBack() || IsKeyPressed(KEY_BACK);
+        const bool leave = pill({0.04f * H, 0.02f * H, bw, bh}, indo() ? "Batal" : "Cancel", false) || padBack() || backKey();
         const bool ok = pill({W - 0.04f * H - bw, 0.02f * H, bw, bh}, indo() ? "Simpan" : "Save", !name.empty());
         if (ok && !name.empty())
         {
@@ -583,13 +599,13 @@
             }
             else
             {
-                // The autosave is the game in play: its name goes into the game too, and from there into every save after.
-                std::vector<uint8_t> d = s.id == "auto" ? nowState() : s.data;
+                // The game in play: its name goes into the game too, and from there into every save after.
+                std::vector<uint8_t> d = inPlay(s.id) ? nowState() : s.data;
                 if (rr_save::good(d))
                 {
                     renamePlayer(d, name);
-                    if (s.id == "auto") { std::lock_guard lock(rr_save::mutex); rr_save::load = d; }
-                    writeFile(savePath(s.id, ".sav"), d.data(), d.size());
+                    if (inPlay(s.id)) { { std::lock_guard lock(rr_save::mutex); rr_save::load = rr_save::state = d; } keepState(d); }
+                    else writeFile(savePath(s.id, ".sav"), d.data(), d.size());
                     note("Nama pemain diganti.", "Player renamed.");
                 }
             }
@@ -601,10 +617,41 @@
             scanSaves(); for (size_t i = 0; i < slots.size(); ++i) if (slots[i].id == keep) slotOpen = int(i);
         }
     }
+    static bool covers(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b) // all that b has opened and won, a has too
+    {
+        if (!std::equal(a.begin() + 2, a.begin() + 13, b.begin() + 2)) return false; // another player
+        for (int i = 0; i < 36 * 3 + 16; ++i) if (b[0x1a + i] == 1 && a[0x1a + i] != 1) return false;
+        for (int c = 0; c < 13; ++c)
+        {
+            const size_t at = 0x1910 + size_t(c) * 100; uint32_t ta, tb; std::memcpy(&ta, &a[at + 4], 4); std::memcpy(&tb, &b[at + 4], 4);
+            if (tb && (!ta || int8_t(a[at]) > int8_t(b[at]))) return false;
+        }
+        return true;
+    }
     static void startSaves()
     {
         mkdir(savesDir().c_str(), 0770);
         auto d = readFile(savePath("auto", ".sav").c_str(), 1u << 16);
+        // Until 1.0.4 the slot marked in use kept what it had when it was saved or loaded. The autosave goes on into it now; what the
+        // slot has and the autosave lacks (or a file put there by hand) is first kept as a save of its own.
+        {
+            const auto c = readFile((savesDir() + "current.txt").c_str(), 256); currentId.assign(c.begin(), c.end());
+            const auto slot = currentId.empty() ? std::vector<uint8_t>{} : readFile(savePath(currentId, ".sav").c_str(), 1u << 16);
+            if (currentId == "auto" || currentId == "auto-before" || !rr_save::good(slot)) { if (!currentId.empty()) setCurrent(""); }
+            else if (!rr_save::good(d)) { d = slot; writeMark("auto", readMark(currentId)); }
+            else if (slot != d)
+            {
+                const Mark now = readMark("auto"), had = readMark(currentId);
+                if (!covers(d, slot) || (now.cheat && !had.cheat) || had.outside != now.outside)
+                {
+                    std::string base = currentId.rfind("slot-", 0) == 0 ? "Slot " + currentId.substr(5) : currentId, id = base += rr_lang::indonesian() ? " lama" : " old";
+                    for (int n = 2; FileExists(savePath(id, ".sav").c_str()); ++n) id = base + " " + std::to_string(n);
+                    for (const char *end : {".sav", ".png", ".mark"}) copyFile(savePath(currentId, end), savePath(id, end));
+                    RUNTIME_LOG("[save] " << currentId << " differed from the autosave: kept as " << id << std::endl);
+                }
+                writeFile(savePath(currentId, ".sav"), d.data(), d.size()); writeMark(currentId, now); copyFile(savePath("auto", ".png"), savePath(currentId, ".png"));
+            }
+        }
         if (rr_save::good(d)) { std::lock_guard lock(rr_save::mutex); rr_save::load = std::move(d); }
         playing = readMark("auto");
         rr_save::boot = true;

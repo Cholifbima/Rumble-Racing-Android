@@ -54,9 +54,9 @@ namespace ps2recomp
                 return fmt::format("ctx->f[{}] = FPU_MUL_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_DIV:
                 return fmt::format("if (ctx->f[{}] == 0.0f) {{ ctx->fcr31 |= 0x100000; /* DZ flag */ "
-                                   "ctx->f[{}] = copysignf(INFINITY, ctx->f[{}] * 0.0f); }} "
+                                   "ctx->f[{}] = PS2_DIV0_S(ctx->f[{}], ctx->f[{}]); }} "
                                    "else ctx->f[{}] = ctx->f[{}] / ctx->f[{}];",
-                                   ft, fd, fs, fd, fs, ft);
+                                   ft, fd, fs, ft, fd, fs, ft);
             case COP1_S_SQRT:
                 // The EE SQRT.S source is FT (bits 20:16), unlike the FS
                 // source used by standard MIPS unary FP instructions.

@@ -32,6 +32,21 @@ bool writable(int slot)
     for (const auto &q : g_queue) if (q.first.slot == slot) return false;
     return slot != g_current.slot && slot != g_before;
 }
+bool look()
+{
+    std::lock_guard lock(g_mutex);
+    if (g_queue.empty() || !g_done) return false;
+    const uint64_t done = g_done(); const int64_t now = rr_lag::now();
+    for (auto &q : g_queue)
+    {
+        if (q.second > done || q.first.ready) continue;
+        q.first.ready = now;
+        static rr_lag::Usual usual; const int64_t took = now - q.first.vsync;
+        if (q.first.vsync && took > 0 && took < 45000000) rr_lag::needed = usual.add(took) + 1500000;
+    }
+    return g_queue.front().second <= done;
+}
+bool expected() { std::lock_guard lock(g_mutex); return !g_queue.empty(); }
 bool latest(Frame &f)
 {
     std::lock_guard lock(g_mutex);

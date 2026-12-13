@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.5
+
+- **Freezes after many power-ups in a row**: two causes found and fixed, one in how our own additions (cheats, power-up list, aiming) were interrupted, one in number handling the PS2 does differently. Found with power-ups fired all the time on PC; the same marks are in reports #458, #464, #465, #487, #488 and #640
+- **Super speed (cheat) no longer carries the car through walls** and out of the track (#648, perhaps #612). Thrown around at random on PC, the game had to put the car back 37 times in 32 races before, 0 times in 26 races now
+- **The car answers your thumb sooner**: touch to screen 99 to 115 ms before, 76 to 78 ms now at 60 FPS; with the heaviest graphics settings 165 to 196 ms before, 78 to 91 ms now. Gamepads take the same way
+- **Films and the menu background are smooth on slow or hot phones** (#615, #647): about 15 film pictures a second before, 30 now, on our phone held to its two small cores
+- **PowerVR GE8320**: a late graphics chip is no longer taken for a stopped one, which left cars and roads see-through (#526, #596, #644). Black opening films on some of them (#473, #559) should show now. Not confirmed yet on such a phone
+- **Replays show only the game's own HUD** (asked in #675): tap the screen for the pause and camera buttons, Back pauses
+- **The autosave and the slot you play are one card now.** What an older slot held is kept beside it as a copy
+- The picture no longer stops for good when Android remakes the window, after a change of language or font size (#586, #587, #594)
+- Gyro: straight ahead is how you hold the phone during the countdown (#499)
+- Looking back with the mirror button: a note says how to return, and the camera button does it too (#634)
+- The menus fill wide screens on phones with little memory too (#616, #617)
+- Car and cup codes: the digits 0 and 1 count as O and I (#597)
+- First start in English unless the phone is set to Indonesian or Malay (#483)
+- The left arrow also works right at the edge of the screen (#600)
+- A check that could stop the picture for two seconds with a gamepad moved out of the way (#560, not confirmed by the player yet)
+- Very quick taps in the menus, and a quick press of the phone's Back, are no longer missed
+- Fewer false freeze reports (#645, #646)
+
+Tested on the development phone (moto g57 power): races with over a thousand power-ups, all cheats on Car Go, touch delay before and after, films on two small cores, replays, the save cards, remaking the window. With the heaviest graphics settings a single picture comes late now and then (11 to 19 of 3,240; 1 to 5 before), the price of the shorter delay. Not tested: a real PowerVR phone, a real gamepad, and the gyro by hand. Still open: races on PowerVR GE8320 phones run at about 15 to 30 pictures a second (#681), and uneven pictures on one Adreno 710 phone that we could not reproduce (#638).
+
 ## 1.0.4
 
 - **Much less memory, same graphics.** On the development phone a race went from 437 to 454 MB down to 284 to 311 MB (the game's own counter: 506 to 303 MB), and the processor from 29% to 17%. Most of it counts for phones that had lost the fast way of showing pictures (below), as ours had; the others save about 40 MB

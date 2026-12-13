@@ -97,6 +97,37 @@
         if (!attached) vm->DetachCurrentThread();
         return there;
     }
+    // Android can take 2 seconds to answer that (#560, vivo I2219 with a GameSir X5 Lite: the picture stood still for 2 of every
+    // 3 seconds), so it is asked on a thread of its own, and a pad is gone only when two answers in a row say so.
+    static std::mutex askLock; static std::vector<int> askIds, askGone;
+    static void padAsk() // every picture; forgets the pads that were unplugged
+    {
+        static bool started = false;
+        if (pads.empty()) return;
+        {
+            std::lock_guard<std::mutex> hold(askLock);
+            std::erase_if(pads, [](const Pad &p) { return std::find(askGone.begin(), askGone.end(), p.id) != askGone.end(); });
+            askGone.clear(); askIds.clear(); for (const auto &p : pads) askIds.push_back(p.id);
+        }
+        if (started) return;
+        started = true;
+        std::thread([] {
+            JNIEnv *env = nullptr; GetAndroidApp()->activity->vm->AttachCurrentThread(&env, nullptr); // stays: padThere then need not
+            for (std::map<int, int> missed;;)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                std::vector<int> ids; { std::lock_guard<std::mutex> hold(askLock); ids = askIds; }
+                for (int id : ids)
+                {
+                    const auto from = std::chrono::steady_clock::now(); const bool there = padThere(GetAndroidApp(), id);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+                    if (static int told = 0; ms > 100 && told < 5) { ++told; RUNTIME_LOG("[pad] Android took " << ms << " ms to say whether a pad is there" << std::endl); }
+                    if (there) missed.erase(id);
+                    else if (++missed[id] >= 2) { missed.erase(id); std::lock_guard<std::mutex> hold(askLock); askGone.push_back(id); }
+                }
+            }
+        }).detach();
+    }
     static Pad &padFind(android_app *app, int id)
     {
         for (auto &p : pads) if (p.id == id) return p;
@@ -151,8 +182,14 @@
             }
             return 1;
         }
+        if (type == AINPUT_EVENT_TYPE_MOTION && from(AINPUT_SOURCE_TOUCHSCREEN) && (AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK) == AMOTION_EVENT_ACTION_DOWN)
+        {
+            const int wide = app && app->window ? ANativeWindow_getWidth(app->window) : 0, high = wide ? ANativeWindow_getHeight(app->window) : 0;
+            ++tapDowns; tapAt = {AMotionEvent_getX(e, 0) * (wide ? GetScreenWidth() / float(wide) : 1), AMotionEvent_getY(e, 0) * (high ? GetScreenHeight() / float(high) : 1)};
+        }
         if (type == AINPUT_EVENT_TYPE_KEY)
         {
+            if (AKeyEvent_getKeyCode(e) == AKEYCODE_BACK && AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(e) == 0) ++backDowns;
             const int code = AKeyEvent_getKeyCode(e); const bool named = (code >= 96 && code <= 110) || (code >= 188 && code <= 203);
             const bool system = code == AKEYCODE_HOME || code == AKEYCODE_POWER || code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE || code <= 0 || code >= 400;
             if (!system && (named || from(AINPUT_SOURCE_GAMEPAD) || from(AINPUT_SOURCE_JOYSTICK) || (from(AINPUT_SOURCE_DPAD) && code >= 19 && code <= 23)))
@@ -178,7 +215,12 @@
         static bool window = true; // the hook comes after InitWindow
         if (what == APP_CMD_INIT_WINDOW) window = app->window != nullptr;
         if (what == APP_CMD_TERM_WINDOW) window = false;
-        if (!old && appNext && what != APP_CMD_DESTROY) appNext(app, window && !rr_touch::away ? APP_CMD_GAINED_FOCUS : APP_CMD_LOST_FOCUS);
+        if (rr_touch::windowless.exchange(!window) && window) rr_touch::backAt = rr_touch::now(); // nothing to draw on is no freeze either (#645)
+        // Android takes this window for good (it makes a new one after a change of language, font size, theme): raylib, told the app
+        // was left, waited in PollInputEvents for a command that never came, and Android's thread for the game to end: a still
+        // picture and "not responding" (#586/#587). Told that it is in front, it returns and the loop in PS2Runtime::run ends.
+        if (what == APP_CMD_DESTROY) { if (appNext) appNext(app, APP_CMD_GAINED_FOCUS); return; }
+        if (!old && appNext) appNext(app, window && !rr_touch::away ? APP_CMD_GAINED_FOCUS : APP_CMD_LOST_FOCUS);
     }
     static void appEvent(android_app *app, int32_t what)
     {
@@ -189,14 +231,19 @@
             rr_touch::backAt = rr_touch::now(); rr_touch::away = false; if (IsAudioDeviceReady()) SetMasterVolume(1); }
         if (what == APP_CMD_LOST_FOCUS) rr_touch::covered = true;
         if (what == APP_CMD_GAINED_FOCUS) { rr_touch::backAt = rr_touch::now(); rr_touch::covered = false; }
-        if (what == APP_CMD_DESTROY) rr_touch::away = rr_touch::covered = false;
+        if (what == APP_CMD_DESTROY) { rr_touch::backAt = rr_touch::now(); rr_touch::away = rr_touch::covered = false; } // backAt: the time away is no freeze (#646)
+        if (what == APP_CMD_DESTROY) RUNTIME_LOG("[app] Android ends this window" << std::endl);
         if (appNext) appNext(app, what);
         drawWhileSeen(app, what);
     }
     static void hookApp() // right after InitWindow
     {
         android_app *app = GetAndroidApp(); if (!app || appNext || !app->onAppCmd) return;
-        appNext = app->onAppCmd; app->onAppCmd = appEvent; drawWhileSeen(app, -1);
+        appNext = app->onAppCmd; app->onAppCmd = appEvent;
+        // Left while the window was still opening (the first half second): that command came before this hook, so the game and its
+        // sound ran on behind the home screen and the still picture was reported as a freeze (#645).
+        if (app->activityState == APP_CMD_PAUSE || app->activityState == APP_CMD_STOP) { rr_touch::away = true; leftAt = rr_touch::now(); RUNTIME_LOG("[app] left while it opened" << std::endl); }
+        drawWhileSeen(app, app->window ? -1 : int(APP_CMD_TERM_WINDOW));
     }
     static float padStick(float v) { const float a = std::abs(v); return a < 0.14f ? 0.0f : std::copysign(std::min((a - 0.14f) / 0.82f, 1.0f), v); }
     static void padRead(const Pad &p, float *v)
@@ -231,7 +278,7 @@
         for (size_t i = 0; i < pads.size(); ++i) if (!two || i != second2) padRead(pads[i], padNow);
         if (static bool told = false; two != told) { told = two; RUNTIME_LOG("[pad] two players: " << (two ? "pad " + std::to_string(second2) + " is player 2" : std::string("off")) << " (" << pads.size() << " pads, racing " << g.racing << ")" << std::endl); }
         for (auto &p : pads) std::fill(std::begin(p.brief), std::end(p.brief), false);
-        if (static double next = 0; GetTime() > next && !padWizard) { next = GetTime() + 1; std::erase_if(pads, [](const Pad &p) { return !padThere(GetAndroidApp(), p.id); }); }
+        if (!padWizard) padAsk();
         uint64_t second = rr_touch::kIdle;
         if (two && !g.racing)
         {

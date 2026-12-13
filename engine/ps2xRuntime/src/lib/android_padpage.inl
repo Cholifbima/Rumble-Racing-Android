@@ -122,7 +122,7 @@
         say(t, W / 2, box.y + 0.055f * H, 0.052f * H, kYellow, true);
         std::snprintf(t, sizeof t, "%d / %d", wizardStep + 1, int(bAll)); say(t, W / 2, box.y + 0.110f * H, 0.038f * H, kText, true);
         if (pill({W / 2 - 0.40f * H, box.y + 0.145f * H, 0.36f * H, 0.075f * H}, indo() ? "Lewati" : "Skip", false)) next();
-        if (pill({W / 2 + 0.04f * H, box.y + 0.145f * H, 0.36f * H, 0.075f * H}, indo() ? "Batal" : "Cancel", false) || IsKeyPressed(KEY_BACK)) finish(false);
+        if (pill({W / 2 + 0.04f * H, box.y + 0.145f * H, 0.36f * H, 0.075f * H}, indo() ? "Batal" : "Cancel", false) || backKey()) finish(false);
         (void)look;
     }
     static void padScreen()
@@ -172,7 +172,7 @@
             const float w = 0.34f * H, h = 0.072f * H, y = 0.893f * H, gap = 0.04f * H; float x = W / 2 - (w * 4 + gap * 3) / 2;
             const auto key = [&](const char *t) { const Rectangle r{x, y, w, h}; x += w + gap; return pill(r, t, false); };
             static constexpr const char *looks[4] = {"Auto", "Xbox", "PlayStation", "Nintendo"}; char t[40]; std::snprintf(t, sizeof t, indo() ? "Tipe: %s" : "Type: %s", looks[padStyle]);
-            const bool leave = key("Back") || padBack() || IsKeyPressed(KEY_BACK);
+            const bool leave = key("Back") || padBack() || backKey();
             if (key(t)) { padStyle = (padStyle + 1) % 4; padSave(); }
             if (key(indo() ? "Kalibrasi" : "Calibrate") && !pads.empty())
             {
@@ -193,7 +193,7 @@
             const float rowH = 0.095f * H; const Rectangle box{W / 2 - 0.62f * H, 0.16f * H, 1.24f * H, 0.125f * H + rowH * sWays + 0.03f * H};
             DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 140}); DrawRectangleRec(box, Color{6, 6, 22, 250}); silver(box);
             say(indo() ? "Stik kanan" : "Right stick", W / 2, box.y + 0.058f * H, 0.056f * H, kYellow, true);
-            bool done = padBack() || IsKeyPressed(KEY_BACK);
+            bool done = padBack() || backKey();
             if (!done && press.released && press.armed && !CheckCollisionPointRec(press.start, box) && !CheckCollisionPointRec(press.now, box)) done = true;
             for (int w = 0; w < sWays && !done; ++w)
             {
@@ -211,7 +211,7 @@
             uint8_t &slot = edit >= 100 ? padStickMap[edit - 100] : padMap[edit]; // a button, or a way of the right stick
             if (edit < 100) padSign(edit, look, box.x + 0.08f * H, box.y + 0.058f * H, 0.075f * H, kYellow);
             say(indo() ? "Pilih fungsi tombol" : "What should it do?", W / 2, box.y + 0.058f * H, 0.056f * H, kYellow, true);
-            bool done = padBack() || IsKeyPressed(KEY_BACK);
+            bool done = padBack() || backKey();
             if (!done && press.released && press.armed && !CheckCollisionPointRec(press.start, box) && !CheckCollisionPointRec(press.now, box)) done = true;
             for (int i = 0; i < aActions; ++i)
             {

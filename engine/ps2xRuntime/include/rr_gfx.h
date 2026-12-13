@@ -1,5 +1,8 @@
 #pragma once
 // local: the player's graphics settings, kept in graphics.cfg. Read by the window, the GS and the guest threads.
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -73,7 +76,7 @@ namespace rr_gfx
 #define RR_GFX_FILE kFile
 #endif
     inline std::atomic<int> value[gCount];
-    // Under about 4.6 GB the game runs lean: Vulkan gives memory back sooner, fewer pictures stay, no wide menu pictures.
+    // Under about 4.6 GB the game runs lean: Vulkan gives memory back sooner, fewer pictures stay, smaller wide menu pictures.
     inline bool smallRam()
     {
         static const bool small = [] { if (const char *e = std::getenv("PS2_SMALL_RAM")) return *e == '1';
@@ -88,6 +91,14 @@ namespace rr_gfx
     inline std::atomic<int> tier{-1}; // the phone's tier (android_touch.inl phoneTier, 0..5), -1 not known yet
     // The highest resolution the phone's tier would pick (choose(): the presets' index equals the tier, 5 the owner's).
     inline int tierRes() { const int t = tier.load(); return t < 0 ? 5 : t; }
+#if defined(__ANDROID__)
+    inline bool phoneIndonesian()
+    {
+        char l[PROP_VALUE_MAX]{}; __system_property_get("persist.sys.locale", l); if (!*l) __system_property_get("ro.product.locale", l);
+        for (const char *t : {"in", "id", "ms", "jv", "su"}) if (!std::strncmp(l, t, 2) && (l[2] == '-' || l[2] == '_' || !l[2])) return true;
+        return false;
+    }
+#endif
     inline std::atomic<bool> fresh{false}; // no settings file yet: the first start picks them from the phone
     inline void load()
     {
@@ -100,6 +111,11 @@ namespace rr_gfx
                 for (int i = 0; i < 6; ++i) if (kScale[i].x <= a && kScale[i].y <= b) value[gRes] = i;
             }
             FILE *f = std::fopen(RR_GFX_FILE, "r"); fresh = !f;
+#if defined(__ANDROID__)
+            // First start: Indonesian only on a phone set to it or to a language close to it, English on any other (#483: a Spanish
+            // player got Indonesian). The setup screens ask the same question.
+            if (fresh) value[gLang] = phoneIndonesian();
+#endif
             if (f)
             {
                 char row[96], key[48]; int v; bool dustKnown = false;

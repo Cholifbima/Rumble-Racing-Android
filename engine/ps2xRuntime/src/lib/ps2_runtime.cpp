@@ -1096,6 +1096,9 @@ bool PS2Runtime::initialize(const char *title)
 #endif
         const char *silentTest = std::getenv("PS2_RUMBLE_DEV_NO_AUDIO");
         if (!(silentTest && std::strcmp(silentTest, "1") == 0)) InitAudioDevice();
+#if defined(__ANDROID__)
+        if (rr_touch::away && IsAudioDeviceReady()) SetMasterVolume(0); // left while it opened: silent until the return
+#endif
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
         // Escape is already mapped to the PS2 Circle/Back button. Let the
@@ -2935,7 +2938,7 @@ void PS2Runtime::run()
         android_touch::draw(m_memory.getRDRAM(), dstRect);
         if (rr_hud::racing && !rr_touch::front) android_overlay::draw();
         pace::note('s', android_display::shownSlot);
-        android_display::lag::before();
+        android_display::lag::before(); android_display::late::before();
 #endif
         EndDrawing();
 #if defined(__ANDROID__)

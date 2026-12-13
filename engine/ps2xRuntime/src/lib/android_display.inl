@@ -114,6 +114,68 @@ namespace android_display
             if (write(fd[1], &c, 1) != 1) {}
         }
     }
+    // The steering arrows sit at the screen's edge, where Android takes a thumb that moves sideways for its back gesture and the
+    // game loses that touch (#600, a guess: the left arrow answers badly). In a race Android is asked to leave that piece of
+    // the edge to the game (10 and newer); back still works from the rest of the edge, and everywhere in the menus.
+    namespace edge
+    {
+        static int fd[2] = {-1, -1};
+        struct Box { int v[4]{}; bool operator==(const Box &) const = default; };
+        static std::mutex lock; static Box now;
+        // Android gathers the moves of a finger or a stick and hands them over once a refresh, up to 17 ms late. Asked to pass them on
+        // as they come (11 and newer). PS2_LAG_BATCH=1: as before.
+        static void unbuffer(JNIEnv *e)
+        {
+            static const bool off = [] { const char *v = std::getenv("PS2_LAG_BATCH"); return (v && *v == '1') || !rr_lag::quick() || android_get_device_api_level() < 30; }();
+            if (off || e->PushLocalFrame(16)) return;
+            jobject a = GetAndroidApp()->activity->clazz, win = e->CallObjectMethod(a, e->GetMethodID(e->GetObjectClass(a), "getWindow", "()Landroid/view/Window;"));
+            jobject view = win && !e->ExceptionCheck() ? e->CallObjectMethod(win, e->GetMethodID(e->GetObjectClass(win), "getDecorView", "()Landroid/view/View;")) : nullptr;
+            if (view && !e->ExceptionCheck())
+                if (const jmethodID m = e->GetMethodID(e->GetObjectClass(view), "requestUnbufferedDispatch", "(I)V"); m && !e->ExceptionCheck()) e->CallVoidMethod(view, m, jint(0x2 | 0x10)); // SOURCE_CLASS_POINTER, SOURCE_CLASS_JOYSTICK
+            const bool no = e->ExceptionCheck(); if (no) e->ExceptionClear();
+            std::fprintf(stderr, "[touch] moves passed on at once%s%c", no ? ": refused" : "", 10);
+            e->PopLocalFrame(nullptr);
+        }
+        static int onUi(int f, int, void *)
+        {
+            char c; JNIEnv *e = GetAndroidApp()->activity->env; // the activity's env belongs to the UI thread
+            if (static bool once = false; !once) { once = true; unbuffer(e); }
+            const auto bad = [&] { if (!e->ExceptionCheck()) return false; e->ExceptionClear(); return true; };
+            while (read(f, &c, 1) == 1)
+            {
+                Box b; { std::lock_guard l(lock); b = now; }
+                if (e->PushLocalFrame(24)) { bad(); continue; }
+                [&] {
+                    jobject a = GetAndroidApp()->activity->clazz;
+                    jobject win = e->CallObjectMethod(a, e->GetMethodID(e->GetObjectClass(a), "getWindow", "()Landroid/view/Window;")); if (bad() || !win) return;
+                    jobject view = e->CallObjectMethod(win, e->GetMethodID(e->GetObjectClass(win), "getDecorView", "()Landroid/view/View;")); if (bad() || !view) return;
+                    jclass lt = e->FindClass("java/util/ArrayList"), rt = e->FindClass("android/graphics/Rect"); if (bad()) return;
+                    jobject list = e->NewObject(lt, e->GetMethodID(lt, "<init>", "()V")); if (bad() || !list) return;
+                    if (b.v[2] > b.v[0])
+                    {
+                        jobject r = e->NewObject(rt, e->GetMethodID(rt, "<init>", "(IIII)V"), jint(b.v[0]), jint(b.v[1]), jint(b.v[2]), jint(b.v[3])); if (bad() || !r) return;
+                        e->CallBooleanMethod(list, e->GetMethodID(lt, "add", "(Ljava/lang/Object;)Z"), r); if (bad()) return;
+                    }
+                    const jmethodID m = e->GetMethodID(e->GetObjectClass(view), "setSystemGestureExclusionRects", "(Ljava/util/List;)V"); if (bad() || !m) return;
+                    e->CallVoidMethod(view, m, list); const bool no = bad();
+                    std::fprintf(stderr, "[touch] edge kept for the steering: %d %d %d %d%s%c", b.v[0], b.v[1], b.v[2], b.v[3], no ? " (refused)" : "", 10);
+                }();
+                e->PopLocalFrame(nullptr);
+            }
+            return 1;
+        }
+        static void keep(int x0, int y0, int x1, int y1) // drawing thread, every frame; empty: none
+        {
+            static const bool can = android_get_device_api_level() >= 29; if (!can) return;
+            const Box b{{x0, y0, x1, y1}}; { static bool first = true; std::lock_guard l(lock); if (b == now && !first) return; first = false; now = b; } // first: unbuffer
+            if (fd[1] < 0)
+            {
+                if (!gRumbleUiLooper || pipe2(fd, O_NONBLOCK | O_CLOEXEC) != 0) return;
+                ALooper_addFd(gRumbleUiLooper, fd[0], ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, onUi, nullptr);
+            }
+            const char c = 'e'; if (write(fd[1], &c, 1) != 1) {}
+        }
+    }
     // PS2_TEST_LAG (rr_lag.h): when each picture really reached the panel (EGL_ANDROID_get_frame_timestamps).
     static rr_lag::Mark shownMark;
     namespace lag
@@ -143,6 +205,15 @@ namespace android_display
                 if (ok && at > 0)
                 {
                     ++pictures; gaps.push_back(at);
+                    if (static int told = 0; told < 12 && pictures > 60) // when the system took this picture, all from the moment the loop picked it
+                    {
+                        ++told; const EGLint n4[4] = {EGL_REQUESTED_PRESENT_TIME_ANDROID, EGL_RENDERING_COMPLETE_TIME_ANDROID, EGL_COMPOSITION_LATCH_TIME_ANDROID, EGL_FIRST_COMPOSITION_START_TIME_ANDROID}; EGLnsecsANDROID v[4]{};
+                        for (int k = 0; k < 4; ++k) if (get(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), w.id, 1, &n4[k], &v[k]) != EGL_TRUE) v[k] = 0;
+                        static const auto timing = reinterpret_cast<PFNEGLGETCOMPOSITORTIMINGANDROIDPROC>(eglGetProcAddress("eglGetCompositorTimingANDROID"));
+                        const EGLint ct[3] = {EGL_COMPOSITE_DEADLINE_ANDROID, EGL_COMPOSITE_INTERVAL_ANDROID, EGL_COMPOSITE_TO_PRESENT_LATENCY_ANDROID}; EGLnsecsANDROID c[3]{}; if (timing) timing(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), 3, ct, c);
+                        const auto ms = [&](int64_t t) { return t > 0 ? double(t - w.mark.pick) * 1e-6 : -1.0; };
+                        std::fprintf(stderr, "[lag] from the pick: swapped %.1f, GL done %.1f, latched %.1f, composed %.1f, panel %.1f; deadline in %.1f ms, every %.1f, deadline to panel %.1f%c", ms(w.swap), ms(v[1]), ms(v[2]), ms(v[3]), ms(at), double(c[0] - now) * 1e-6, double(c[1]) * 1e-6, double(c[2]) * 1e-6, 10);
+                    }
                     const rr_lag::Mark &m = w.mark;
                     if (m.event != lastEvent) // the first picture with this input
                     {
@@ -256,23 +327,113 @@ namespace android_display
     // One picture per refresh, paced by the display's own clock (AChoreographer) instead of by a full queue: with swap interval 1 the
     // loop slept inside the swap with 4-5 finished pictures ahead of it, and touches waited with it. Swap interval 0 keeps only the
     // newest picture waiting; until the next refresh this thread handles touches as they come.
+    // What Android does with each picture (EGL_ANDROID_get_frame_timestamps, 8.0 and newer). Measured on the owner phone: drawn 9 ms after
+    // the loop took it, then 16 or 33 ms in Android's queue, as it happened at the start of the race: one picture too many stays
+    // in that queue for good. So: a queue that never empties is emptied by leaving out one refresh, and the loop takes its picture as
+    // late as the system's own deadline allows. Without the timestamps nothing changes. PS2_LAG_LATE=0 leaves both out.
+    namespace late
+    {
+        struct Sent { EGLuint64KHR id; int64_t pick; };
+        static std::vector<Sent> sent; static bool known = false, works = false; static EGLuint64KHR id = 0;
+        static int64_t pick = 0, draw = 0; // when this loop turn began to draw; the longest of the last seconds until the GPU had drawn it
+        static rr_lag::Room drawRoom{9000000}, gameRoom{6000000}; static int64_t latched = 0;
+        static int queued = 0, patience = 30, skips = 0; static bool skip = false;
+        static bool use() { static const bool yes = rr_lag::setting("PS2_LAG_LATE"); return yes && rr_hud::racing; }
+        static void before()
+        {
+            known = false;
+            if (!use()) { sent.clear(); queued = 0; works = false; latched = 0; drawRoom.age = gameRoom.age = 0; return; }
+            static const auto next = reinterpret_cast<PFNEGLGETNEXTFRAMEIDANDROIDPROC>(eglGetProcAddress("eglGetNextFrameIdANDROID"));
+            const EGLDisplay d = eglGetCurrentDisplay(); const EGLSurface s = eglGetCurrentSurface(EGL_DRAW);
+            static EGLSurface asked = EGL_NO_SURFACE; static bool can = false;
+            if (asked != s) { asked = s; sent.clear(); can = next && eglSurfaceAttrib(d, s, EGL_TIMESTAMPS_ANDROID, EGL_TRUE) == EGL_TRUE; }
+            known = can && next(d, s, &id) == EGL_TRUE;
+        }
+        static void after(int64_t every)
+        {
+            static const auto get = reinterpret_cast<PFNEGLGETFRAMETIMESTAMPSANDROIDPROC>(eglGetProcAddress("eglGetFrameTimestampsANDROID"));
+            if (!known || !get) return;
+            if (pick) sent.push_back({id, pick});
+            const int64_t now = rr_lag::now();
+            while (!sent.empty())
+            {
+                static constexpr EGLint names[2] = {EGL_RENDERING_COMPLETE_TIME_ANDROID, EGL_COMPOSITION_LATCH_TIME_ANDROID}; EGLnsecsANDROID v[2]{};
+                const bool ok = get(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), sent[0].id, 2, names, v) == EGL_TRUE;
+                if (ok && (v[0] == EGL_TIMESTAMP_PENDING_ANDROID || v[1] == EGL_TIMESTAMP_PENDING_ANDROID) && now - sent[0].pick < 200000000) break;
+                if (ok && v[0] > 0 && v[1] > 0)
+                {
+                    works = true;
+                    static rr_lag::Usual usual; const int64_t took = v[0] - sent[0].pick; if (took > 0 && took < 40000000) draw = usual.add(took);
+                    if (every > 0 && latched > 0 && v[1] > latched) if (const int64_t gap = v[1] - latched; gap < every * 4) drawRoom.turn(gap > every + every / 2); // the system took none at a refresh: drawn too late
+                    latched = v[1];
+                    queued = every > 0 && v[1] - v[0] > every + every / 8 ? queued + 1 : 0;
+                }
+                sent.erase(sent.begin());
+            }
+            if (queued >= patience && skips < 12) // every one of them waited a whole refresh more than it had to
+            {
+                queued = 0; patience = std::min(patience * 2, 1200); ++skips; skip = true;
+                std::fprintf(stderr, "[gs] display: a picture stayed in Android's queue, one refresh left out (%d)%c", skips, 10);
+            }
+        }
+        // The moment to take the next picture, given the one the display's clock just named.
+        static int64_t next(int64_t now, int64_t &every)
+        {
+            every = 0; if (!use() || !works) return now;
+            static const auto timing = reinterpret_cast<PFNEGLGETCOMPOSITORTIMINGANDROIDPROC>(eglGetProcAddress("eglGetCompositorTimingANDROID"));
+            const EGLint names[2] = {EGL_COMPOSITE_DEADLINE_ANDROID, EGL_COMPOSITE_INTERVAL_ANDROID}; EGLnsecsANDROID v[2]{};
+            if (!timing || timing(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), 2, names, v) != EGL_TRUE || v[0] <= 0 || v[1] < 4000000 || v[1] > 40000000) return now;
+            every = v[1];
+            // Slides there at most 0.1 ms a picture, as the game's vsyncs can follow. last: the moment before, carried on by whole refreshes.
+            static int64_t last = 0; const int64_t want = v[0] - draw - 4000000 - drawRoom.now; // 4 ms to spare: 2.5 of them for a picture that comes late (grace)
+            if (last > 0 && now - last < 100000000)
+            {
+                int64_t error = (want - last) % every; if (error > every / 2) error -= every; else if (error < -every / 2) error += every;
+                last += std::clamp<int64_t>(error, -100000, 100000);
+            }
+            else last = want;
+            int64_t wait = (last - now) % every; if (wait < 0) wait += every;
+            if (wait > every - 1500000) wait = 0; // just gone by
+            return last = now + wait;
+        }
+        static constexpr int64_t grace = 2500000;
+    }
     static void waitRefresh(void (*onInput)())
     {
         if (!rr_lag::quick()) return;
+        static int64_t every = 0; late::after(every);
         static bool due = false; static AChoreographer *const clock = AChoreographer_getInstance();
         if (!clock) { static const bool told = [] { std::fprintf(stderr, "[gs] display: no choreographer%c", 10); SetTargetFPS(60); return true; }(); (void)told; return; }
         static bool asked = false;
         if (!asked) { asked = true; due = false; AChoreographer_postFrameCallback(clock, [](long, void *) { due = true; asked = false; }, nullptr); }
         onInput();
-        for (const int64_t from = rr_lag::now(); !due;)
+        const auto wait = [&](int64_t until, bool tick) {
+            for (; !tick || !due;)
+            {
+                const int64_t rest = until - rr_lag::now(); if (rest < 300000) break;
+                const int left = rr_hud::racing ? int(std::clamp<int64_t>(rest / 1000000, 1, 2)) : int(rest / 1000000) + 1; // races: also looks whether the GPU finished a picture
+                int events = 0; android_poll_source *source = nullptr;
+                if (!tick && rest < 1000000) std::this_thread::sleep_for(std::chrono::nanoseconds(rest));
+                else if (ALooper_pollOnce(left, nullptr, &events, reinterpret_cast<void **>(&source)) >= 0 && source) { source->process(GetAndroidApp(), source); if (GetAndroidApp()->destroyRequested) break; }
+                if (rr_hud::racing) hw_share::look();
+                onInput();
+            }
+        };
+        wait(rr_lag::now() + 50000000, true);
+        if (std::exchange(late::skip, false) && due && !GetAndroidApp()->destroyRequested)
         {
-            const int left = 50 - int((rr_lag::now() - from) / 1000000);
-            if (left <= 0) break;
-            int events = 0; android_poll_source *source = nullptr;
-            if (ALooper_pollOnce(left, nullptr, &events, reinterpret_cast<void **>(&source)) >= 0 && source) { source->process(GetAndroidApp(), source); if (GetAndroidApp()->destroyRequested) break; }
-            onInput();
+            due = false; asked = true; AChoreographer_postFrameCallback(clock, [](long, void *) { due = true; asked = false; }, nullptr);
+            wait(rr_lag::now() + 50000000, true);
         }
         due = false;
+        const int64_t at = late::next(rr_lag::now(), every); if (!GetAndroidApp()->destroyRequested) wait(at, false);
+        if (every && rr_hud::racing && rr_lag::needed.load() > 0) // a picture about to be finished is waited for a moment, or the one before shows twice
+            for (int i = 0; !hw_share::look() && hw_share::expected() && rr_lag::now() < at + late::grace; ++i) std::this_thread::sleep_for(std::chrono::microseconds(300));
+        if (every && rr_hud::racing && rr_lag::needed.load() > 0) { late::gameRoom.turn(!hw_share::look()); rr_lag::room = late::gameRoom.now; } // no finished picture at this refresh
+        if (static const bool tell = rr_lag::on(); tell && every)
+            if (static int turn = 0; ++turn % 180 == 0) std::fprintf(stderr, "[lag] the loop: picture needs %.1f after the vsync, drawing %.1f, every %.2f ms; room %.1f (%d missed), %.1f (%d late)%c", double(rr_lag::needed.load()) * 1e-6, double(late::draw) * 1e-6, double(every) * 1e-6, double(late::gameRoom.now) * 1e-6, late::gameRoom.misses, double(late::drawRoom.now) * 1e-6, late::drawRoom.misses, 10);
+        if (every) { rr_lag::pickEvery = every; rr_lag::pickAt = at; } else rr_lag::pickAt = 0;
+        late::pick = rr_lag::now();
     }
 
     // ADPF: tell the scheduler which threads make a frame and how long they were busy,

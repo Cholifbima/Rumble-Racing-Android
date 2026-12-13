@@ -98,12 +98,28 @@
                 turned = r;
             }
         }
+        // Straight ahead is how the phone is held in the countdown, not level: lying down or with the phone leaning, the car always
+        // pulled to one side whenever no thumb steered (#499). After a pause: how it is held then, if that is clearly another way.
+        static float middle = 0;
+        static float tilt(bool pad) { return pad ? float(padAngle) : turned == 3 ? -angle : float(angle); }
+        static void settle(bool countdown, bool paused, bool gamepad)
+        {
+            static bool was = false, held = false; static float seen = 0;
+            const bool pad = gamepad && padWorks;
+            if (!wanted || (!works && !pad)) { held = false; return; }
+            const float a = std::clamp(tilt(pad), -45.0f, 45.0f);
+            if (countdown) { middle = held ? middle + (a - middle) * 0.1f : a; held = true; }
+            else held = false;
+            if (paused) seen = was ? seen + (a - seen) * 0.1f : a;
+            else if (was && std::abs(seen - middle) > 10) middle = seen;
+            was = paused;
+        }
         static float steer(bool gamepad = false) // -1 .. 1; with a gamepad in use its own sensor, when it has one
         {
             const bool pad = gamepad && padWorks;
             if (!wanted || (!works && !pad)) return 0;
             static constexpr float full[] = {50, 40, 30, 22, 15}; // degrees for a full turn
-            const float a = pad ? float(padAngle) : turned == 3 ? -angle : float(angle), most = full[std::clamp(rr_gfx::get(rr_gfx::gTilt), 0, 4)], dead = 1.5f;
+            const float a = tilt(pad) - middle, most = full[std::clamp(rr_gfx::get(rr_gfx::gTilt), 0, 4)], dead = 1.5f;
             return std::abs(a) < dead ? 0.0f : std::copysign(std::min((std::abs(a) - dead) / (most - dead), 1.0f), a);
         }
     }

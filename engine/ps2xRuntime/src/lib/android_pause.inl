@@ -143,7 +143,7 @@
     }
     static void pauseMenu(bool front = false) // front: only the settings, over the main menus
     {
-        const int count = GetTouchPointCount(); const Vector2 p = count ? GetTouchPosition(0) : press.now;
+        Vector2 p = press.now; const int count = touchHere(p);
         static double lastSeen = -1; const bool opened = GetTime() - lastSeen > 0.3; lastSeen = GetTime();
         if (opened) { press = {}; pausePage = front ? pGraphics : pMain; }
         if (front && pausePage == pMain) { frontSettings = false; lastSeen = -1; publish(0); return; }

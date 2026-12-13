@@ -34,7 +34,7 @@
     static void feel()
     {
         static double seen = -1; const bool fresh = GetTime() - seen > 0.3; seen = GetTime();
-        const int count = GetTouchPointCount(); const Vector2 p = count ? GetTouchPosition(0) : press.now;
+        Vector2 p = press.now; const int count = touchHere(p);
         if (fresh) { press = {}; press.down = count > 0; press.start = press.now = p; }
         press.pressed = count > 0 && !press.down; press.released = !count && press.down;
         if (press.pressed) press.start = p;
@@ -80,7 +80,7 @@
     {
         const size_t n = focusList.size(); const bool hit = pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false);
         focusList.resize(n); // a gamepad has a button for it
-        return hit || padBack() || IsKeyPressed(KEY_BACK);
+        return hit || padBack() || backKey();
     }
     static void silverArrow(float x, float y, float size, bool right, bool on)
     {
@@ -135,7 +135,7 @@
         say(indo() ? "Keluar dari game?" : "Quit the game?", W / 2, box.y + 0.085f * H, 0.058f * H, kYellow, true);
         say(indo() ? "Progres tersimpan otomatis." : "Your progress is saved by itself.", W / 2, box.y + 0.165f * H, 0.042f * H, WHITE, true);
         const float w = 0.38f * H, y = box.y + high - 0.155f * H;
-        if (pill({W / 2 - w - 0.025f * H, y, w, 0.11f * H}, "No", false) || padBack() || IsKeyPressed(KEY_BACK)) { quitAsked = false; press.armed = false; return; }
+        if (pill({W / 2 - w - 0.025f * H, y, w, 0.11f * H}, "No", false) || padBack() || backKey()) { quitAsked = false; press.armed = false; return; }
         if (pill({W / 2 + 0.025f * H, y, w, 0.11f * H}, "Yes", true)) quitGame();
     }
     static void listMenu(uint32_t fe, int id)
@@ -233,7 +233,7 @@
             say(help.c_str(), L + 0.54f * PW, H - 0.095f * H, hs, kYellow, true);
         }
         if (id != 100 && backKnob()) tap(0x10);
-        if (id == 100 && (padBack() || IsKeyPressed(KEY_BACK))) { quitAsked = true; press.armed = false; }
+        if (id == 100 && (padBack() || backKey())) { quitAsked = true; press.armed = false; }
     }
     // 190D00: the letters sit in a 9 x 4 grid with Space, Back and End below. +932/+936 hold the cursor, +91D the name.
     static void nameMenu(uint32_t fe)
@@ -277,7 +277,7 @@
         focusList.clear(); // a gamepad goes to the game itself
         if (id == 1300 && pill({right - w * 2 - 0.06f * H, y, w, h}, "Records", false)) mask = 0x80;
         focusList.clear(); focusSet = false;
-        if (pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false) || IsKeyPressed(KEY_BACK)) mask = 0x10;
+        if (pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false) || backKey()) mask = 0x10;
         focusList.clear(); focusSet = false;
         if (!mask && press.released && press.armed)
         {
@@ -298,6 +298,26 @@
     }
     // ---- wide menu pictures
     static std::vector<uint8_t> menuThumbs;
+    // Phones with little RAM had the 4:3 pictures with black sides, for the 6 MB a wide one takes (#238, #386, #616, #617): they get it
+    // two thirds as large, 2 MB, still more rows than the 4:3 one has.
+    static void menuSmaller(std::vector<uint32_t> &out, uint32_t &outW, uint32_t &outH)
+    {
+        if (!rr_gfx::smallRam() || outW < 1200) return;
+        const uint32_t w = 1072, h = uint32_t(uint64_t(outH) * w / outW); std::vector<uint32_t> small(size_t(w) * h);
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            const float sy = std::clamp((y + 0.5f) * outH / h - 0.5f, 0.0f, float(outH - 1)); const uint32_t y0 = uint32_t(sy), y1 = std::min(y0 + 1, outH - 1); const uint32_t fy = uint32_t((sy - y0) * 256);
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                const float sx = std::clamp((x + 0.5f) * outW / w - 0.5f, 0.0f, float(outW - 1)); const uint32_t x0 = uint32_t(sx), x1 = std::min(x0 + 1, outW - 1); const uint32_t fx = uint32_t((sx - x0) * 256);
+                const uint32_t a = out[size_t(y0) * outW + x0], b = out[size_t(y0) * outW + x1], c = out[size_t(y1) * outW + x0], d = out[size_t(y1) * outW + x1];
+                uint32_t v = 0x80000000u;
+                for (int s = 0; s < 24; s += 8) v |= (((a >> s & 255) * (256 - fx) + (b >> s & 255) * fx) * (256 - fy) + ((c >> s & 255) * (256 - fx) + (d >> s & 255) * fx) * fy + 32768) >> 16 << s;
+                small[size_t(y) * w + x] = v;
+            }
+        }
+        out.swap(small); outW = w; outH = h;
+    }
     static bool menuPictureFor(const std::vector<uint32_t> &pixels, uint32_t w, uint32_t h, std::vector<uint32_t> &out, uint32_t &outW, uint32_t &outH)
     {
         float mean[192]{};
@@ -322,6 +342,7 @@
         out.resize(size_t(outW) * outH);
         for (auto &p : out) p = (p & 0xffffff) | 0x80000000u;
         UnloadImage(image);
+        menuSmaller(out, outW, outH);
         return true;
     }
     // No wide pictures beside the disc (installed from the player's own ISO): made here from the 4:3 one, as tools/wideload.py
@@ -352,10 +373,10 @@
     static bool menuMade(const std::vector<uint32_t> &pixels, uint32_t w, uint32_t h, std::vector<uint32_t> &out, uint32_t &outW, uint32_t &outH)
     {
         if (rr_hud::racing || w != 512 || h < 448) return false;
-        struct Made { uint64_t key; uint32_t h, outH; std::vector<uint32_t> pixels; };
+        struct Made { uint64_t key; uint32_t h, outW, outH; std::vector<uint32_t> pixels; };
         static std::vector<Made> kept; static std::vector<double> fresh; static double quietUntil = 0;
         uint64_t key = 1469598103934665603ull; for (size_t i = 0; i < pixels.size(); i += 97) key = (key ^ pixels[i]) * 1099511628211ull;
-        for (const auto &m : kept) if (m.key == key && m.h == h) { out = m.pixels; outW = 1600; outH = m.outH; return true; }
+        for (const auto &m : kept) if (m.key == key && m.h == h) { out = m.pixels; outW = m.outW; outH = m.outH; return true; }
         // New pictures coming fast are a film (the EA logo, the intro): left 4:3, as with wide pictures from files.
         const double now = GetTime();
         fresh.push_back(now); fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [&](double t) { return now - t > 0.5; }), fresh.end());
@@ -407,13 +428,14 @@
         for (uint32_t r = H; r < outH; ++r) std::copy_n(&out[size_t(H - 1) * W], W, &out[size_t(r) * W]);
         if (static const int slow = [] { const char *v = std::getenv("PS2_TEST_WIDE_MS"); return v ? std::atoi(v) : 0; }(); slow) std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, slow - int((GetTime() - now) * 1000)))); // a test: a slow phone
         for (double &t : fresh) t += GetTime() - now; // the time spent here is not time between pictures
-        kept.push_back({key, h, outH, out}); if (kept.size() > 4) kept.erase(kept.begin());
+        menuSmaller(out, outW, outH);
+        kept.push_back({key, h, outW, outH, out}); if (kept.size() > 4) kept.erase(kept.begin());
         RUNTIME_LOG("[menu] wide picture made here in " << int((GetTime() - now) * 1000) << " ms" << std::endl);
         return true;
     }
     static void findMenuPictures()
     {
-        if (rr_gfx::smallRam()) { RUNTIME_LOG("[menu] small RAM: 4:3 menu pictures" << std::endl); return; } // a wide picture is about 6 MB
+        if (rr_gfx::smallRam()) RUNTIME_LOG("[menu] small RAM: smaller wide pictures" << std::endl);
         if (!std::getenv("PS2_TEST_WIDE_MS")) menuThumbs = readFile((menuDir() + "index.bin").c_str(), 1u << 16);
         if (menuThumbs.size() >= 192) { rr_touch::menuFiles = true; rr_touch::menuPicture = menuPictureFor; }
         else { RUNTIME_LOG("[menu] no wide pictures beside the disc: made from the 4:3 ones" << std::endl); rr_touch::menuPicture = menuMade; }
@@ -457,7 +479,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.4";
+    static constexpr const char *kNotesVersion = "1.0.5";
     static bool notesDue()
     {
         static int due = -1;
@@ -471,14 +493,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"Much less memory: on our phone 500 MB became 300 MB.", "The graphics stay exactly the same.",
-             "The picture no longer stops under a notification or game panel.", "The fast way to show pictures no longer turns itself off.",
-             "Less work for the processor, more even pictures.", "From 1.0.3: opening films for slow phones, smoother and lighter.",
-             "From 1.0.3: louder sound, less delay from touch and gamepad.", "From 1.0.3: a new version is offered as soon as the game opens."},
-            {"Jauh lebih hemat RAM: di HP kami dari 500 MB jadi 300 MB.", "Grafisnya tetap sama persis.",
-             "Gambar tidak lagi berhenti saat ada notifikasi atau panel game.", "Jalur gambar cepat tidak lagi mati sendiri.",
-             "Kerja prosesor lebih ringan, gambar lebih rata.", "Dari 1.0.3: film pembuka lebih lancar dan ringan di HP lambat.",
-             "Dari 1.0.3: suara lebih keras, sentuhan dan gamepad responsif.", "Dari 1.0.3: versi baru ditawarkan begitu game dibuka."}};
+            {"No more freezes after many power-ups in a row.", "Super speed no longer takes the car through walls.",
+             "The car answers your thumb sooner.", "Films and the menu background are smooth on slow phones.",
+             "Replays without buttons: tap for pause and camera.", "The autosave and your save slot are one card now.",
+             "Gyro: straight ahead is how you hold the phone at the start.", "PowerVR phones: no more see-through cars and roads."},
+            {"Tidak lagi macet sesudah banyak skill beruntun.", "Super cepat tidak lagi membawa mobil menembus dinding.",
+             "Mobil lebih cepat merespons jempolmu.", "Film dan latar menu lancar di HP lambat.",
+             "Replay tanpa tombol: ketuk layar untuk jeda dan kamera.", "Simpan otomatis dan slot yang dipakai kini satu kartu.",
+             "Gyro: lurus = cara kamu memegang HP saat hitung mundur.", "HP PowerVR: mobil dan jalan tidak lagi transparan."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});
@@ -507,7 +529,7 @@
             {"This is a fan-made project, just for fun. It is not an official EA product.", "We do not support piracy. Bring your own disc (BYOD): play with your own legal copy of the game.", "Rumble Racing and all of its content belong to Electronic Arts.", "This port is free. Anyone selling it is misusing it. If you like it, a donation (Support) makes the developer happy :)"},
             {"Ini proyek penggemar yang dibuat untuk seru-seruan, bukan produk resmi EA.", "Kami tidak mendukung pembajakan. Gunakan salinan game asli milikmu sendiri (BYOD).", "Rumble Racing dan seluruh isinya adalah milik Electronic Arts.", "Port ini GRATIS. Kalau ada yang menjualnya, itu penyalahgunaan. Kalau suka, donasi lewat Dukung bikin developer senang :)"}};
         // Kept inside the picture as shown (the 4:3 middle unless a wide one is up), shrinking the words until they clear the buttons.
-        // The game's own dark box is about 72% of the 4:3 picture (small phones show no wide one): the words stay inside it.
+        // The game's own dark box is about 72% of the 4:3 picture: the words stay inside it.
         // Only a picture from files has its box stretched; one made on the phone keeps the 4:3 box in the middle.
         const bool wide = rr_touch::fresh(rr_touch::wideShown) && rr_touch::menuFiles; const Rectangle pic = wide ? whole : screen;
         const float w = 0.52f * H, h = 0.11f * H, gap = 0.06f * H, y = 0.82f * H, room = std::min(1.62f * H, (wide ? 0.84f : 0.66f) * pic.width);
