@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0.6";
+    static constexpr const char *kVersion = "1.0.7";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -289,9 +289,13 @@
             std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"game\":" + jsonText(soundState() + rr_touch::gameLines());
             { const auto d = readFile((rr_path::dir() + kStepsFile).c_str(), 60000); if (!d.empty()) all += ",\"steps\":" + jsonText(std::string(d.begin(), d.end())); }
             all += ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + ",\"crash\":" + jsonText(output("logcat -b crash -d -v time 2>/dev/null", 30000)) + "}";
-            // A JPEG: a race picture is 100 to 250 KB so, 1 MB as a PNG (the reports' database was full after 800). raylib writes one only to a file.
-            std::vector<uint8_t> shot; const std::string shotAt = rr_path::dir() + "reports-shot.jpg";
-            if (image.data) { if (ExportImage(image, shotAt.c_str())) shot = readFile(shotAt.c_str(), 1800000); std::remove(shotAt.c_str()); }
+            // A JPEG: a race picture is 100 to 250 KB so, 1 MB as a PNG (the reports' database was full after 800). Made in memory: raylib's ExportImage puts
+            // the app's own folder before every path on Android, so in 1.0.6 the file was never there and reports came without a picture.
+            std::vector<uint8_t> shot;
+            if (image.data && image.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8)
+                stbi_write_jpg_to_func([](void *to, void *part, int n) { auto *v = static_cast<std::vector<uint8_t> *>(to); v->insert(v->end(), static_cast<uint8_t *>(part), static_cast<uint8_t *>(part) + n); }, &shot, image.width, image.height, 3, image.data, 90);
+            if (image.data && shot.empty()) { int size = 0; if (unsigned char *png = ExportImageToMemory(image, ".png", &size)) { shot.assign(png, png + size); RL_FREE(png); } }
+            RUNTIME_LOG("[report] picture " << image.width << "x" << image.height << ", " << shot.size() << " bytes" << std::endl);
             // "RRB1", the length of the text, the text, the picture
             std::vector<uint8_t> body{'R', 'R', 'B', '1'}; const auto n = uint32_t(all.size()); for (int i = 0; i < 4; ++i) body.push_back(uint8_t(n >> 8 * i));
             body.insert(body.end(), all.begin(), all.end()); if (shot.size() < 1800000) body.insert(body.end(), shot.begin(), shot.end());

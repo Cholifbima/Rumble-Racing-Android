@@ -274,12 +274,15 @@
     {
         uint32_t mask = 0; int times = 1;
         const float w = 0.34f * H, h = 0.080f * H, y = H - 0.135f * H, right = 0.885f * W; const bool pick = id == 1200 || id == 1300;
-        if (id != 1400 && pill({right - w, y, w, h}, pick ? "Choose" : "Continue", true)) mask = 0x40; // 1400, the records: only back from there (#775)
+        // The records (1400) ask where they were opened from (fe + 2, 1971E0): from the track page (1300) only back works (#775), after a
+        // race only on. 1.0.6 took the Continue away in both and nobody could leave them after a race (#874, #875).
+        const bool backOnly = id == 1400 && peek<int16_t>(fe + 2) == 1300;
+        if (!backOnly && pill({right - w, y, w, h}, pick ? "Choose" : "Continue", true)) mask = 0x40;
         focusList.clear(); // a gamepad goes to the game itself
         if (id == 1300 && pill({right - w * 2 - 0.06f * H, y, w, h}, "Records", false)) mask = 0x80;
         focusList.clear(); focusSet = false;
-        const bool stats = id == 1900; // Player Statistics after a race: the game has no way back from there, only on (#735)
-        if ((!stats && pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false)) || backKey()) mask = stats ? 0x40 : 0x10;
+        const bool onOnly = id == 1900 || id == 1700 || (id == 1400 && !backOnly); // no way back from there (#735; 197E60, 19A3A0, 1971E0)
+        if ((!onOnly && pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false)) || backKey()) mask = onOnly ? 0x40 : 0x10;
         focusList.clear(); focusSet = false;
         if (!mask && press.released && press.armed)
         {
@@ -481,7 +484,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.6";
+    static constexpr const char *kNotesVersion = "1.0.7";
     static bool notesDue()
     {
         static int due = -1;
@@ -495,14 +498,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"The freeze after power-ups and Nitro: cause found and fixed.", "Cars no longer turn black in the middle of a race.",
+            {"The track records after a race can be left again.", "The freeze after power-ups and Nitro: cause found and fixed.", "Cars no longer turn black in the middle of a race.",
              "Replays match your race to the end.", "The picture no longer turns into coloured noise.",
              "Nitro flames on Low graphics when dust or glow is on.", "Steadier pictures when the graphics chip is busy.",
-             "The FPS panel shows the memory the game really takes.", "Reports with a picture are much smaller to send."},
-            {"Macet sesudah skill dan Nitro: sebabnya ketemu dan diperbaiki.", "Mobil tidak lagi jadi hitam di tengah balapan.",
+             "The FPS panel shows the memory the game really takes."},
+            {"Layar rekor sesudah balapan bisa ditutup lagi.", "Macet sesudah skill dan Nitro: sebabnya ketemu dan diperbaiki.", "Mobil tidak lagi jadi hitam di tengah balapan.",
              "Replay sama dengan balapanmu sampai akhir.", "Gambar tidak lagi berubah jadi noise warna.",
              "Api Nitro muncul di grafis Low bila debu atau cahaya nyala.", "Gambar lebih rata saat GPU sedang sibuk.",
-             "Panel FPS menampilkan RAM yang benar-benar dipakai game.", "Laporan bergambar jauh lebih kecil untuk dikirim."}};
+             "Panel FPS menampilkan RAM yang benar-benar dipakai game."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});

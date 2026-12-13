@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7
+
+- **The track records after a race can be left again** (#874, #875, #879 to #881). 1.0.6 removed the Continue button there, because it does nothing when the records are opened from the track page (#775); after a race it is the only way on. Each case shows the button that works now
+- Reports carry their picture again. In 1.0.6 it was lost on the phone
+
 ## 1.0.6
 
 - **The freeze after power-ups and Nitro: the cause is found.** The game moves the icon of a used power-up without checking that there is one. The Nitro button and the cheats use power-ups that have no icon, so after some races the move wrote over the smoke, and from there over the race clock. Reproduced on PC (it froze in race 11 or 12 each time), then 117 races without it. Same marks in #718, #754, #755, #762, #815 and #864. Short freezes that end by themselves (#747, #748, #756) look like the same damage; we made the same kind on PC, but those phones did not record enough to be sure

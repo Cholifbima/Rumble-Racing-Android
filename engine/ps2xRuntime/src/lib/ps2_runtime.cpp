@@ -635,6 +635,7 @@ static void CaptureInspectorFrame(const std::vector<uint8_t> &pixels, uint32_t w
     }
 }
 
+extern "C" int stbi_write_jpg_to_func(void (*func)(void *, void *, int), void *context, int x, int y, int comp, const void *data, int quality); // in raylib
 #include "android_display.inl"
 #include "rr_lang.h"
 #include "android_overlay.inl"
