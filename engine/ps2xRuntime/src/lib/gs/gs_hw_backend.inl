@@ -1158,6 +1158,13 @@ class GSHwBackend final : public GSRasterBackend
         const uint32_t rgb = (v & 31) << 3 | (v >> 5 & 31) << 11 | (v >> 10 & 31) << 19;
         return rgb | uint32_t(v & 32768 ? a.ta1 : a.aem && !(v & 32767) ? 0 : a.ta0) << 24;
     }
+    // TEXCLUT is only for CSM2 palettes; a CSM1 one (all this game uses) lies at CBP. Read for both, one rubbish write to it turned
+    // every picture to coloured noise for good, the HUD too (#204, #694, Mali-G52; seen in their GS captures).
+    static GSTexClutReg PaletteAt(const GSDrawState &s)
+    {
+        static const bool old = [] { const char *v = std::getenv("PS2_TEST_CLUT_OLD"); return v && *v == '1'; }();
+        return s.context.tex0.csm || old ? s.texclut : GSTexClutReg{};
+    }
     static uint32_t ClutIndex(const GSTex0Reg &t, uint32_t index)
     {
         if (t.csm) return index;
@@ -1169,8 +1176,8 @@ class GSHwBackend final : public GSRasterBackend
     {
         const auto &t = s.context.tex0;
         index = ClutIndex(t, index);
-        return Expand(s.texa, t.cpsm, ReadRaw(t.cpsm, t.cbp, std::max(uint32_t(s.texclut.cbw), 1u),
-            s.texclut.cou + (index & 15), s.texclut.cov + (index >> 4)));
+        return Expand(s.texa, t.cpsm, ReadRaw(t.cpsm, t.cbp, std::max(uint32_t(PaletteAt(s).cbw), 1u),
+            PaletteAt(s).cou + (index & 15), PaletteAt(s).cov + (index >> 4)));
     }
     static void AddPages(std::bitset<512> &set, uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
     {
@@ -1287,7 +1294,7 @@ class GSHwBackend final : public GSRasterBackend
         const std::array<uint64_t, 4> key{
             uint64_t(t.tbp0) | uint64_t(t.tbw) << 14 | uint64_t(t.psm) << 20 | uint64_t(s.textureWidth) << 28 | uint64_t(s.textureHeight) << 40 | uint64_t(mip) << 52 | uint64_t(menuShape) << 53,
             pal ? uint64_t(t.cbp) | uint64_t(t.cpsm) << 14 | uint64_t(t.csm) << 20 | uint64_t(t.csa) << 24 : 0,
-            pal ? uint64_t(s.texclut.cbw) | uint64_t(s.texclut.cou) << 8 | uint64_t(s.texclut.cov) << 16 : 0, texa};
+            pal ? uint64_t(PaletteAt(s).cbw) | uint64_t(PaletteAt(s).cou) << 8 | uint64_t(PaletteAt(s).cov) << 16 : 0, texa};
         auto &e = textures[key];
         e.used = presents + 1;
         bool fresh = !e.image;
@@ -1367,7 +1374,7 @@ class GSHwBackend final : public GSRasterBackend
             {
                 std::bitset<512> set;
                 AddPages(set, t.psm, t.tbp0, t.tbw, 0, 0, w - 1, h - 1);
-                if (pal) AddPages(set, t.cpsm, t.cbp, std::max(uint32_t(s.texclut.cbw), 1u), s.texclut.cou, s.texclut.cov, s.texclut.cou + 15u, s.texclut.cov + 31u);
+                if (pal) AddPages(set, t.cpsm, t.cbp, std::max(uint32_t(PaletteAt(s).cbw), 1u), PaletteAt(s).cou, PaletteAt(s).cov, PaletteAt(s).cou + 15u, PaletteAt(s).cov + 31u);
                 for (uint32_t i = 0; i < 512; ++i) if (set[i]) e.pages.push_back(uint16_t(i));
             }
             e.stamp = e.checked = stamp;
@@ -1548,6 +1555,7 @@ class GSHwBackend final : public GSRasterBackend
                     // (their size from fdinfo), PowerVR driver handles and the phone's free memory.
                     long pss = 0, avail = 0, dmabuf = 0, dmaCount = 0, pvrCount = 0;
                     if (FILE *f = std::fopen("/proc/self/smaps_rollup", "r")) { char l[160]; while (std::fgets(l, sizeof l, f)) std::sscanf(l, "Pss: %ld", &pss); std::fclose(f); }
+                    if (pss > 0) { hw_share::pssAnonKB = anon; hw_share::pssKB = pss; }
                     // "other": the phone's memory that is in no list of the kernel, which is mostly what GPU drivers took. Growing while
                     // the game runs = the driver keeps memory.
                     long other = 0;

@@ -1001,9 +1001,10 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
                                   uint8_t sourcePsm)
 {
     const uint32_t clutIndex = resolveClutIndex(index, cpsm, csm, csa, sourcePsm);
-    const uint32_t clutWidth = (state.texclut.cbw != 0u) ? static_cast<uint32_t>(state.texclut.cbw) : 1u;
-    const uint32_t clutX = static_cast<uint32_t>(state.texclut.cou) + (clutIndex & 0x0Fu);
-    const uint32_t clutY = static_cast<uint32_t>(state.texclut.cov) + (clutIndex >> 4);
+    const GSTexClutReg at = csm ? state.texclut : GSTexClutReg{}; // local: TEXCLUT is for CSM2 only
+    const uint32_t clutWidth = (at.cbw != 0u) ? static_cast<uint32_t>(at.cbw) : 1u;
+    const uint32_t clutX = static_cast<uint32_t>(at.cou) + (clutIndex & 0x0Fu);
+    const uint32_t clutY = static_cast<uint32_t>(at.cov) + (clutIndex >> 4);
 
     switch (cpsm)
     {

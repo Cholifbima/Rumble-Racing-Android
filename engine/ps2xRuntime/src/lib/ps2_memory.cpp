@@ -38,6 +38,17 @@ std::string rumbleVifSource(uint32_t bytes, uint32_t at)
     }
     return " source not known";
 }
+uint32_t rumbleVifRam(uint32_t bytes, uint32_t at) // the RAM address byte `at` of a 3D list came from
+{
+    std::lock_guard lock(vif_trace::guard);
+    for (unsigned k = 0; k < 4; ++k)
+    {
+        const auto &l = vif_trace::last[(vif_trace::next + 3 - k) % 4]; if (l.bytes != bytes || l.tags.empty()) continue;
+        size_t i = 0; while (i + 1 < l.tags.size() && l.tags[i + 1].stream <= at) ++i;
+        const auto &g = l.tags[i]; return (g.id == 0 || g.id == 3 || g.id == 4 ? g.to : g.at + 16) + (at - g.stream);
+    }
+    return 0;
+}
 
 namespace
 {
@@ -862,10 +873,7 @@ uint64_t PS2Memory::read64(uint32_t address)
 
 __m128i PS2Memory::read128(uint32_t address)
 {
-    if (address & 15)
-    {
-        throw std::runtime_error("Unaligned 128-bit read at address: 0x" + std::to_string(address));
-    }
+    address &= ~15u; // LQ and SQ leave the low four bits out, they do not fault
 
     const bool scratch = isScratchpad(address);
     uint32_t physAddr = translateAddress(address);
@@ -1094,10 +1102,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
 void PS2Memory::write128(uint32_t address, __m128i value)
 {
-    if (address & 15)
-    {
-        throw std::runtime_error("Unaligned 128-bit write at address: 0x" + std::to_string(address));
-    }
+    address &= ~15u; // LQ and SQ leave the low four bits out, they do not fault
 
     const bool scratch = isScratchpad(address);
     uint32_t physAddr = translateAddress(address);

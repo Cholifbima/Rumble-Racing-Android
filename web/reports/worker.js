@@ -1,10 +1,11 @@
 // Bug reports from the game: POST /api/report takes one, the rest is a page for the owner (secret ADMIN_KEY).
-// The body is "RRB1", the text's length (u32, little endian), JSON text, then an optional PNG.
+// The body is "RRB1", the text's length (u32, little endian), JSON text, then an optional picture (JPEG, PNG before 1.0.6).
 const MAX_BODY = 2_300_000, MAX_TEXT = 700_000, MAX_PNG = 1_900_000, PER_HOUR = 15;
 // D1's free plan holds 500 MB. Above DB_TEXT_ONLY a report comes without its picture and no capture is taken (pictures are three
 // quarters of the space); above DB_FULL nothing is (503: the game keeps the report and tries again later).
 const DB_TEXT_ONLY = 350e6, DB_FULL = 450e6;
 const dbSize = async env => (await env.DB.prepare('SELECT 1').run()).meta.size_after || 0;
+const isJpeg = b => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff; // from 1.0.6 on; a PNG before
 const enc = new TextEncoder(), dec = new TextDecoder();
 const now = () => Math.floor(Date.now() / 1000);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -56,7 +57,7 @@ async function take(request, env) {
   let d;
   try { d = JSON.parse(text); } catch { return plain('bad', 400); }
   if (!d || typeof d !== 'object' || Array.isArray(d)) return plain('bad', 400);
-  const isPng = png.length > 8 && png.length <= MAX_PNG && png[0] === 0x89 && png[1] === 0x50 && png[2] === 0x4e && png[3] === 0x47;
+  const isPicture = png.length > 8 && png.length <= MAX_PNG && (isJpeg(png) || png[0] === 0x89 && png[1] === 0x50 && png[2] === 0x4e && png[3] === 0x47);
   // Automatic reports that mostly repeat: three of a kind from one phone model and version are enough. 'ok', so the game drops it.
   const repeats = d.auto && ['Otomatis: low memory', 'Otomatis: gambar'].find(k => String(d.text).startsWith(k));
   if (repeats) {
@@ -67,7 +68,7 @@ async function take(request, env) {
   if (size >= DB_FULL) return plain('full', 503);
   const r = await env.DB.prepare('INSERT INTO reports (created, version, phone, android, text, track, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .bind(now(), cut(d.version, 20), cut(d.phone, 80), cut(d.android, 30), cut(d.text, 500), cut(d.track, 60), text).run();
-  if (isPng && size < DB_TEXT_ONLY) await env.DB.prepare('INSERT INTO shots VALUES (?, ?)').bind(r.meta.last_row_id, png.slice().buffer).run();
+  if (isPicture && size < DB_TEXT_ONLY) await env.DB.prepare('INSERT INTO shots VALUES (?, ?)').bind(r.meta.last_row_id, png.slice().buffer).run();
   return plain('ok');
 }
 
@@ -235,7 +236,7 @@ export default {
     if (what === 'r' && !posting) return one(env, Number(id));
     if (what === 'shot' && !posting) {
       const s = await env.DB.prepare('SELECT png FROM shots WHERE id = ?').bind(id).first();
-      return s ? new Response(new Uint8Array(s.png), { headers: { 'content-type': 'image/png', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' } }) : plain('not found', 404);
+      return s ? new Response(new Uint8Array(s.png), { headers: { 'content-type': isJpeg(new Uint8Array(s.png)) ? 'image/jpeg' : 'image/png', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=86400' } }) : plain('not found', 404);
     }
     if (what === 'done' && posting) { await env.DB.prepare('UPDATE reports SET done = 1 - done WHERE id = ?').bind(id).run(); return go('/'); }
     if (what === 'delete' && posting) { await env.DB.batch([env.DB.prepare('DELETE FROM shots WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM captures WHERE id = ?').bind(id), env.DB.prepare('DELETE FROM reports WHERE id = ?').bind(id)]); return go('/'); }

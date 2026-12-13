@@ -13,6 +13,7 @@ namespace hw_share
     inline std::atomic<int> gpuStep{-1};
     inline std::atomic<bool> testRunning{false};  // the GPU test is going on: the opening screen goes on by itself
     inline std::atomic<int> ladderNext{-1};       // PowerVR: set when the GPU stopped: the step the next start uses, 4 when none is left          // PowerVR: the depth step in use (gpu.cfg depth=), shown with the full counter
+    inline std::atomic<long> pssKB{0}, pssAnonKB{0}; // the last reading of what the game really takes (PSS), and the own memory (anon) at that moment
     inline std::atomic<uint32_t> gpuMicros{0};    // GS thread: smoothed GPU time of a frame
     // The GPU driver's memory (android_leak.inl): gpuKB reads it, leakTest measures the renderer's side and returns the film way:
     // 0 a new texture for each film frame, 1 the same few textures written again, 2 new ones drawn with points.

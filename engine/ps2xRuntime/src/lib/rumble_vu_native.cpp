@@ -3651,6 +3651,16 @@ namespace rumble_vu
         const bool reflectLighting = state.pc == 0x840;
         const bool dualBasis = state.pc == 0xdb0;
         const bool quadGeometry = state.pc == 0x24c0;
+        // PS2_TEST_LIT=n: the light matrix (VF13-16) and tint (VF21) of the cars' programs after n calls, and where the RAM holds each row.
+        if (static const int seeLit = [] { const char *e = std::getenv("PS2_TEST_LIT"); return e ? std::atoi(e) : 0; }(); seeLit && (lighting || reflectLighting))
+            if (static int calls = 0, told = 0; ++calls >= seeLit && calls % 37 == 0 && told++ < 10)
+                for (int r : {13, 14, 15, 16, 21})
+                {
+                    float f[4]; std::memcpy(f, &state.vf[r], 16); std::fprintf(stderr, "[lit] pc %x vf%d %.4g %.4g %.4g %.4g in the RAM at", state.pc, r, f[0], f[1], f[2], f[3]);
+                    const uint8_t *ram = memory->getRDRAM(); int found = 0;
+                    if (f[0] || f[1] || f[2]) for (uint32_t at = 0x100000; at < 0x2000000 && found < 24; at += 4) if (!std::memcmp(ram + at, f, 12)) { std::fprintf(stderr, " %x", at); ++found; }
+                    std::fputc(10, stderr);
+                }
         auto &stats = clipStats(state.pc, clipWorkNative.results);
         auto &lastCheck = clipWorkNative.lastCheckExecution[(clipWorkNative.results ? 7 : 0) + clipIndex(state.pc)];
         const uint64_t executed = stats.executed.load(std::memory_order_relaxed);

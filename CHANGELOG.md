@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.6
+
+- **The freeze after power-ups and Nitro: the cause is found.** The game moves the icon of a used power-up without checking that there is one. The Nitro button and the cheats use power-ups that have no icon, so after some races the move wrote over the smoke, and from there over the race clock. Reproduced on PC (it froze in race 11 or 12 each time), then 117 races without it. Same marks in #718, #754, #755, #762, #815 and #864. Short freezes that end by themselves (#747, #748, #756) look like the same damage; we made the same kind on PC, but those phones did not record enough to be sure
+- **Black cars** (#858): the colour of everything lit in a race had been overwritten. It is put back at once now
+- **Replays match the race to the end** (#740 to #749). Before, they could part from it after about a minute, with cars driving into walls or the race taking too long
+- **The picture no longer turns into coloured noise for good** (#204, #694): damaged 3D lists could change the graphics settings the game never sets again
+- Nitro flames show on the Low and Medium presets when dust or glow is on
+- When drawing takes most of a picture's time, pictures start earlier again, as in 1.0.4, for an even pace (#699, #721: reported as lower FPS in 1.0.5; we could not reproduce a large drop)
+- The FPS panel shows the memory the game really takes. Before, it also counted system files shared with other apps, most of all on Mali phones (#751: 758 MB shown, 225 MB really taken)
+- Menus: no more buttons that did nothing in Player statistics (#735) and Records (#775), and Back on the memory card page after a race works (#737)
+- The update check still works when GitHub turns away too many requests from one network
+- Reports with a picture are much smaller to send, and tell more about short freezes
+
+Tested on PC and on the development phone (moto g57 power): 24 races in a row with power-ups and Nitro all the time without a freeze, a 78 second replay exact for all 8 cars, 59.9 FPS on average. Not tested: a real Mali or PowerVR phone. Still open: graphics memory on some Mali phones at high resolution (#762; a lower resolution helps), a black screen on one PowerVR phone (#769), a touch layout that is not kept on one phone (#822), a crash in the sound system of Android 11 (#767), and slow races on PowerVR GE8320 phones (#681).
+
 ## 1.0.5
 
 - **Freezes after many power-ups in a row**: two causes found and fixed, one in how our own additions (cheats, power-up list, aiming) were interrupted, one in number handling the PS2 does differently. Found with power-ups fired all the time on PC; the same marks are in reports #458, #464, #465, #487, #488 and #640

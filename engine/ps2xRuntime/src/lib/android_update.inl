@@ -3,6 +3,9 @@
     // game starts (updateGate in android_setup.inl), so a version that never reaches its menu can still be replaced; an answer that comes
     // later is shown over the opening or on the main menu. The player may download and install from there (Updater.java).
     static constexpr const char *kReleases = "https://api.github.com/repos/Cholifbima/Rumble-Racing-Android/releases?per_page=10";
+    // The same answer, cut down to the newest release, kept in the repository (tools/latest.py writes it after a release): GitHub answers the first only 60
+    // times an hour for one address, and a mobile network shares its address among many phones (403 on the owner phone, 1.0.5).
+    static constexpr const char *kLatest = "https://raw.githubusercontent.com/Cholifbima/Rumble-Racing-Android/main/latest.json";
     struct Update { std::string tag, url, name; bool pre = false; std::string apk, sha; int64_t size = 0; };
     static std::mutex updateMutex; static Update updateFound; static std::atomic<int> updateState{0}; // 0 not asked, 1 asking, 2 done
     static bool updateShown = false, updateMenuSeen = false;
@@ -115,7 +118,8 @@
     {
         const std::string mine = updateMine();
         if (const std::string slow = property("debug.rumble.update_slow"); !slow.empty()) std::this_thread::sleep_for(std::chrono::seconds(std::atoi(slow.c_str()))); // a test
-        const std::string s = get(kReleases, 1u << 20); Update best;
+        std::string s = get(kReleases, 1u << 20); Update best;
+        if (s.empty() || property("debug.rumble.update_api") == "0") { s = get(kLatest, 1u << 16); RUNTIME_LOG("[update] no answer from the release list, the kept one: " << s.size() << " bytes" << std::endl); }
         // "upload_url" comes once per release, before its html_url, author, tag_name, name, draft and prerelease.
         for (size_t at = s.find("\"upload_url\":"); at != std::string::npos; )
         {

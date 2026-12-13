@@ -18,7 +18,7 @@ namespace rr_touch
     inline std::deque<std::string> gameLog;
     inline void keepGameLine(const char *line)
     {
-        for (const char *tag : {"[gs]", "[gpu]", "[mem]", "[pso]", "[race]", "[watch]", "[app]", "[pad]", "rubbish", "[drawlist]", "[emitter]", "[draw]"})
+        for (const char *tag : {"[gs]", "[gpu]", "[mem]", "[pso]", "[race]", "[watch]", "[app]", "[pad]", "rubbish", "[drawlist]", "[emitter]", "[smoke]", "[stall]", "[icon]", "[lag]", "[touch]", "[gfx]", "[update]", "[draw]"})
             if (std::strstr(line, tag)) { std::lock_guard lock(gameLogMutex); gameLog.emplace_back(line); if (gameLog.size() > 200) gameLog.erase(gameLog.begin() + 40); return; } // the first 40 (start, display) and the newest
     }
     inline std::string gameLines() { std::lock_guard lock(gameLogMutex); std::string s; for (const auto &l : gameLog) { s += l; s += char(10); } return s; }

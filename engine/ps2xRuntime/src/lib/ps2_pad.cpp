@@ -221,5 +221,12 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
         static double t = 0; t += 1.0 / 60;
         data[5] = 0; data[6] = uint8_t(128 + 70 * std::sin(t * 0.9) + 45 * std::sin(t * 2.3 + 1)); data[7] = uint8_t(128 + 30 * std::sin(t * 1.7));
     }
+    // PS2_TEST_REAR=n: look back (R1) held and let go at random, n reads at the most (#747, #748: no picture for 6 and 15 s after it).
+    if (static const int rear = [] { const char *v = std::getenv("PS2_TEST_REAR"); return v ? std::atoi(v) : 0; }(); rear > 0 && port == 0)
+    {
+        static int left = 0; static bool held = false; static uint32_t r = 1;
+        if (--left <= 0) { r = r * 1103515245u + 12345u; left = 1 + int((r >> 16) % uint32_t(rear)); held = !held; }
+        if (held) data[3] &= uint8_t(~8u);
+    }
     return true;
 }

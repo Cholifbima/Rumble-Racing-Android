@@ -380,3 +380,5 @@ void PS2Inspector::poll(bool stopped)
         m_error = e.what();
     }
 }
+
+#include "rumble_watch.inl"

@@ -254,6 +254,20 @@
 #endif
         if (!f) return;
         const uint32_t replay = word(ram, race + 0x2c);
+        // The recording (1F4D30): pad entries of 6 bytes from +10 (cursor +18), step entries of 3 from +20 (cursor +24), +2: over.
+        if (const uint32_t r = word(ram, 0x1f4d30) & 0x1ffffff; r >= 0x100000 && r < 0x1f00000)
+        {
+#if !defined(__ANDROID__)
+            if (static bool set = false; !set && replay) // PS2_TEST_REPLAY_WATCH: (hex address): who writes there while a replay plays
+                if (const char *v = std::getenv("PS2_TEST_REPLAY_WATCH")) { set = true; rumbleWatch(ram, uint32_t(std::strtoul(v, nullptr, 16))); }
+#endif
+            static uint32_t n = 0, over = 0; const uint32_t at = word(ram, r + 0x18) & 0x1ffffff, st = word(ram, r + 0x24) & 0x1ffffff;
+            if (++n % 600 == 0 || ram[r + 2] != over)
+            {
+                over = ram[r + 2]; std::fprintf(stderr, "[rec] %s clock %u: at %x, pad entry %d, step entry %d, over %u, left %d; pad", replay ? "replay" : "race", clock, r, int(at - word(ram, r + 0x10)) / 6, int(st - word(ram, r + 0x20)) / 3, over, int(word(ram, 0x1f21dc)));
+                for (uint32_t i = 0; i < 18; ++i) std::fprintf(stderr, " %02x", ram[at + i]); std::fprintf(stderr, "; step"); for (uint32_t i = 0; i < 6; ++i) std::fprintf(stderr, " %02x", ram[st + i]); std::fputc(10, stderr);
+            }
+        }
         std::fprintf(f, "%u %u %u", replay, clock, word(ram, 0x1f22b4));
         for (uint32_t i = 0; i < word(ram, 0x1f2270) && i < 8; ++i)
             if (const uint32_t r = word(ram, 0x1f2280 + i * 4) & 0x1ffffff) { const float *p = reinterpret_cast<const float *>(ram + r + 0x40); std::fprintf(f, " %.9g %.9g %.9g", double(p[0]), double(p[1]), double(p[2])); }
@@ -407,6 +421,19 @@
         if (ctx->pc == skips[I].at && !rr_gfx::get(skips[I].setting)) { ctx->pc = getRegU32(ctx, 31); return; }
         if (skips[I].at == 0x1cf7d0 && ctx->pc == 0x1cf7d0 && skidRingsBroken(ram)) { ctx->pc = getRegU32(ctx, 31); return; }
         skips[I].own(ram, ctx, runtime);
+    }
+    // 131150 makes particles; its optional ones (the flames of the nitro at the exhaust) only while 1F08CC is exactly 0, the game being at
+    // full detail. World detail Low and Medium set it above 0, and the flames stayed away though the player had the effects on. So with
+    // dust or glow on it sees 0 here, and only here. PS2_FLAMES=0: as before.
+    PS2Runtime::RecompiledFunction makePuffs;
+    void onMakePuffs(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2_FLAMES"); return !(v && *v == '0'); }();
+        const uint32_t less = word(ram, 0x1f08cc); const int detail = rr_gfx::get(rr_gfx::gDetail);
+        if (ctx->pc != 0x131150 || !on || !less || detail > 1 || !(rr_gfx::get(rr_gfx::gDust) || rr_gfx::get(rr_gfx::gGlow))) { makePuffs(ram, ctx, runtime); return; }
+        put(ram, 0x1f08cc, 0);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); makePuffs(ram, ctx, runtime); }
+        put(ram, 0x1f08cc, less);
     }
     // 1624A0 (out a0, radius f12, point a2) copies every non-empty cell of the track grid in a square around a point into out and
     // returns how many, with no limit. 1CE6E0 (drawing, from 1CEC10 for each object of 16B4C0) gives it a struct with room for 80
@@ -697,7 +724,10 @@
         if (ctx->pc == 0x1b2fa0 && car >= 0x100000 && car < 0x1fff000)
         {
             rr_touch::menu.resultTime = rr_touch::now();
-            if (const uint32_t r = takeRequest(5))
+            // PS2_TEST_AGAIN=1 (a test, with PS2_RUMBLE_DEV_FINISH): the results choose Restart Race by themselves (=3: Show Replay, with PS2_TEST_REPLAY).
+            static const bool again = std::getenv("PS2_TEST_AGAIN") != nullptr; static int shown = 0; static uint32_t races = 0;
+            const bool press = again && ++shown % 200 == 0; static const uint32_t way = [] { const char *v = std::getenv("PS2_TEST_AGAIN"); return v && *v == '2' ? 2u : v && *v == '3' ? 1u : 0u; }(); if (press) std::fprintf(stderr, "[again] race %u%c", ++races + 1, 10);
+            if (const uint32_t r = press ? 1u | way << 16 : takeRequest(5))
             {
                 const uint32_t pad = checked(word(ram, car + 0x158), 0x20);
                 ram[0x1f2131] = uint8_t(r >> 16 & 3); ram[0x1f2130] = 2;
@@ -725,7 +755,7 @@
         hook(0x1bb8f0, sunGlare, onSunGlare); hook(0x17f500, powerUp, onPowerUp);
         hook(0x166480, frame, onFrame); hook(0x1b3210, pauseBox, onPauseBox); hook(0x173d30, stepStart, onStepStart); hook(0x166110, raceUpdate, onRaceUpdate);
         [&]<int... I>(std::integer_sequence<int, I...>) { (hook(skips[I].at, skips[I].own, onSkip<I>), ...); }(std::make_integer_sequence<int, int(std::size(skips))>{});
-        hook(0x1cfc50, skidDrop, onSkidDrop); hook(0x1624a0, gridGather, onGridGather); hook(0x1ceb00, gridShift, onGridShift); hook(0x1cec10, drawObject, onDrawObject); hook(0x1201f0, allocTable, onAllocTable); hook(0x1a2240, touchPopup, onTouchPopup); hook(0x1b3cd0, touchPause, onTouchPause);
+        hook(0x1cfc50, skidDrop, onSkidDrop); hook(0x131150, makePuffs, onMakePuffs); hook(0x1624a0, gridGather, onGridGather); hook(0x1ceb00, gridShift, onGridShift); hook(0x1cec10, drawObject, onDrawObject); hook(0x1201f0, allocTable, onAllocTable); hook(0x1a2240, touchPopup, onTouchPopup); hook(0x1b3cd0, touchPause, onTouchPause);
         return;
     }
 #if !defined(__ANDROID__)

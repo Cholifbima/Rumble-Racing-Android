@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0.5";
+    static constexpr const char *kVersion = "1.0.6";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -89,6 +89,13 @@
         const int n = int(reinterpret_cast<intptr_t>(j.call(list, "size", "()I")));
         for (int i = 0; i < n && i < 4; ++i) o += j.text(j.call(j.call(list, "get", "(I)Ljava/lang/Object;", i), "toString", "()Ljava/lang/String;")) + "\n";
         return o;
+    }
+    static std::string soundState() // "no sound" (#722): the stream ran there, and nothing said how loud the phone was set
+    {
+        Jvm j; if (!j.env) return {};
+        jobject audio = j.call(GetAndroidApp()->activity->clazz, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", j.env->NewStringUTF("audio")); if (!audio) return {};
+        const int loud = int(reinterpret_cast<intptr_t>(j.call(audio, "getStreamVolume", "(I)I", 3))), most = int(reinterpret_cast<intptr_t>(j.call(audio, "getStreamMaxVolume", "(I)I", 3)));
+        return "[sound] media volume " + std::to_string(loud) + " of " + std::to_string(most) + "\n";
     }
     static int post(const std::string &url, const std::vector<uint8_t> &body) // the server's answer, 0 without one
     {
@@ -279,14 +286,15 @@
         std::string settings; for (const char *n : {"graphics.cfg", "layout.cfg", "gamepad.cfg", "rumble.cfg", "gpu.cfg"}) settings += std::string("[") + n + "]\n" + fileText(n) + "\n";
         reportState = 1;
         std::thread([s, settings, image, capture] {
-            std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"game\":" + jsonText(rr_touch::gameLines());
+            std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"game\":" + jsonText(soundState() + rr_touch::gameLines());
             { const auto d = readFile((rr_path::dir() + kStepsFile).c_str(), 60000); if (!d.empty()) all += ",\"steps\":" + jsonText(std::string(d.begin(), d.end())); }
             all += ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + ",\"crash\":" + jsonText(output("logcat -b crash -d -v time 2>/dev/null", 30000)) + "}";
-            int size = 0; unsigned char *png = image.data ? ExportImageToMemory(image, ".png", &size) : nullptr;
+            // A JPEG: a race picture is 100 to 250 KB so, 1 MB as a PNG (the reports' database was full after 800). raylib writes one only to a file.
+            std::vector<uint8_t> shot; const std::string shotAt = rr_path::dir() + "reports-shot.jpg";
+            if (image.data) { if (ExportImage(image, shotAt.c_str())) shot = readFile(shotAt.c_str(), 1800000); std::remove(shotAt.c_str()); }
             // "RRB1", the length of the text, the text, the picture
             std::vector<uint8_t> body{'R', 'R', 'B', '1'}; const auto n = uint32_t(all.size()); for (int i = 0; i < 4; ++i) body.push_back(uint8_t(n >> 8 * i));
-            body.insert(body.end(), all.begin(), all.end()); if (png && size > 0 && size < 1800000) body.insert(body.end(), png, png + size);
-            if (png) RL_FREE(png);
+            body.insert(body.end(), all.begin(), all.end()); if (shot.size() < 1800000) body.insert(body.end(), shot.begin(), shot.end());
             if (image.data) UnloadImage(image);
             const std::string dir = rr_path::dir() + "reports/"; mkdir(dir.c_str(), 0770);
             if (!writeFile(dir + std::to_string(std::time(nullptr)) + ".rpt", body.data(), body.size())) RUNTIME_ERROR("[report] cannot write" << std::endl);
@@ -339,7 +347,7 @@
             if (GetTime() - reportWarnAt < 3) say(reportWarn.c_str(), W / 2, ky + 0.055f * H + (kh + gap) * 2 + 0.03f * H, 0.038f * H, Color{255, 110, 90, 255}, true);
         }
         if (std::string t = ime::current(); t != reportText) // printable ASCII only: the server and the game's font know no more
-            { reportText.clear(); for (const char c : t) if (uint8_t(c) >= 32 && uint8_t(c) < 127 && reportText.size() < 400) reportText += c; }
+            { reportText.clear(); for (char c : t) { if (c == '\n' || c == '\r' || c == '\t') c = ' '; /* a pasted text stays readable */ if (uint8_t(c) >= 32 && uint8_t(c) < 127 && reportText.size() < 400 && (c != ' ' || reportText.empty() || reportText.back() != ' ')) reportText += c; } }
         bool leave = padBack() || backKey(); const float bw = 0.36f * H, bh = 0.085f * H, by = 0.017f * H;
         if (key({0.04f * H, by, bw, bh}, indo() ? "Batal" : "Cancel")) leave = true;
         const size_t letters = size_t(std::count_if(reportText.begin(), reportText.end(), [](char c) { return c != ' '; })); const bool ready = reportKind >= 0 && letters >= 10;
@@ -509,6 +517,19 @@
                 if (rr_touch::gpuSafe != 2) RUNTIME_LOG("[gs] the picture stays still: shared pictures off from the next start" << std::endl);
                 rr_touch::sharedOn = false; rr_touch::gpuSafe = 2;
             }
+            // A shorter stop leaves a note only (#756: one picture every 10 s for a minute, #747: none for 6 s; nothing said where they stood).
+            if (static int notes = 0; notes < 3 && !away && !rr_touch::covered && gameStill >= 4 && gameStill < 5.5)
+            {
+                ++notes; std::string short_; int frame = 0; bool skip = false;
+                std::istringstream all(stuckWhere());
+                for (std::string l; std::getline(all, l) && short_.size() < 5000;)
+                {
+                    if (l.rfind("--- ", 0) == 0) { frame = 0; skip = false; for (const char *n : {" Jit", " Final", " Referen", " HeapTask", " binder", " Signal", " ADB", " perfetto", " Profile", " hwui"}) skip = skip || l.find(n) != std::string::npos; }
+                    if (!skip && frame++ < 5) short_ += "[stall] " + l + "\n"; // every line with the tag: reports keep only those
+                }
+                std::string ee; { std::istringstream lines(rr_touch::eeState ? rr_touch::eeState() : std::string()); int n = 0; for (std::string l; std::getline(lines, l) && n++ < 16;) ee += "[stall] " + l + "\n"; }
+                RUNTIME_LOG("[stall] no new game picture for " << int(gameStill) << " s; gpu fence " << rr_touch::gpuDone.load() << " of " << rr_touch::gpuSent.load() << "\n" << ee << short_ << std::flush);
+            }
             if (told || away || rr_touch::away || rr_touch::covered || (still < limit && gameStill < limit + 10) || !reporting() || hw_share::ladderNext >= 0) continue;
             told = true;
             const std::string where = (rr_touch::eeState ? "=== game (EE) ===\n" + rr_touch::eeState() : std::string()) + stuckWhere();
@@ -552,6 +573,7 @@
             if (from > 0) samples.push_back({t, int(frames / (t - from) + 0.5), int(worst * 1000), int(heat / 1000), resident / 256, g.racing ? g.paused ? 2 : 1 : 0,
                 int(shown / (t - from) + 0.5), int(race / (t - from) + 0.5), race ? steps / race : 0});
             if (samples.size() > 120) samples.pop_front();
+            if (static const bool tell = std::getenv("PS2_TEST_SHOWN") != nullptr; tell && from > 0 && g.racing) std::fprintf(stderr, "[shown] loop %d, new pictures %d, race frames %d, longest %d ms%c", samples.back().fps, samples.back().shown, samples.back().race, samples.back().worst, 10);
             from = t; frames = 0; worst = 0;
         }
     }

@@ -79,15 +79,19 @@ namespace android_overlay
         if (const int step = hw_share::gpuStep.load(); step >= 0) { const size_t n = std::strlen(text); std::snprintf(text + n, sizeof(text) - n, "  step %d", step); }
         lines.push_back(text);
 
-        long pages = 0, resident = 0, total = 0, available = 0;
-        if (FILE *f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0; std::fclose(f); }
+        long pages = 0, resident = 0, files = 0, total = 0, available = 0;
+        if (FILE *f = std::fopen("/proc/self/statm", "r")) { if (std::fscanf(f, "%ld %ld %ld", &pages, &resident, &files) != 3) resident = files = 0; std::fclose(f); }
         if (FILE *f = std::fopen("/proc/meminfo", "r"))
         {
             char row[128];
             while (std::fgets(row, sizeof(row), f)) { std::sscanf(row, "MemTotal: %ld", &total); std::sscanf(row, "MemAvailable: %ld", &available); }
             std::fclose(f);
         }
-        std::snprintf(text, sizeof(text), "RAM game %ld MB", resident * (sysconf(_SC_PAGESIZE) / 1024) / 1024); lines.push_back(text);
+        // What the game takes, as Android counts it (PSS, read every 30 s), moved on by its own memory since. Not the resident size:
+        // that has all of the system's files every app shares, 80-130 MB on Adreno phones and 260-560 MB on Mali ones (#751: 758 MB
+        // resident, 225 MB taken), so the same game seemed to need twice as much there.
+        const long page = sysconf(_SC_PAGESIZE) / 1024, own = (resident - files) * page, pss = hw_share::pssKB, then = hw_share::pssAnonKB;
+        std::snprintf(text, sizeof(text), "RAM game %ld MB", (pss > 0 ? std::max(own, pss + own - then) : own) / 1024); lines.push_back(text);
         std::snprintf(text, sizeof(text), "RAM HP %.1f / %.1f GB", (total - available) / 1048576.0, total / 1048576.0); lines.push_back(text);
 
         static const std::vector<Zone> zones = findZones();

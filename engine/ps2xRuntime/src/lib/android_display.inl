@@ -338,7 +338,28 @@ namespace android_display
         static int64_t pick = 0, draw = 0; // when this loop turn began to draw; the longest of the last seconds until the GPU had drawn it
         static rr_lag::Room drawRoom{9000000}, gameRoom{6000000}; static int64_t latched = 0;
         static int queued = 0, patience = 30, skips = 0; static bool skip = false;
-        static bool use() { static const bool yes = rr_lag::setting("PS2_LAG_LATE"); return yes && rr_hud::racing; }
+        // All this leaves little room, and a phone whose GPU is busy has none: pictures come late and the race looks slower than before
+        // (#699, #721 right after the update to 1.0.5; #721's GPU was waited for all the time, at the lowest resolution). So it is watched:
+        // two bad stretches of 3 s in a row and pictures are taken as 1.0.4 took them, until the app is opened again. PS2_LAG_WATCH=0: no.
+        static bool tooTight = false;
+        static void watch(int64_t every, bool noPicture)
+        {
+            static const bool on = [] { const char *v = std::getenv("PS2_LAG_WATCH"); return !(v && *v == '0'); }();
+            static int64_t since = 0; static int turns = 0, none = 0, bad = 0, told = 0, part = 0; static uint64_t frames = 0, waits = 0;
+            const int64_t now = rr_lag::now(); const uint64_t f = rr_touch::gpuFrames.load(std::memory_order_relaxed), w = rr_touch::gpuWaits.load(std::memory_order_relaxed);
+            if (!since || now - since > 6000000000) { since = now; turns = none = bad = part = 0; frames = f; waits = w; return; } // a race begins
+            ++turns; none += noPicture;
+            if (now - since < 3000000000) return;
+            const double took = double(now - since) * 1e-9, full = took * 1e9 / double(every), share = f > frames ? double(w - waits) / double(f - frames) : 0;
+            const int fps = rr_gfx::get(rr_gfx::gFps); const double wish = fps == 1 ? 30 : fps == 2 ? 90 : fps == 3 ? 120 : fps == 4 ? 45 : 60, due = std::min(wish, full / took) * took, got = turns - none;
+            const bool tight = turns < full * 0.93 || got < due * 0.9 || share > 0.25;
+            since = now; frames = f; waits = w; const int t = turns, g = int(got); turns = none = 0;
+            if (++part <= 2) return; // the first seconds still load
+            bad = tight ? bad + 1 : 0;
+            if (tight && told++ < 20) std::fprintf(stderr, "[lag] tight: %d of %d refreshes drawn, %d of %d pictures new, %d%% waited for the GPU%c", t, int(full), g, int(due), int(share * 100), 10);
+            if (on && bad >= 2) { tooTight = true; std::fprintf(stderr, "[lag] no room on this phone: pictures are taken at once from here on%c", 10); }
+        }
+        static bool use() { static const bool yes = rr_lag::setting("PS2_LAG_LATE"); return yes && !tooTight && rr_hud::racing; }
         static void before()
         {
             known = false;
@@ -384,6 +405,17 @@ namespace android_display
             const EGLint names[2] = {EGL_COMPOSITE_DEADLINE_ANDROID, EGL_COMPOSITE_INTERVAL_ANDROID}; EGLnsecsANDROID v[2]{};
             if (!timing || timing(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), 2, names, v) != EGL_TRUE || v[0] <= 0 || v[1] < 4000000 || v[1] > 40000000) return now;
             every = v[1];
+            // Where drawing already takes most of a refresh there is nothing to win by starting late, only pictures to lose (owner phone, 60 Hz,
+            // 9 to 16 ms of 16.7: 2 to 6 late ones in 3 s, none when started at once): then at once, as 1.0.4. Back after 10 s with room.
+            // PS2_LAG_SPARE=0: no.
+            static const bool spare = [] { const char *value = std::getenv("PS2_LAG_SPARE"); return !(value && *value == '0'); }();
+            static bool full = false; static int64_t roomy = 0; const int64_t drawn = draw + drawRoom.now;
+            if (drawn * 20 > every * 9) roomy = now; // 45 %
+            if (spare && full != (full ? now - roomy < 10000000000 : drawn * 20 > every * 12)) // 60 %
+            {
+                full = !full; static int told = 0; if (told++ < 20) std::fprintf(stderr, "[lag] drawing takes %.1f of %.1f ms: pictures begin %s%c", double(drawn) * 1e-6, double(every) * 1e-6, full ? "at once" : "late", 10);
+            }
+            if (full) return now;
             // Slides there at most 0.1 ms a picture, as the game's vsyncs can follow. last: the moment before, carried on by whole refreshes.
             static int64_t last = 0; const int64_t want = v[0] - draw - 4000000 - drawRoom.now; // 4 ms to spare: 2.5 of them for a picture that comes late (grace)
             if (last > 0 && now - last < 100000000)
@@ -429,7 +461,7 @@ namespace android_display
         const int64_t at = late::next(rr_lag::now(), every); if (!GetAndroidApp()->destroyRequested) wait(at, false);
         if (every && rr_hud::racing && rr_lag::needed.load() > 0) // a picture about to be finished is waited for a moment, or the one before shows twice
             for (int i = 0; !hw_share::look() && hw_share::expected() && rr_lag::now() < at + late::grace; ++i) std::this_thread::sleep_for(std::chrono::microseconds(300));
-        if (every && rr_hud::racing && rr_lag::needed.load() > 0) { late::gameRoom.turn(!hw_share::look()); rr_lag::room = late::gameRoom.now; } // no finished picture at this refresh
+        if (every && rr_hud::racing && rr_lag::needed.load() > 0) { const bool none = !hw_share::look(); late::gameRoom.turn(none); rr_lag::room = late::gameRoom.now; late::watch(every, none); } // none: no finished picture at this refresh
         if (static const bool tell = rr_lag::on(); tell && every)
             if (static int turn = 0; ++turn % 180 == 0) std::fprintf(stderr, "[lag] the loop: picture needs %.1f after the vsync, drawing %.1f, every %.2f ms; room %.1f (%d missed), %.1f (%d late)%c", double(rr_lag::needed.load()) * 1e-6, double(late::draw) * 1e-6, double(every) * 1e-6, double(late::gameRoom.now) * 1e-6, late::gameRoom.misses, double(late::drawRoom.now) * 1e-6, late::drawRoom.misses, 10);
         if (every) { rr_lag::pickEvery = every; rr_lag::pickAt = at; } else rr_lag::pickAt = 0;

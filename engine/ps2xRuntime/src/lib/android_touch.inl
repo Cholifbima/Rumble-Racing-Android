@@ -719,7 +719,17 @@ namespace android_touch
             // Between the arrows and the screen's edge is the arrow too: a thumb that landed there did nothing until it slid (#600).
             const float from = padX - 0.27f * padS, to = padX + 0.27f * padS, at = steer->start.x;
             const bool arrows = (at > from || from < 0.10f * W) && (at < to || to > 0.90f * W) && std::abs(steer->start.y - padY) < 0.20f * padS;
-// An arrow is a full turn, like the d-pad; the drag is analog.
+// For "the left arrow answers badly" (#600, #726: in the game both sides turn alike, measured): how the thumbs come down, for the reports.
+            static int last = -1, side[2]{}, quick[2]{}, count = 0, was = 0; static double since = 0, held = 0; static float far[2]{};
+            if (steer->id != last || steer->since != since)
+            {
+                if (was && held < 0.06) ++quick[was - 1];
+                last = steer->id; since = steer->since; was = !arrows ? 0 : at < padX ? 1 : 2;
+                if (was) { ++side[was - 1]; far[was - 1] += at / W; }
+                if (++count % 40 == 0) std::fprintf(stderr, "[touch] steering: left %d (%d very short, at %.3f), right %d (%d, at %.3f), beside the arrows %d%c", side[0], quick[0], side[0] ? double(far[0] / side[0]) : 0.0, side[1], quick[1], side[1] ? double(far[1] / side[1]) : 0.0, count - side[0] - side[1], 10);
+            }
+            held = t - since;
+            // An arrow is a full turn, like the d-pad; the drag is analog.
             if (analog)
             {
                 const Vector2 m = stickMiddle(*steer); const float d = (steer->now.x - m.x) / ring;

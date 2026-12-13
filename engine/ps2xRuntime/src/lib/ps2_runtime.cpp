@@ -2232,7 +2232,10 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
 {
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     ensureGuestHeapInitializedLocked();
-    return allocateGuestBlockLocked(size, alignment);
+    const uint32_t at = allocateGuestBlockLocked(size, alignment);
+    static const bool tell = std::getenv("PS2_TEST_HEAP") != nullptr; // where our own pieces of the guest's memory lie
+    if (tell) std::fprintf(stderr, "[ours] %x+%x (heap %x-%x)\n", at, size, m_guestHeapBase, m_guestHeapLimit);
+    return at;
 }
 
 uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
@@ -2400,6 +2403,14 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     {
         return 0u;
     }
+
+    // From the megabyte below 100000, the kernel's on a PS2, where no game is loaded and none allocates. They used to come from
+    // guestMalloc: but a game with its own malloc (Rumble Racing: 120E60, from the end of its program on) hands out that same memory.
+    // Its 4 stacks (24B010-25B010) lay in the replay's recording, and the sound's callback wrote over it 60 times a second: the
+    // replay stopped or drove off after about a minute of changing steering (reports #740-#749).
+    static const bool apart = [] { const char *v = std::getenv("PS2_STACKS_APART"); return !v || *v != '0'; }();
+    if (static std::atomic<uint32_t> next{0x80000u}; apart)
+        if (const uint32_t at = next.fetch_add(allocSize); at + allocSize <= 0xC0000u) return at + allocSize - 0x10u;
 
     // Use tracked, disjoint allocations instead of taking stacks from the top
     // of RAM, where SetupThread places the application's main stack.
@@ -2904,7 +2915,7 @@ void PS2Runtime::run()
             rr_touch::wide = view / (4.0f / 3);
             if (shape == 4) aspect = full; // stretched, the menus too
             else if (frames > 3) aspect = view;
-            else if (const uint32_t film = rr_touch::filmTime.load(); film && rr_touch::now() - film < 400 && rr_gfx::get(rr_gfx::gFilms) && wide && shape < 3) aspect = view;
+            else if (const uint32_t film = rr_touch::filmTime.load(); film && rr_touch::now() - film < 1500 /* 400: a slow phone went back to 4:3 whenever one frame took longer (#729, a guess); a still picture ends it at once (rumble_picture.cpp) */ && rr_gfx::get(rr_gfx::gFilms) && wide && shape < 3) aspect = view;
             rr_hud::racing = phase == 4 && !menu && m_memory.getRDRAM()[0x1f21d0] == 1;
             rr_touch::hud = frames > 3 ? view / (4.0f / 3) : 1.0f;
         }

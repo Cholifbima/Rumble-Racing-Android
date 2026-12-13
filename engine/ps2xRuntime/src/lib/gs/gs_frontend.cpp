@@ -1317,8 +1317,61 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
     writeRegisterUnlocked(regAddr, value);
 }
 
+// local: a damaged 3D list makes the VU send its own data (floats) as GS registers. The PS2's registers have bits that are always
+// zero; a value with one of them set is such rubbish and is not taken. Otherwise one bad list left the fog, the colour clamp, the
+// dithering and the palette place wrong for good, and drew into over a hundred made-up targets (0.5 -> 2.8 GB; #694, #474).
+// PS2_GS_REG_GUARD=0: taken as before. PS2_TEST_GSJUNK=n: such writes after every n-th FRAME write (a test).
+namespace
+{
+uint64_t registerZeroBits(uint8_t reg)
+{
+    switch (reg)
+    {
+    case GS_REG_TEXCLUT: return ~0x3FFFFFull;
+    case GS_REG_SCANMSK: return ~3ull;
+    case GS_REG_DIMX: return 0x8888888888888888ull;
+    case GS_REG_DTHE: case GS_REG_COLCLAMP: case GS_REG_PABE: case GS_REG_FBA_1: case GS_REG_FBA_2: return ~1ull;
+    case GS_REG_FOGCOL: return ~0xFFFFFFull;
+    case GS_REG_TEXA: return ~0xFF000080FFull;
+    case GS_REG_FRAME_1: case GS_REG_FRAME_2: return 0xC0C0FE00ull;
+    case GS_REG_ZBUF_1: case GS_REG_ZBUF_2: return ~0x13F0001FFull; // the game writes the whole format (31)
+    case GS_REG_SCISSOR_1: case GS_REG_SCISSOR_2: return 0xF800F800F8007800ull; // and 8005 once
+    case GS_REG_XYOFFSET_1: case GS_REG_XYOFFSET_2: return 0xFFFF0000FFFF0000ull;
+    case GS_REG_ALPHA_1: case GS_REG_ALPHA_2: return ~0xFF000000FFull;
+    case GS_REG_TEST_1: case GS_REG_TEST_2: return ~0x7FFFFull;
+    case GS_REG_CLAMP_1: case GS_REG_CLAMP_2: return ~0xFFFFFFFFFFFull;
+    case GS_REG_BITBLTBUF: return 0xC0C0C000C0C0C000ull;
+    case GS_REG_TRXPOS: return 0xE000F800F800F800ull;
+    case GS_REG_TRXREG: return 0xFFFFF000FFFFF000ull;
+    case GS_REG_TRXDIR: return ~3ull;
+    default: return 0;
+    }
+}
+bool registerRubbish(uint8_t reg, uint64_t value)
+{
+    const uint64_t bad = value & registerZeroBits(reg); if (!bad) return false;
+    static const bool on = [] { const char *v = std::getenv("PS2_GS_REG_GUARD"); return !v || *v != '0'; }();
+    static std::atomic<uint32_t> seen{0}; const uint32_t n = ++seen;
+    if (n <= 12 || (n & (n - 1)) == 0) std::fprintf(stderr, "[gs] rubbish for register %x: %016llx, %s (%u so far)%c", unsigned(reg), (unsigned long long)value, on ? "not taken" : "taken", n, 10);
+    return on;
+}
+}
+
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    if (registerRubbish(regAddr, value)) return;
+    static const uint32_t junkEvery = [] { const char *v = std::getenv("PS2_TEST_GSJUNK"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+    if (junkEvery && (regAddr == GS_REG_FRAME_1 || regAddr == GS_REG_FRAME_2))
+    {
+        static uint32_t count = 0, x = 2654435761u; static bool busy = false;
+        if (!busy && ++count % junkEvery == 0)
+        {
+            const auto f = [&] { x ^= x << 13; x ^= x >> 17; x ^= x << 5; const float v = (float(x % 20001) - 10000.0f) / 317.0f; uint32_t b; std::memcpy(&b, &v, 4); return uint64_t(b); };
+            busy = true;
+            for (const uint8_t r : {GS_REG_FRAME_1, GS_REG_TEXCLUT, GS_REG_SCANMSK, GS_REG_DIMX, GS_REG_COLCLAMP, GS_REG_FOGCOL, GS_REG_FBA_1, GS_REG_TEXA}) writeRegisterUnlocked(r, f() | f() << 32);
+            busy = false;
+        }
+    }
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||

@@ -1,3 +1,4 @@
+#include <map>
 // Opt-in retail development autopilot. Executes the owned game's recompiled AI;
 // contains no decompiled implementation, routes, or game assets.
 #include "game_overrides.h"
@@ -25,6 +26,7 @@
 #include <set>
 #include <sstream>
 #include <locale>
+void rumbleWatch(uint8_t *ram, uint32_t at); // rumble_watch.inl (PC)
 
 namespace rumble_pickup_diagnostics
 {
@@ -669,6 +671,14 @@ namespace
     {
         auto s = directRace;
         if (!s || s->runtime != runtime) throw std::runtime_error("Rumble direct race owner changed");
+        // PS2_TEST_AGAIN=2 (a test, with PS2_RUMBLE_DEV_FINISH): out of the race through the results, and the next track from the menus.
+        static const bool onwards = [] { const char *v = std::getenv("PS2_TEST_AGAIN"); return v && *v == '2'; }(); static int idle = 0; static bool next_ = false;
+        if (s->started && onwards && ctx->pc == 0x183c10)
+        {
+            idle = word(ram, 0x1f21e4) == 4 && word(ram, 0x1f28fc) ? idle + 1 : 0; static uint32_t seen = 0; const uint32_t f = word(ram, 0x1f28fc) & 0x1ffffff; uint16_t m = 0; if (f) std::memcpy(&m, ram + f, 2);
+            if (m != seen) { std::fprintf(stderr, "[again] menu %u phase %u%c", m, word(ram, 0x1f21e4), 10); seen = m; }
+            if (m != 0 && m != 1974 && m != 2000 && idle > 150) { idle = 0; next_ = true; s->started = false; s->track = (s->track + 5) % 15; std::fprintf(stderr, "[again] next track %u%c", unsigned(s->track), 10); }
+        }
         if (s->started || ctx->pc != 0x183c10) { s->cycle(ram, ctx, runtime); return; }
         const auto fe = checked(word(ram, 0x1f28fc), 0x1040);
         const auto config = checked(word(ram, 0x1f21c0), 0x38);
@@ -676,7 +686,7 @@ namespace
         std::memcpy(&menu, ram + fe, 2); std::memcpy(&next, ram + fe + 4, 2);
         // FE_PrepData queues menu100; the first cycle has not applied that
         // transition yet. Its phase4 marker confirms all preparation finished.
-        if (word(ram, 0x1f21e4) != 4 || (menu != 100 && next != 100))
+        if (!next_ && (word(ram, 0x1f21e4) != 4 || (menu != 100 && next != 100)))
             throw std::runtime_error("Rumble direct race requires initialized frontend");
         // Verified single-player Single Race fields consumed by FE_PrepareRace.
         // No unlock records, file data or memory-card saves are changed.
@@ -1194,6 +1204,232 @@ namespace
     }
     void drawListGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { listCheck(ram, "draw"); drawListNext(ram, ctx, runtime); }
     void addListGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { listCheck(ram, "add"); addListNext(ram, ctx, runtime); }
+    // The other particles (smoke, dust, the power-ups' fire): emitters on the list at word 1F0F14 (next at +0), moved by 134830 once a step
+    // through 131E30. An emitter holds +4 its kind (0 to 3), +170 the oldest particle, +174 room for how many, +178 how many are in play, +184
+    // where they are (0x80 bytes each; kind 2 0x110, kind 3 0xC0). realme RMX2101, 1.0.5 (#718, #719, So Refined, endless power-ups): stopped
+    // for good in 131E30's loop over the particles (13209C), throwing at a wild address each time round, the race clock overwritten by then:
+    // an emitter with rubbish in it, whose "particles" are written all over the RAM. Who writes the rubbish is not known. So the list is
+    // looked at before every step, and an emitter that cannot be one is taken out; what it held is logged. PS2_SMOKE_GUARD=0 leaves it
+    // alone, PS2_TEST_SMOKE=n spoils one every n seconds (a test).
+    PS2Runtime::RecompiledFunction smokeNext, puffNext; int smokeTold = 0;
+    bool smokeGood(uint8_t *ram, uint32_t e)
+    {
+        if ((e & 15) || e < 0x100000 || e > 0x2000000 - 0x190) return false;
+        const uint32_t kind = word(ram, e + 4), size = kind == 2 ? 0x110 : kind == 3 ? 0xc0 : 0x80, first = word(ram, e + 0x170), room = word(ram, e + 0x174), live = word(ram, e + 0x178), at = word(ram, e + 0x184);
+        if (kind > 3 || room > 0x4000 || (first && first >= room) || live > room) return false;
+        return !live || (!(at & 15) && at >= 0x80000 && at < 0x2000000 && at + room * size <= 0x2000000);
+    }
+    void smokeTell(uint8_t *ram, uint32_t e, const char *who, uint32_t from)
+    {
+        if (smokeTold++ >= 6) return;
+        std::fprintf(stderr, "[smoke] %s: emitter %x is none, left out (clock %u, from %x):", who, e, word(ram, 0x1f22b8), from);
+        if (!(e & 3) && e >= 0x80000 && e < 0x2000000 - 0x190) for (uint32_t k = 0; k < 0x190; k += 4) std::fprintf(stderr, "%s%x", k % 16 ? " " : " | ", word(ram, e + k));
+        std::fputc(10, stderr);
+    }
+    bool smokeOn() { static const bool on = [] { const char *v = std::getenv("PS2_SMOKE_GUARD"); return !v || *v != '0'; }(); return on; }
+    void heapCheck(uint8_t *ram); bool heapTest();
+    std::set<uint32_t> smokeGone, smokeLive; // given back or taken out; made and still there (since the last empty list)
+    // Cars and tracks keep the address of their emitters. One taken off the list is therefore also made empty (if it was one once): no
+    // particles at address 0, so whoever still holds it marks, draws and frees nothing (the owner's phone, PS2_TEST_SMOKE_STEP: a flag written through
+    // the rubbish address turned the draw function 1C1A20 at 1ED904 into 3C1A20).
+    void smokeEmpty(uint8_t *ram, uint32_t e, const char *who, uint32_t from)
+    {
+        smokeTell(ram, e, who, from); e &= 0x1ffffff;
+        if (!smokeLive.count(e) || smokeGood(ram, e) || e > 0x2000000 - 0x190) return;
+        for (uint32_t k : {0x170u, 0x178u, 0x180u, 0x184u}) put(ram, e + k, 0);
+        put(ram, e + 0x174, 1);
+    }
+    void smokeSweep(uint8_t *ram)
+    {
+        uint32_t from = 0x1f0f14, n = 0;
+        for (uint32_t e = word(ram, from); e && smokeOn(); e = word(ram, from = e))
+            if (++n > 4096 || !smokeGood(ram, e)) { smokeEmpty(ram, e, n > 4096 ? "endless list" : "list", from); smokeLive.erase(e & 0x1ffffff); smokeGone.insert(e & 0x1ffffff); const uint32_t next = n <= 4096 && !(e & 15) && e >= 0x100000 && e < 0x1fff000 ? word(ram, e) : 0; put(ram, from, next && smokeGood(ram, next) ? next : 0); break; } // the ones after it stay, when it still leads to them
+    }
+    void smokeGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t test = [] { const char *v = std::getenv("PS2_TEST_SMOKE"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+        if (ctx->pc == 0x134830)
+        {
+            if (static uint32_t last = 0; test && word(ram, 0x1f22b8) / (1200 * test) != last)
+                if (const uint32_t e = word(ram, 0x1f0f14); e && smokeGood(ram, e)) { last = word(ram, 0x1f22b8) / (1200 * test); put(ram, e + 0x178, 0x3c75c28f); put(ram, e + 0x184, 0xbc75c28f); std::fprintf(stderr, "[smoke] test: %x spoiled%c", e, 10); }
+            if (heapTest()) heapCheck(ram);
+            smokeSweep(ram);
+            // The tint of everything lit (cars, poles) in the drawing context (word 1E9BA0, +4D0): four times 128, set by 12D750 when a race
+            // loads and by nothing else (50 races watched). A stray write there makes every car black until the next race (#858, the same
+            // picture made by hand with PS2_TEST_RAM_CLEAR=1f0dc0). Put back, and marked as changed (+600, bit 27) so VU1 gets it again.
+            if (const uint32_t c = word(ram, 0x1e9ba0) & 0x1ffffff; smokeOn() && c >= 0x100000 && c < 0x1fff000)
+                for (int k = 0; k < 16; k += 4)
+                    if (word(ram, c + 0x4d0 + k) != 0x43000000)
+                    {
+                        static int told = 0; if (told++ < 6) std::fprintf(stderr, "[tint] the cars' colour was overwritten: %x %x %x %x (clock %u), put back%c", word(ram, c + 0x4d0), word(ram, c + 0x4d4), word(ram, c + 0x4d8), word(ram, c + 0x4dc), word(ram, 0x1f22b8), 10);
+                        for (int i = 0; i < 16; i += 4) put(ram, c + 0x4d0 + i, 0x43000000);
+                        put(ram, c + 0x600, word(ram, c + 0x600) | 0x8000000); break;
+                    }
+#if defined(_WIN32)
+            if (static bool cleared = false; !cleared && word(ram, 0x1f22b8) > 15000) // PS2_TEST_RAM_CLEAR=hex[+length]: those bytes become 0 in a race (16)
+                if (cleared = true; const char *v = std::getenv("PS2_TEST_RAM_CLEAR"))
+                {
+                    char *e; const uint32_t at = uint32_t(std::strtoul(v, &e, 16)), n = *e == '+' ? uint32_t(std::strtoul(e + 1, nullptr, 16)) : 16u;
+                    std::fprintf(stderr, "[test] %x bytes at %x cleared (drawing context %x), held", n, at, word(ram, 0x1e9ba0));
+                    for (uint32_t k = 0; k < n; k += 4) { std::fprintf(stderr, " %x", word(ram, at + k)); put(ram, at + k, 0); }
+                    std::fputc(10, stderr);
+                    if (at == 0x1f0dc0 && n == 16) put(ram, 0x1f0ef0, word(ram, 0x1f0ef0) | 0x8000000); // the cars' tint in the drawing context: told to be sent again
+                }
+            if (static bool set = false; !set && word(ram, 0x1f22b8) > 12000) // PS2_TEST_RAM_WATCH=hex: who writes there in a race
+                if (set = true; const char *v = std::getenv("PS2_TEST_RAM_WATCH")) rumbleWatch(ram, uint32_t(std::strtoul(v, nullptr, 16)));
+#endif
+        }
+        smokeNext(ram, ctx, runtime);
+    }
+    // Emitters live on the game's common heap: 1300F0 makes one (and its particles), 1304B0 gives both back. Whoever still holds one
+    // given back writes particles into memory that is something else's by then. So those given back are remembered until 1300F0 makes
+    // one there again, and neither new particles (131150, 130510) nor a step (131E30) reach them. PS2_SMOKE_GUARD=0: as before.
+    PS2Runtime::RecompiledFunction smokeMake, smokeDrop, smokeStep, onePuff, smokeNone, smokeDraw;
+    void onSmokeMake(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x1300f0) { smokeMake(ram, ctx, runtime); return; }
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); smokeMake(ram, ctx, runtime); }
+        const uint32_t e = getRegU32(ctx, 2) & 0x1ffffff; smokeGone.erase(e); if (e) smokeLive.insert(e);
+#if defined(_WIN32)
+        static const uint32_t seen = [] { const char *v = std::getenv("PS2_TEST_WATCH"); return v ? uint32_t(std::strtoul(v, nullptr, 16)) : 0u; }(); if (seen && e == seen) rumbleWatch(ram, e); // a test: who writes this emitter
+#endif
+    }
+    // 134A40 empties both lists as a race is set up and as it ends, without giving anything back (the heap goes as a whole): an emitter
+    // from before is nobody's from here on, whoever still holds it.
+    void onSmokeNone(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc == 0x134a40) { smokeLive.clear(); smokeGone.clear(); } smokeNone(ram, ctx, runtime); }
+    // 134C40 draws what is on the list. One that went bad in the step just before was left out of that step but drawn all the same: the
+    // picture's list of millions of particles ran over the RAM, with [vif] rubbish as in #754 (owner phone, PS2_TEST_SMOKE_STEP).
+    void onSmokeDraw(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc == 0x134c40) smokeSweep(ram); smokeDraw(ram, ctx, runtime); }
+    void onSmokeDrop(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // A spoiled one: 1304B0 frees the address at +184, rubbish by then, and the heap breaks (the owner's phone, test PS2_TEST_SMOKE_STEP:
+        // rubbish in the draw list 0.2 s after the emitter was taken off). Its particles stay allocated instead.
+        if (const uint32_t e = getRegU32(ctx, 4) & 0x1ffffff; ctx->pc == 0x1304b0 && smokeOn() && e >= 0x100000 && e < 0x2000000 - 0x190 && !smokeGood(ram, e)) { smokeTell(ram, e, "given back", getRegU32(ctx, 31)); put(ram, e + 0x180, 0); put(ram, e + 0x184, 0); }
+        if (ctx->pc == 0x1304b0) { if (smokeGone.size() > 4096) smokeGone.clear(); smokeGone.insert(getRegU32(ctx, 4) & 0x1ffffff); smokeLive.erase(getRegU32(ctx, 4) & 0x1ffffff); }
+        smokeDrop(ram, ctx, runtime);
+    }
+    // Who wrote the rubbish (found 2026-12-13 with rumble_watch.inl: the write to an emitter's first words, the same in three runs): the
+    // power-up icons of the game's HUD. A player's icons (word gp-2820 + 640 + D20 x player): +BB0 the two held (kind, then at +4 the
+    // picture's object), how many at +C3C; +BC0 the seven in use (12 bytes each), how many at +C40. 17F790 calls 1D4270 (player, which of
+    // the two) when one is used; 1D3570, jumped to from there, moves that icon to those in use and never asks whether there is one. On the
+    // PS2 there always is: a power-up in the hand was picked up. The Nitro button of the touch controls and the cheats put one there by
+    // themselves, so the object was 0: 1D6600 took the number of its next step from word 11E0, 0 in a first race, anything later on, and
+    // copied 0xB0 bytes to 60 + E0 x that: an emitter, the race clock (#718, #754, #755, #762). Nothing to move, then. (Once in a while a race without either does it too, only with the lower door 1D6600: seen twice in 110 s.) PS2_ICON_GUARD=0: as before.
+    PS2Runtime::RecompiledFunction iconUse;
+    void iconGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2_ICON_GUARD"); return !v || *v != '0'; }();
+        if (ctx->pc == 0x1d4270)
+        {
+            const uint32_t hud = (word(ram, getRegU32(ctx, 28) - 0x2820) + getRegU32(ctx, 4) * 0xd20 + 0x640) & 0x1ffffff, n = getRegU32(ctx, 5), held = word(ram, hud + 0xc3c), used = word(ram, hud + 0xc40), object = n < 2 ? word(ram, hud + 0xbb4 + n * 8) & 0x1ffffff : 0;
+            const bool bad = n >= 2 || held > 2 || n >= held || used >= 7 || object < 0x100000;
+            static uint32_t calls = 0, none = 0; ++calls; none += bad;
+            if (heapTest()) std::fprintf(stderr, "[icon] hud %x uses %u: held %d in use %d object %x clock %u%c", hud, n, int(held), int(used), object, word(ram, 0x1f22b8), 10);
+            if (bad && (none <= 5 || none % 100 == 0)) std::fprintf(stderr, "[icon] power-up %u used without its icon (held %d, in use %d, object %x, clock %u; %u of %u)%c", n, int(held), int(used), object, word(ram, 0x1f22b8), none, calls, 10);
+            if (bad && on) { ctx->pc = getRegU32(ctx, 31); return; }
+        }
+        iconUse(ram, ctx, runtime);
+    }
+    // 1D6600 adds a step (a1) to an object (a0), for all twelve of the icons' moves (some jump to 1D2910 above it, past a hook there): to none, none.
+    PS2Runtime::RecompiledFunction iconMoves;
+    void iconMovesGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2_ICON_GUARD"); return !v || *v != '0'; }();
+        if (const uint32_t o = getRegU32(ctx, 4) & 0x1ffffff; on && ctx->pc == 0x1d6600 && (o < 0x100000 || word(ram, o + 0x11e0) > 19))
+        {
+            static int told = 0; if (told++ < 10) std::fprintf(stderr, "[icon] no object for a move (%x, step %u, from %x, clock %u)%c", o, word(ram, o + 0x11e0), getRegU32(ctx, 31), word(ram, 0x1f22b8), 10);
+            ctx->pc = getRegU32(ctx, 31); return;
+        }
+        iconMoves(ram, ctx, runtime);
+    }
+    // PS2_TEST_HEAP=1 (a test): every piece of the common heap (120E60 gives, 121230 takes back) with who asked; a listed emitter that is
+    // not a piece of it, or whose particles are not, is named once with who gave it back.
+    struct Piece { uint32_t size, by; }; std::map<uint32_t, Piece> pieces; std::map<uint32_t, Piece> givenBack; PS2Runtime::RecompiledFunction heapGive, heapTake; std::mutex heapLock;
+    bool heapTest() { static const bool on = std::getenv("PS2_TEST_HEAP") != nullptr; return on; }
+    void onHeapGive(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x120e60) { heapGive(ram, ctx, runtime); return; }
+        const uint32_t size = getRegU32(ctx, 4), by = getRegU32(ctx, 31);
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); heapGive(ram, ctx, runtime); }
+        const uint32_t at = getRegU32(ctx, 2) & 0x1ffffff; std::lock_guard l(heapLock);
+        if (!at) { std::fprintf(stderr, "[heap] none left: %x asked by %x (clock %u)%c", size, by, word(ram, 0x1f22b8), 10); return; }
+        static int told = 0;
+        if (auto i = pieces.lower_bound(at + 1); i != pieces.begin()) { --i; if (i->first + i->second.size > at && told++ < 20) std::fprintf(stderr, "[heap] %x+%x for %x lies in %x+%x of %x%c", at, size, by, i->first, i->second.size, i->second.by, 10); }
+        if (auto i = pieces.upper_bound(at); i != pieces.end() && i->first < at + size && told++ < 20) std::fprintf(stderr, "[heap] %x+%x for %x runs into %x+%x of %x%c", at, size, by, i->first, i->second.size, i->second.by, 10);
+        if (static int high = 0; at + size > 0x1f00000u && at < 0x1f40000u && high++ < 20) std::fprintf(stderr, "[heap] %x+%x for %x lies where the runtime keeps its RPC packets (1F00000)%c", at, size, by, 10);
+        pieces[at] = {size, by}; givenBack.erase(at);
+    }
+    void onHeapTake(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == 0x121230)
+        {
+            const uint32_t at = getRegU32(ctx, 4) & 0x1ffffff, by = getRegU32(ctx, 31); std::lock_guard l(heapLock); static int told = 0;
+            if (auto i = pieces.find(at); i != pieces.end()) { givenBack[at] = {i->second.size, by}; pieces.erase(i); }
+            else if (at && told++ < 20) { auto g = givenBack.find(at); std::fprintf(stderr, "[heap] %x given back by %x is no piece%s%x (clock %u)%c", at, by, g == givenBack.end() ? "" : ", given back before by ", g == givenBack.end() ? 0u : g->second.by, word(ram, 0x1f22b8), 10); }
+        }
+        heapTake(ram, ctx, runtime);
+    }
+    void heapCheck(uint8_t *ram)
+    {
+        static std::set<uint32_t> told; std::lock_guard l(heapLock); uint32_t n = 0;
+        for (uint32_t e = word(ram, 0x1f0f14) & 0x1ffffff; e && n++ < 4096; e = word(ram, e) & 0x1ffffff)
+            for (const uint32_t at : {e, word(ram, e + 0x184) & 0x1ffffff})
+                if (!pieces.count(at) && told.size() < 20 && told.insert(at).second) { auto g = givenBack.find(at); std::fprintf(stderr, "[heap] listed emitter %x: %x is no piece, given back by %x (clock %u)%c", e, at, g == givenBack.end() ? 0u : g->second.by, word(ram, 0x1f22b8), 10); }
+    }
+    PS2Runtime::RecompiledFunction iconStep; // 1D6600, with PS2_TEST_HEAP: where an icon's next step goes, and whose memory that is
+    void iconStepTest(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == 0x1d6600)
+        {
+            const uint32_t o = getRegU32(ctx, 4) & 0x1ffffff, at = word(ram, o + 0x60 + 0x1180), to = o + 0x60 + at * 0xe0; std::lock_guard l(heapLock);
+            static int told = 0; bool own = false; uint32_t pa = 0, ps = 0, pb = 0;
+            if (auto i = pieces.upper_bound(o); i != pieces.begin()) { --i; pa = i->first; ps = i->second.size; pb = i->second.by; own = o >= pa && to + 0xe0 <= pa + ps; }
+            if ((!own || at > 19 || smokeLive.count(pa)) && told++ < 40) std::fprintf(stderr, "[heap] icon %x step %u goes to %x, the piece there %x+%x of %x (count %d, from %x, clock %u)%c", o, at, to, pa, ps, pb, int(word(ram, o + 0x60 + 0x1188)), getRegU32(ctx, 31), word(ram, 0x1f22b8), 10);
+        }
+        iconStep(ram, ctx, runtime);
+    }
+    bool smokeRefused(uint8_t *ram, R5900Context *ctx, const char *who)
+    {
+        const uint32_t e = getRegU32(ctx, 4) & 0x1ffffff; if (!e) return false; // none: the game looks itself
+        const bool gone = smokeGone.count(e) != 0, old = !gone && !smokeLive.count(e), bad = !smokeGood(ram, e);
+        if (!gone && !old && !bad) return false;
+        static int told = 0; if ((gone || old) && told++ < 12) std::fprintf(stderr, "[smoke] %s: emitter %x %s (from %x, clock %u, live %u of %u)%c", who, e, gone ? "was given back already" : "is from before this race", getRegU32(ctx, 31), word(ram, 0x1f22b8), word(ram, e + 0x178), word(ram, e + 0x174), 10);
+        if (bad) smokeTell(ram, e, who, getRegU32(ctx, 31));
+        if (bad && smokeOn()) smokeSweep(ram), smokeEmpty(ram, e, who, getRegU32(ctx, 31)); // off the list at once: it is drawn after this step
+        if (!smokeOn()) return false;
+        ctx->pc = getRegU32(ctx, 31); return true;
+    }
+    void puffGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x131150 || !smokeRefused(ram, ctx, "new particles")) puffNext(ram, ctx, runtime); }
+    void onePuffGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x130510 || !smokeRefused(ram, ctx, "a particle")) onePuff(ram, ctx, runtime); }
+    // PS2_TEST_SMOKE_STEP=n (a test): one emitter is spoiled every n seconds right at the step's door, behind the look at the list.
+    void smokeStepGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const uint32_t test = [] { const char *v = std::getenv("PS2_TEST_SMOKE_STEP"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+        if (ctx->pc == 0x131e30)
+        {
+            const uint32_t e = getRegU32(ctx, 4) & 0x1ffffff;
+            if (static uint32_t last = 0; test && word(ram, 0x1f22b8) / (1200 * test) != last && smokeGood(ram, e)) { last = word(ram, 0x1f22b8) / (1200 * test); put(ram, e + 0x178, 0x3c75c28f); put(ram, e + 0x184, 0xbc75c28f); std::fprintf(stderr, "[smoke] test: %x spoiled at the door%c", e, 10); }
+            // PS2_TEST_SMOKE_COUNT=hex: only the number of particles is rubbish. The loop goes round its own ring that often: no wild write,
+            // the race clock stays right, the picture stands for seconds and then goes on (#747, #748; #756 the same every frame).
+            static const uint32_t many = [] { const char *v = std::getenv("PS2_TEST_SMOKE_COUNT"); return v ? uint32_t(std::strtoul(v, nullptr, 16)) : 0u; }();
+            if (static bool once = false; many && !once && word(ram, 0x1f22b8) > 18000 && word(ram, e + 0x178) && smokeGood(ram, e)) { once = true; put(ram, e + 0x178, many); std::fprintf(stderr, "[smoke] test: %x has %x particles%c", e, many, 10); }
+            if (smokeRefused(ram, ctx, "a step")) return;
+        }
+        smokeStep(ram, ctx, runtime);
+    }
+    // The controllers (list at word 1F0F10, the emitter at +4): 1343D0 writes its speed and size into the emitter, then steps it.
+    PS2Runtime::RecompiledFunction smokeHand;
+    void smokeHandGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == 0x1343d0 && smokeOn())
+            if (const uint32_t c = getRegU32(ctx, 4) & 0x1ffffff; c >= 0x80000 && c < 0x1ffff00 && !(word(ram, c + 0x28) & 4))
+                if (const uint32_t e = word(ram, c + 4) & 0x1ffffff; !smokeLive.count(e) || !smokeGood(ram, e))
+                {
+                    static int told = 0; if (told++ < 6) std::fprintf(stderr, "[smoke] controller %x holds %s emitter %x, left alone (clock %u)%c", c, smokeGone.count(e) ? "a given back" : smokeLive.count(e) ? "a bad" : "an old", e, word(ram, 0x1f22b8), 10);
+                    ctx->pc = getRegU32(ctx, 31); return;
+                }
+        smokeHand(ram, ctx, runtime);
+    }
     // Particle emitters (a second freeze, owner phone): 173C10(dt) runs 172A30(emitter, dt) for each emitter on the list at
     // word 1F273C (1CD740 calls it too). 172A30 takes f20 = emitter+18 * dt and, while f20 >= emitter+6C, takes f20 -= +6C,
     // asks the pool at emitter+4 for a particle (155F50, returning to 172EFC) and sets it up (172800). Tested (owner phone,
@@ -1282,6 +1518,18 @@ namespace
             drawListNext = runtime.lookupFunction(0x16b4c0); runtime.replaceFunction(0x16b4c0, drawListGuard);
             addListNext = runtime.lookupFunction(0x16ba20); runtime.replaceFunction(0x16ba20, addListGuard);
         }
+        if (runtime.hasFunction(0x134830)) { smokeNext = runtime.lookupFunction(0x134830); runtime.replaceFunction(0x134830, smokeGuard); }
+        if (runtime.hasFunction(0x131150)) { puffNext = runtime.lookupFunction(0x131150); runtime.replaceFunction(0x131150, puffGuard); }
+        if (runtime.hasFunction(0x130510)) { onePuff = runtime.lookupFunction(0x130510); runtime.replaceFunction(0x130510, onePuffGuard); }
+        if (runtime.hasFunction(0x1343d0)) { smokeHand = runtime.lookupFunction(0x1343d0); runtime.replaceFunction(0x1343d0, smokeHandGuard); }
+        if (runtime.hasFunction(0x134a40)) { smokeNone = runtime.lookupFunction(0x134a40); runtime.replaceFunction(0x134a40, onSmokeNone); }
+        if (runtime.hasFunction(0x134c40)) { smokeDraw = runtime.lookupFunction(0x134c40); runtime.replaceFunction(0x134c40, onSmokeDraw); }
+        if (runtime.hasFunction(0x1d4270)) { iconUse = runtime.lookupFunction(0x1d4270); runtime.replaceFunction(0x1d4270, iconGuard); }
+        if (runtime.hasFunction(0x1d6600)) { iconMoves = runtime.lookupFunction(0x1d6600); runtime.replaceFunction(0x1d6600, iconMovesGuard); }
+        if (runtime.hasFunction(0x131e30)) { smokeStep = runtime.lookupFunction(0x131e30); runtime.replaceFunction(0x131e30, smokeStepGuard); }
+        if (runtime.hasFunction(0x1304b0)) { smokeDrop = runtime.lookupFunction(0x1304b0); runtime.replaceFunction(0x1304b0, onSmokeDrop); }
+        if (heapTest() && runtime.hasFunction(0x120e60)) { iconStep = runtime.lookupFunction(0x1d6600); runtime.replaceFunction(0x1d6600, iconStepTest); heapGive = runtime.lookupFunction(0x120e60); runtime.replaceFunction(0x120e60, onHeapGive); heapTake = runtime.lookupFunction(0x121230); runtime.replaceFunction(0x121230, onHeapTake); }
+        if (runtime.hasFunction(0x1300f0)) { smokeMake = runtime.lookupFunction(0x1300f0); runtime.replaceFunction(0x1300f0, onSmokeMake); }
         if (runtime.hasFunction(0x172a30) && runtime.hasFunction(0x155f50)) // the particle loop guard, for everyone
         {
             emitNext = runtime.lookupFunction(0x172a30); runtime.replaceFunction(0x172a30, emitGuard);

@@ -56,6 +56,7 @@ namespace
 }
 
 std::string rumbleVifSource(uint32_t bytes, uint32_t at); // ps2_memory.cpp
+uint32_t rumbleVifRam(uint32_t bytes, uint32_t at);
 
 void PS2Memory::processVIF0Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
@@ -687,6 +688,17 @@ void PS2Memory::processVIF1DataObserved(const uint8_t *data, uint32_t sizeBytes,
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
+            // PS2_TEST_VUSRC=n: the constants (not the double-buffered vertices) sent to VU1 in list n and where in the RAM they come from.
+            if (static const uint32_t seeAt = [] { const char *e = std::getenv("PS2_TEST_VUSRC"); return e ? uint32_t(std::atoi(e)) : 0u; }(); seeAt)
+            {
+                static uint32_t lists = 0, lastPos = 0; if (pos < lastPos) ++lists; lastPos = pos;
+                if (lists >= seeAt && lists < seeAt + 2 && !(imm & 0x8000u) && vn == 3u && vl == 0u && pos + totalBytes <= sizeBytes)
+                {
+                    std::fprintf(stderr, "[vusrc] list %u to %03x x%u from %x:", lists, vuAddr, writeVectorCount, rumbleVifRam(sizeBytes, pos));
+                    for (uint32_t k = 0; k < std::min(totalBytes / 4, 48u); ++k) { float f; std::memcpy(&f, data + pos + k * 4, 4); std::fprintf(stderr, k % 4 ? " %.3g" : " | %.3g", f); }
+                    std::fputc(10, stderr);
+                }
+            }
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
