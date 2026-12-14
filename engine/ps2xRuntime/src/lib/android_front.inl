@@ -281,7 +281,7 @@
         focusList.clear(); // a gamepad goes to the game itself
         if (id == 1300 && pill({right - w * 2 - 0.06f * H, y, w, h}, "Records", false)) mask = 0x80;
         focusList.clear(); focusSet = false;
-        const bool onOnly = id == 1900 || id == 1700 || (id == 1400 && !backOnly); // no way back from there (#735; 197E60, 19A3A0, 1971E0)
+        const bool onOnly = id == 1900 || id == 1800 || id == 1700 || (id == 1400 && !backOnly); // no way back from there (#735; 197E60, 19A3A0, 1971E0; 1800, 19AE10: a Back that did nothing, #1138)
         if ((!onOnly && pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false)) || backKey()) mask = onOnly ? 0x40 : 0x10;
         focusList.clear(); focusSet = false;
         if (!mask && press.released && press.armed)
@@ -446,6 +446,7 @@
         else { RUNTIME_LOG("[menu] no wide pictures beside the disc: made from the 4:3 ones" << std::endl); rr_touch::menuPicture = menuMade; }
     }
     static int frontLast = 0; static double frontShown = 0, pictureSeen = 0; static uint32_t pictureFe = 0;
+    static uint32_t laterMask = 0; static double laterAt = 0; // a tap made while the screen number was away for a moment
     static bool frontMenu()
     {
         auto &m = rr_touch::menu; const uint32_t fe = peek<uint32_t>(0x1f28fc);
@@ -454,7 +455,11 @@
         // up to 0.8 s the buttons of the picture screen last seen stay.
         const auto keepPicture = [&] {
             if (!pictureSeen || GetTime() - pictureSeen > 0.8 || !pictureFe) return false;
-            press.armed = false; broad = 1.10f; italic = true; pictureMenu(pictureFe, frontLast); broad = 1; italic = false; // shown only: a tap now could land on the next screen
+            // A tap that met such a blink was lost: it is kept and given to the same screen when that is back;
+            // never to another one, and not right after a tap that went through.
+            feel(); const double was = tapUntil; const uint32_t mask = tapMask;
+            broad = 1.10f; italic = true; pictureMenu(pictureFe, frontLast); broad = 1; italic = false;
+            if (tapUntil != was) { if (GetTime() - was > 0.8) { laterMask = tapMask; laterAt = GetTime(); RUNTIME_LOG("[front] tap kept: screen " << frontLast << " away for a moment" << std::endl); } tapUntil = was; tapMask = mask; tapMore = 0; }
             publish((GetTime() < tapUntil ? tapMask : 0)); return true;
         };
         if (!fe || !rr_touch::fresh(m.frontTime)) { if (keepPicture()) return true; rr_touch::front = 0; return false; }
@@ -464,7 +469,8 @@
         const bool list = rr_touch::fresh(m.listTime), popup = rr_touch::fresh(m.popupTime);
         const bool ours = list || popup || id == 100 || id == 200 || id == 300 || id == 400 || id == 500 || id == 1100;
         rr_touch::front = ours ? 2 : 1;
-        if (frontLast != id) { frontLast = id; frontShown = GetTime(); press.armed = false; }
+        if (frontLast != id) { frontLast = id; frontShown = GetTime(); press.armed = false; laterMask = 0; }
+        else if (laterMask) { if (GetTime() - laterAt < 1) tap(laterMask); laterMask = 0; }
         pictureSeen = 0;
         broad = 1.10f; italic = true;
         if (popup) popupBox();
@@ -484,7 +490,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.7";
+    static constexpr const char *kNotesVersion = "1.0.8";
     static bool notesDue()
     {
         static int due = -1;
@@ -498,14 +504,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"The track records after a race can be left again.", "The freeze after power-ups and Nitro: cause found and fixed.", "Cars no longer turn black in the middle of a race.",
-             "Replays match your race to the end.", "The picture no longer turns into coloured noise.",
-             "Nitro flames on Low graphics when dust or glow is on.", "Steadier pictures when the graphics chip is busy.",
-             "The FPS panel shows the memory the game really takes."},
-            {"Layar rekor sesudah balapan bisa ditutup lagi.", "Macet sesudah skill dan Nitro: sebabnya ketemu dan diperbaiki.", "Mobil tidak lagi jadi hitam di tengah balapan.",
-             "Replay sama dengan balapanmu sampai akhir.", "Gambar tidak lagi berubah jadi noise warna.",
-             "Api Nitro muncul di grafis Low bila debu atau cahaya nyala.", "Gambar lebih rata saat GPU sedang sibuk.",
-             "Panel FPS menampilkan RAM yang benar-benar dipakai game."}};
+            {"The freeze after picking up many power-ups in one race: fixed.", "The track records after a race can be left again.", "Cars no longer turn black in the middle of a race.",
+             "Replays match your race below 60 FPS and in long races too.", "The picture no longer turns into coloured noise.",
+             "Nitro flames on Low graphics when dust or glow is on.", "Gyro steering no longer pulls to one side, lying down too.",
+             "A black opening film on some PowerVR phones: a fix to try."},
+            {"Macet sesudah mengambil banyak skill dalam satu balapan: diperbaiki.", "Layar rekor sesudah balapan bisa ditutup lagi.", "Mobil tidak lagi jadi hitam di tengah balapan.",
+             "Replay cocok dengan balapanmu, juga di bawah 60 FPS dan balapan panjang.", "Gambar tidak lagi berubah jadi noise warna.",
+             "Api Nitro muncul di grafis Low bila debu atau cahaya nyala.", "Setir gyro tidak lagi menarik ke satu sisi, juga sambil tiduran.",
+             "Film pembuka hitam di sebagian HP PowerVR: perbaikan, mohon dicoba."}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});

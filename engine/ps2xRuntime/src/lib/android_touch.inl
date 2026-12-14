@@ -1114,6 +1114,7 @@ namespace android_touch
             }
             else { held = fe ? 0x40 : 0x840; until = t + 0.1; }
         }
+        if (rr_touch::skipFilm.exchange(false) && !rr_touch::fresh(m.frontTime)) { held = fe ? 0x40 : 0x840; until = t + 0.15; RUNTIME_LOG("[touch] the film is pressed away" << std::endl); } // as a tap would
         publish((t < until ? held : 0) | padNative());
         if (frontSettings) { fingers.clear(); m.slider = -1; held = 0; until = 0; publish(0); return; }
         if (paused) button(iBack, bx, by, 0.15f * H, t < until && held == 0x10, 0.62f);

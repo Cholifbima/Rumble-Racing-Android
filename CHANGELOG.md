@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.8
+
+- **The freeze after picking up many power-ups in one race** (#937, #931). Our mistake since 1.0.6: the icons of picked up power-ups were not cleared any more, and the 15th one wrote over the game's own numbers. Reproduced on PC at the same point; afterwards hundreds of pickups in a row without it
+- **Replays match your race below 60 FPS and in long races too** (#1090). Nitro and power-ups used from the screen could be lost in the replay when the race ran slower than 60 FPS. Such replays now also play smoothly and at the right speed
+- **The "new vehicle unlocked" screens** (#1138): a Back button that did nothing is gone, Continue is the only way on
+- **Gyro steering no longer pulls to one side** (#1092, #1108) when the phone is held far over, such as lying on your side. After a pause, straight ahead is how you hold the phone then. Found by calculation; not yet confirmed by those players
+- **A black opening film on some PowerVR GE8320 phones** (#981, #1047, #1124, #1131): the pictures are made anew after the graphics chip has stood still, and a film that stays frozen is skipped to the menu. **We have no such phone to test on: please tell us whether it helps**
+- Reports sent from the menu carry the last two minutes of the race
+
+Tested on PC and on the development phone (moto g57 power): replays at 23, 41 and 60 FPS with the cars in exactly the same places, 130 pickups in a row without a freeze, the unlock screens, remaking the pictures during a film. Not tested: a real PowerVR phone, and the gyro held by hand lying down. Still open: with all five cheats on at once a replay can part from the race, automatic stunts (#924), water and fire effects, graphics memory on some Mali phones at high resolution (#762), and slow races on PowerVR GE8320 phones (#681).
+
 ## 1.0.7
 
 - **The track records after a race can be left again** (#874, #875, #879 to #881). 1.0.6 removed the Continue button there, because it does nothing when the records are opened from the track page (#775); after a race it is the only way on. Each case shows the button that works now

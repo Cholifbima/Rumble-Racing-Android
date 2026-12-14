@@ -1,6 +1,6 @@
     // local: bug reports. Included by android_touch.inl. Off until the player says yes; nothing leaves the phone before they press Send.
     // A report: a picture of the screen, what the player wrote, this app's own log, the phone's model and the game's settings.
-    static constexpr const char *kVersion = "1.0.7";
+    static constexpr const char *kVersion = "1.0.8";
     // The build, from the time this file was compiled (the whole runtime is one unit): "10.12 19:40". Shown beside the version and
     // sent with reports, so a bug is tied to the APK it was seen in while every open test APK is still 0.4.
     static std::string buildStamp()
@@ -23,7 +23,7 @@
     // fps counts the app's own loop (it stays at 60 when the game slows: report #83); shown counts new game pictures,
     // race the game's race frames and step their mean step (20 = 1/60 s, 40 = 1/30 s), all a second.
     struct Sample { double at; int fps, worst, heat; long memory; int mode, shown, race, step; };
-    static std::deque<Sample> samples;
+    static std::deque<Sample> samples, raced; // raced: the last two minutes of racing, for a report sent from the menu (#917 came without any)
     static std::atomic<int> reportState{0}; // 1 sending, 2 sent, 3 kept for later
     static bool reporting() { return rr_gfx::get(rr_gfx::gReport) == 1; }
 
@@ -274,7 +274,9 @@
             + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform")) + ",\"gpu\":" + jsonText(std::string(gl ? gl : "") + " / " + (glv ? glv : "")) + ",\"track\":" + jsonText(reportTrack);
         std::snprintf(t, sizeof t, ",\"screen\":\"%dx%d\",\"cores\":%ld,\"memoryMB\":%ld,\"menu\":%d,\"phase\":%d,\"raceClock\":%u,\"upSeconds\":%d", int(W), int(H), sysconf(_SC_NPROCESSORS_CONF), long(sysconf(_SC_PHYS_PAGES) / 256), fe ? peek<int16_t>(fe) : -1, peek<uint8_t>(0x1f21e4), peek<uint32_t>(0x1f22b8), int(GetTime())); s += t;
         s += ",\"samples\":[";
-        for (size_t i = 0; i < samples.size(); ++i) { const auto &a = samples[i]; std::snprintf(t, sizeof t, "%s[%d,%d,%d,%d,%ld,%d,%d,%d,%d]", i ? "," : "", int(a.at), a.fps, a.worst, a.heat, a.memory, a.mode, a.shown, a.race, a.step); s += t; }
+        std::vector<Sample> sent; for (const auto &a : raced) if (samples.empty() || a.at < samples.front().at) sent.push_back(a);
+        sent.insert(sent.end(), samples.begin(), samples.end());
+        for (size_t i = 0; i < sent.size(); ++i) { const auto &a = sent[i]; std::snprintf(t, sizeof t, "%s[%d,%d,%d,%d,%ld,%d,%d,%d,%d]", i ? "," : "", int(a.at), a.fps, a.worst, a.heat, a.memory, a.mode, a.shown, a.race, a.step); s += t; }
         s += "]"; const Image image = reportShot; reportShot = {};
         // Visual: the GS capture taken when the form opened goes too, after the report (sendReports), joined by a token.
         std::string capture;
@@ -288,7 +290,7 @@
         std::thread([s, settings, image, capture] {
             std::string all = s + ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"game\":" + jsonText(soundState() + rr_touch::gameLines());
             { const auto d = readFile((rr_path::dir() + kStepsFile).c_str(), 60000); if (!d.empty()) all += ",\"steps\":" + jsonText(std::string(d.begin(), d.end())); }
-            all += ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + ",\"crash\":" + jsonText(output("logcat -b crash -d -v time 2>/dev/null", 30000)) + "}";
+            all += ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null | grep -v -e BLASTBufferQueue -e 'Input event delivered' -e 'Input routeing'").c_str(), 150000)) + ",\"crash\":" + jsonText(output("logcat -b crash -d -v time 2>/dev/null", 30000)) + "}";
             // A JPEG: a race picture is 100 to 250 KB so, 1 MB as a PNG (the reports' database was full after 800). Made in memory: raylib's ExportImage puts
             // the app's own folder before every path on Android, so in 1.0.6 the file was never there and reports came without a picture.
             std::vector<uint8_t> shot;
@@ -545,7 +547,7 @@
                 + ",\"chip\":" + jsonText(property("ro.soc.model") + " " + property("ro.board.platform")) + ",\"gpu\":" + jsonText(gpuName) + ",\"memoryMB\":" + std::to_string(long(sysconf(_SC_PHYS_PAGES) / 256));
             std::string settings; for (const char *n : {"graphics.cfg", "rumble.cfg", "gpu.cfg"}) settings += std::string("[") + n + "]\n" + fileText(n) + "\n";
             s += ",\"settings\":" + jsonText(settings) + ",\"ends\":" + jsonText(lastEnds()) + ",\"crash\":" + jsonText(where) + ",\"game\":" + jsonText(rr_touch::gameLines())
-                + ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null").c_str(), 150000)) + "}";
+                + ",\"log\":" + jsonText(output(("logcat -d -v time --pid=" + std::to_string(getpid()) + " 2>/dev/null | grep -v -e BLASTBufferQueue -e 'Input event delivered' -e 'Input routeing'").c_str(), 150000)) + "}";
             std::vector<uint8_t> body{'R', 'R', 'B', '1'}; const auto size = uint32_t(s.size()); for (int b = 0; b < 4; ++b) body.push_back(uint8_t(size >> 8 * b));
             body.insert(body.end(), s.begin(), s.end());
             const std::string dir = rr_path::dir() + "reports/"; mkdir(dir.c_str(), 0770);
@@ -562,7 +564,7 @@
             gpuName = std::string(gl ? gl : "") + " / " + (glv ? glv : "");
             std::thread(watchPictures).detach();
         }
-        if (!reporting()) { samples.clear(); return; }
+        if (!reporting()) { samples.clear(); raced.clear(); return; }
         if (static bool once = false; !once) { once = true; std::thread([] { crashReports(); sendReports(); }).detach(); }
         // No signal before: try again every two minutes while the game runs.
         if (static double retry = 0; GetTime() > retry) { retry = GetTime() + 120; if (retry > 130 && reportState != 1) std::thread([] { if (reportsWaiting()) sendReports(); }).detach(); }
@@ -577,6 +579,7 @@
             if (from > 0) samples.push_back({t, int(frames / (t - from) + 0.5), int(worst * 1000), int(heat / 1000), resident / 256, g.racing ? g.paused ? 2 : 1 : 0,
                 int(shown / (t - from) + 0.5), int(race / (t - from) + 0.5), race ? steps / race : 0});
             if (samples.size() > 120) samples.pop_front();
+            if (!samples.empty() && samples.back().mode == 1) { raced.push_back(samples.back()); if (raced.size() > 120) raced.pop_front(); }
             if (static const bool tell = std::getenv("PS2_TEST_SHOWN") != nullptr; tell && from > 0 && g.racing) std::fprintf(stderr, "[shown] loop %d, new pictures %d, race frames %d, longest %d ms%c", samples.back().fps, samples.back().shown, samples.back().race, samples.back().worst, 10);
             from = t; frames = 0; worst = 0;
         }

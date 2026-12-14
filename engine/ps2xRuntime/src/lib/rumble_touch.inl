@@ -163,6 +163,8 @@
         if (ctx->pc == 0x173d30)
         {
             if (static const int fixed = [] { const char *v = std::getenv("PS2_TEST_STEP"); return v ? std::atoi(v) : 0; }(); fixed > 0) put(ram, 0x1f22b4, uint32_t(fixed));
+            // PS2_TEST_STEPS=n: every race frame another step, 14 to n, as on a slow phone (a replay plays what was recorded).
+            if (static const uint32_t most = [] { const char *v = std::getenv("PS2_TEST_STEPS"); return v ? uint32_t(std::atoi(v)) : 0u; }(); most > 14 && !replaying(ram)) { static uint32_t r = 99; r = r * 1103515245u + 12345u; put(ram, 0x1f22b4, 14 + (r >> 16) % (most - 13)); }
             static std::FILE *dump = [] { const char *v = std::getenv("PS2_TEST_DUMP"); return v ? std::fopen(v, "wb") : nullptr; }();
             static int dumped = 0;
             if (static bool gridShown = false; !gridShown && (dump || std::getenv("PS2_TEST_STEP")) && word(ram, 0x1f2270))
@@ -282,13 +284,17 @@
         static const uint32_t until = [] { const char *v = std::getenv("PS2_COUNTDOWN_SPLIT"); return uint32_t(v ? std::max(0, std::atoi(v)) : 6000); }();
         static const bool whole = [] { const char *v = std::getenv("PS2_RACE_SPLIT"); return !(v && *v == '0'); }();
         const uint32_t step = word(ram, 0x1f22b4);
-        if (raceSplitting || step <= 20 || step > 120 || !(whole || (until && word(ram, 0x1f22b8) < until))) { raceUpdate(ram, ctx, runtime); return; }
+        const bool dealt = !raceSplitting && smooth.count && replaying(ram); // a replay's pieces, some of them in this picture (onReplayPlay)
+        if (raceSplitting || (!dealt && step <= 20) || step > 120 || !(whole || (until && word(ram, 0x1f22b8) < until))) { raceUpdate(ram, ctx, runtime); return; }
         // Both halves run as guest calls the scheduler takes to the end, even when 166110 leaves for the dispatcher midway
         // (calls through pointers do), then the frame goes on at its return address.
         raceSplitting = true;
         const uint32_t ret = getRegU32(ctx, 31);
-        const uint32_t parts = (step + 19) / 20; // pieces of at most 20, as even as they go: 45 = 15 + 15 + 15, 50 = 17 + 17 + 16
-        const auto piece = [step, parts](uint32_t i) { return step / parts + (i < step % parts ? 1u : 0u); };
+        const uint32_t parts = dealt ? smooth.count : (step + 19) / 20; // pieces of at most 20, as even as they go: 45 = 15 + 15 + 15, 50 = 17 + 17 + 16
+        const uint32_t from = smooth.first; smooth.count = 0;
+        uint32_t ahead = 0; for (uint32_t i = from + parts; dealt && i < smooth.parts; ++i) ahead += smooth.piece[i];
+        const uint32_t clock = word(ram, 0x1f22b8) + ahead; put(ram, 0x1f22b8, clock); // in the race all pieces saw the clock of the last
+        const auto piece = [step, parts, dealt, from](uint32_t i) { return dealt ? smooth.piece[from + i] : step / parts + (i < step % parts ? 1u : 0u); };
         put(ram, 0x1f22b4, piece(0));
         const auto half = [&](std::function<void(const R5900Context &, R5900Context &)> done) {
             GuestInvocation call{};
@@ -302,7 +308,7 @@
         std::vector<GuestInvocation> calls;
         for (uint32_t i = 0; i + 1 < parts; ++i)
             calls.push_back(half([ram, next = piece(i + 1)](const R5900Context &, R5900Context &) { put(ram, 0x1f22b4, next); }));
-        calls.push_back(half([ram, step, ret](const R5900Context &, R5900Context &resume) { put(ram, 0x1f22b4, step); raceSplitting = false; resume.pc = ret; }));
+        calls.push_back(half([ram, step, ret, ahead, clock](const R5900Context &, R5900Context &resume) { put(ram, 0x1f22b4, step); if (ahead && word(ram, 0x1f22b8) == clock) put(ram, 0x1f22b8, clock - ahead); raceSplitting = false; resume.pc = ret; }));
         ctx->pc = ret;
         runtime->eeScheduler().bindMainContextForSyscall(*ctx, ram);
         runtime->eeScheduler().invokeCurrentSequence(std::move(calls));
@@ -316,13 +322,13 @@
     {
         const uint32_t car = getRegU32(ctx, 4); uint32_t back = rr_touch::throwBack, until = back ? back : rr_touch::throwFront.load();
         bool aimed = until && int32_t(until - rr_touch::now()) > 0;
-        const uint32_t clock = word(ram, 0x1f22b8); const bool mine = ctx->pc == 0x17f500 && car == word(ram, 0x1f22a0), replay = replaying(ram);
+        const bool mine = ctx->pc == 0x17f500 && car == word(ram, 0x1f22a0), replay = replaying(ram);
         if (replay) // a replay throws as the race did, not as the thumb does now
         {
             aimed = false;
-            for (const auto &t : extra.throws) if (mine && t.clock == clock) { aimed = true; back = uint32_t(t.v); }
+            for (const auto &t : extra.throws) if (mine && t.when == extra.when) { aimed = true; back = uint32_t(t.v); }
         }
-        else if (mine && aimed) extra.throws.push_back({clock, back ? 1u : 0u});
+        else if (mine && aimed) extra.throws.push_back({extra.when, back ? 1u : 0u});
         if (ctx->pc == 0x17f500 && aimed && car == word(ram, 0x1f22a0) && car >= 0x100000 && car < 0x1fff000)
         {
             if (!replay) { rr_touch::throwBack = 0; rr_touch::throwFront = 0; }
@@ -704,6 +710,24 @@
     void onFrontCycle(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == 0x183c10) { rr_touch::menu.frontTime = rr_touch::now(); save::tick(ram, ctx, runtime);
+            // PS2_TEST_UNLOCK=N (a test): ~6 s in the main menu, then the "new car" screen (1800), N=2: and one for a class after it; every
+            // change of the screen number is printed.
+            static const int unlock = [] { const char *v = std::getenv("PS2_TEST_UNLOCK"); return v && *v ? std::atoi(v) : 0; }();
+            if (const uint32_t fe = word(ram, 0x1f28fc); unlock && fe >= 0x100000 && fe < 0x1fff000)
+            {
+                static int left = -1, waited = 0; static uint32_t was = 0; const uint32_t ids = word(ram, fe);
+                const int id = int16_t(ids & 0xffff);
+                if (id == 100 && left < 0 && ++waited > 360 && !(word(ram, 0x1f29f4) & 0xffff)) // no change of screen going on (gp+1304)
+                {
+                    left = 0; put(ram, fe + 0xaac, 3); // a car
+                    for (uint32_t f : {0xab0u, 0xab4u, 0xab8u, 0xabcu}) put(ram, fe + f, 0xffffffffu);
+                    put(ram, fe + 0xabc, unlock > 1 ? 1 : 0xffffffffu); put(ram, fe + 0xac0, 0); // and a class
+                    put(ram, fe + 4, (word(ram, fe + 4) & 0xffff0000u) | 1800);
+                    put(ram, 0x1f29f4, word(ram, 0x1f29f4) | 0xffff); put(ram, 0x1f29f0, 0); // as 184388 does
+                }
+                const uint32_t now = (ids & 0xffff) | (word(ram, fe + 4) & 0xffff) << 16;
+                if (now != was) { was = now; std::fprintf(stderr, "[unlock] %u id %d before %d next %d, 918 %u, in/out %u/%u%c", rr_touch::now(), id, int(int16_t(ids >> 16)), int(int16_t(now >> 16)), ram[(fe + 0x918) & 0x1ffffff], ram[(fe + 6) & 0x1ffffff], ram[(fe + 7) & 0x1ffffff], 10); }
+            }
             if (const uint32_t fe = word(ram, 0x1f28fc); rr_touch::fresh(rr_touch::busy) && fe >= 0x100000 && fe < 0x1fff000) put(ram, fe + 0x18, 0); // its idle clock
         }
         frontCycle(ram, ctx, runtime);

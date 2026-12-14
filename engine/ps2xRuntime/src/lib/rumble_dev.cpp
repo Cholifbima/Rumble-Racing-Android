@@ -802,12 +802,19 @@ namespace
     // Nitro button, the power-up list, a swiped throw) must come back at the same clock, or the replay drives off another way
     // (report #356; PC, PS2_TEST_REPLAY: equal to the last bit without these, apart from the first power-up with them).
     // Written while racing, read while the replay runs. Game thread only.
+    // The race clock (1F22B8) does not tell the moment, and up to 1.0.7 it did (#1090, replays that drive into the walls): a frame with a
+    // step over 20 runs the race in two or three pieces (onRaceUpdate), all with the same clock, and the second piece's "no Nitro" hid the
+    // first one's tap, so below 60 FPS the replay lost Nitros. So the updates are counted from where the game begins to record or to play
+    // (1C8520), and so is the time. A pause does no harm: the game puts the clock back (165CE8). PS2_TEST_REPLAY_OLD=1: as it was.
     struct Extra
     {
-        struct At { uint32_t clock; uint64_t v; };
+        struct At { uint64_t when; uint64_t v; };
         std::vector<At> inputs, throws; size_t next = 0;
+        uint64_t count = 0, when = 0; uint32_t time = 0; bool known = false; // updates and time (1/1200 s) of this race; known: from its very start
+        std::array<uint32_t, 5> scatters{}; unsigned scatter = 0; // scatterUpdate's
+        bool tap = false, use = false; // this update; a Nitro or a listed one asked for in it
         uint32_t on = 0; bool slot = false, shown = false;            // the cheats, the Nitro slot (or a test), the slot shown
-        uint32_t turn = 0; int refused = 0, listRefused = 0, tick = 0, fireTick = 0; // cheatUpdate's own, from nothing in every race
+        uint32_t turn = 0; int refused = 0, listRefused = 0, tick = 0, fireTick = 0, pickTick = 0; // cheatUpdate's own, from nothing in every race
     } extra;
     bool replaying(uint8_t *ram)
     {
@@ -817,24 +824,109 @@ namespace
     // At the start of every update of the player's racer: the race's inputs as they are now, or in a replay as they were.
     void extraInputs(uint8_t *ram, uint32_t forced)
     {
-        const uint32_t clock = word(ram, 0x1f22b8); const bool replay = replaying(ram);
-        if (clock < 3600) // a new race, or its replay: nothing kept
+        static const bool old = std::getenv("PS2_TEST_REPLAY_OLD") != nullptr;
+        const bool replay = replaying(ram); extra.time += word(ram, 0x1f22b4); ++extra.count;
+        if (old || !extra.known) extra.time = word(ram, 0x1f22b8);
+        extra.when = old || !extra.known ? extra.time : extra.count;
+        if (extra.time < 3600) // a new race, or its replay: nothing kept
         {
             rr_touch::nitros = 0; rr_touch::nitroTaps = 0; rr_touch::kept = 0; rr_touch::keptUse = 0;
-            extra.turn = 0; extra.refused = extra.listRefused = extra.tick = extra.fireTick = 0; extra.next = 0;
+            extra.turn = 0; extra.refused = extra.listRefused = extra.tick = extra.fireTick = extra.pickTick = 0; extra.next = 0;
             if (!replay) { extra.inputs.clear(); extra.throws.clear(); }
         }
+        // PS2_TEST_REPLAY_RAM=ticks (a test): the whole RAM at that time, of the race (ram0.bin) and of its first replay (ram1.bin), to compare.
+        if (static const uint32_t at = [] { const char *e = std::getenv("PS2_TEST_REPLAY_RAM"); return e ? uint32_t(std::atoi(e)) : 0u; }(); at && extra.time >= at)
+            if (static bool done[2]{}; !done[replay])
+                if (done[replay] = true; std::FILE *f = std::fopen(replay ? "ram1.bin" : "ram0.bin", "wb")) { std::fwrite(ram, 1, 0x2000000, f); std::fclose(f); std::fprintf(stderr, "[rec] ram of the %s at %u, update %llu\n", replay ? "replay" : "race", extra.time, static_cast<unsigned long long>(extra.count)); }
         uint64_t v = uint64_t(rr_touch::cheats.load() | forced) & 0xffff;
         if (rr_touch::nitroSlot.load()) v |= 1u << 16;
         v |= uint64_t(std::clamp(rr_touch::nitroTaps.load(), 0, 255)) << 24 | uint64_t(std::clamp(rr_touch::keptUse.load(), 0, 255)) << 32;
-        if (!replay) { if ((extra.inputs.empty() || extra.inputs.back().v != v) && extra.inputs.size() < 200000) extra.inputs.push_back({clock, v}); }
+        if (!replay) { if ((extra.inputs.empty() || extra.inputs.back().v != v) && extra.inputs.size() < 200000) extra.inputs.push_back({extra.when, v}); }
         else
         {
-            while (extra.next < extra.inputs.size() && extra.inputs[extra.next].clock <= clock) ++extra.next;
+            while (extra.next < extra.inputs.size() && extra.inputs[extra.next].when <= extra.when) ++extra.next;
             v = extra.next ? extra.inputs[extra.next - 1].v : 0;
             rr_touch::nitroTaps = int(v >> 24 & 255); rr_touch::keptUse = int(v >> 32 & 255);
         }
+        extra.tap = v >> 24 & 255; extra.use = v >> 32 & 255; // what was written down: a tap that comes in from here on waits for the next update
         extra.on = uint32_t(v & 0xffff); extra.shown = v >> 16 & 1; extra.slot = extra.shown || forced;
+    }
+    // 1C7C80 gives a replay its next frame: the pad into the player's, the step as the answer (below 0: over). The race of a phone at 24
+    // FPS has steps of 50, and its replay showed 24 pictures a second as well, 1.2 times too fast, however much faster the phone draws a
+    // replay (the owner's phone, 2026-12-14). The race runs such a step in pieces of at most 20 anyway (onRaceUpdate), so here they are
+    // dealt out over the pictures: as many for each as the real time since the last one asks for. The pieces see the pad, the clock and
+    // the count they saw in the race, so it stays the same race. PS2_REPLAY_SMOOTH=0: a picture for each recorded step.
+    struct Smooth
+    {
+        std::array<uint32_t, 6> piece{}; uint32_t parts = 0, next = 0; // of the recorded step
+        uint32_t first = 0, count = 0;                                // this picture's, for onRaceUpdate; 0: not one of these
+        std::array<std::array<uint8_t, 0x14>, 2> pad{};
+        double owed = 0; std::chrono::steady_clock::time_point last{};
+    } smooth;
+    PS2Runtime::RecompiledFunction replayPlay;
+    void onReplayPlay(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const bool off = [] { const char *v = std::getenv("PS2_REPLAY_SMOOTH"), *w = std::getenv("PS2_RACE_SPLIT"); return (v && *v == '0') || (w && *w == '0'); }();
+        const uint32_t r = word(ram, 0x1f4d30) & 0x1ffffff;
+        if (ctx->pc != 0x1c7c80 || off || r < 0x100000 || r >= 0x1f00000) { replayPlay(ram, ctx, runtime); return; }
+        auto &s = smooth; s.count = 0;
+        const auto now = std::chrono::steady_clock::now(); double real = std::chrono::duration<double>(now - s.last).count() * 1200; s.last = now;
+        if (real > 300) real = 20, s.owed = 0; // the first one, or a pause
+        s.owed = std::clamp(s.owed + real, -40.0, 120.0);
+        const uint32_t players = std::min<uint32_t>(ram[r], 2);
+        const auto padOf = [&](uint32_t i) { const uint32_t car = word(ram, 0x1f22a0 + i * 4) & 0x1ffffff; const uint32_t p = car >= 0x100000 && car < 0x1fff000 ? word(ram, car + 0x158) & 0x1ffffff : 0; return p >= 0x100000 && p < 0x1fff000 ? p : 0; };
+        if (s.next >= s.parts)
+        {
+            const uint32_t back = getRegU32(ctx, 31);
+            { const EeScheduler::Whole whole(runtime->eeScheduler()); replayPlay(ram, ctx, runtime); }
+            const int32_t step = int32_t(getRegU32(ctx, 2)); s.parts = s.next = 0; ctx->pc = back;
+            if (step <= 20 || step > 120) { s.owed = step > 0 ? std::clamp(s.owed - step, -40.0, 40.0) : 0; return; }
+            s.parts = uint32_t(step + 19) / 20; for (uint32_t i = 0; i < s.parts; ++i) s.piece[i] = step / s.parts + (i < step % s.parts ? 1u : 0u); // as onRaceUpdate
+            for (uint32_t i = 0; i < players; ++i) if (const uint32_t p = padOf(i)) std::memcpy(s.pad[i].data(), ram + p, 0x14);
+        }
+        else
+        {
+            for (uint32_t i = 0; i < players; ++i) if (const uint32_t p = padOf(i)) // the pad as it was for the first piece; Start (the pause) is the player's own
+            {
+                const uint32_t live = word(ram, p + 0xc) & 0x800, before = word(ram, p + 0x10) & 0x800; uint32_t v;
+                std::memcpy(ram + p + 3, s.pad[i].data() + 3, 5);
+                std::memcpy(&v, s.pad[i].data() + 0xc, 4); put(ram, p + 0xc, (v & ~0x800u) | live); std::memcpy(&v, s.pad[i].data() + 0x10, 4); put(ram, p + 0x10, (v & ~0x800u) | before);
+            }
+            ctx->pc = getRegU32(ctx, 31);
+        }
+        s.first = s.next; uint32_t sum = s.piece[s.next++]; s.count = 1;
+        while (s.next < s.parts && s.owed - sum > s.piece[s.next] * 0.5) { sum += s.piece[s.next++]; ++s.count; }
+        if (const double early = sum - s.owed; early > 8) // a screen faster than 60: not before its time
+        {
+            std::this_thread::sleep_for(std::chrono::duration<double>((early - 4) / 1200));
+            const auto then = std::chrono::steady_clock::now(); s.owed += std::chrono::duration<double>(then - s.last).count() * 1200; s.last = then;
+        }
+        s.owed = std::clamp(s.owed - sum, -40.0, 60.0);
+        put(ram, 0x1f22b4, 120); // 1650D4 waits by the guest's clock until the step has passed: it has
+        SET_GPR_U32(ctx, 2, sum);
+    }
+    // 1C8520 (a0 the seed of the random numbers) sets the recording to its beginning, for a race, its replay and a replay started again.
+    PS2Runtime::RecompiledFunction replayBegin, replayKeep;
+    void onReplayBegin(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == 0x1c8520) { extra.count = 0; extra.time = 0; extra.known = true; extra.scatters.fill(0); extra.scatter = 0; smooth = {}; }
+        replayBegin(ram, ctx, runtime);
+    }
+    // 1C80A0 (a0 the step) writes a frame down. The steps are kept as runs of the same one, 3 bytes each, 10238 at the most: plenty at the
+    // PS2's even pace, 4 to 5 minutes on a phone where every frame takes another step; then the replay stopped in the middle of the race
+    // ("Replay stopped due to race duration!"). With one player the second one's part of the buffer (7F828 bytes at word 1F4D30) lies
+    // unused behind the steps, room for 92000. The place is counted from +20: told nearer for the call while there is room.
+    void onReplayKeep(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t r = word(ram, 0x1f4d30) & 0x1ffffff;
+        if (ctx->pc == 0x1c80a0 && r >= 0x100000 && r < 0x1f00000 && ram[r] == 1)
+            if (const uint32_t base = word(ram, r + 0x20), at = word(ram, r + 0x24); at > base + 30000 && (at & 0x1ffffff) < r + 0x7f828 - 16)
+            {
+                put(ram, r + 0x20, at - 3000);
+                { const EeScheduler::Whole whole(runtime->eeScheduler()); replayKeep(ram, ctx, runtime); }
+                put(ram, r + 0x20, base); return;
+            }
+        replayKeep(ram, ctx, runtime);
     }
     // The power-up list (Endless Power-Ups): kept past the two slots, oldest first (rr_touch::kept). Game thread only.
     void keepPowerUp(uint8_t kind)
@@ -869,6 +961,16 @@ namespace
         ram[car + 0x135] = had; put(ram, car + 0x128, hadTime); put(ram, car + 0x130, hadHold);
         if (got != 0xff) { keepPowerUp(got); if (forced) std::fprintf(stderr, "[cheat] orb kept kind %d, list %d\n", got, rr_touch::keptCount(rr_touch::kept.load())); }
     }
+    // The HUD's power-up icons must be as many as the racer's slots hold: see iconGuard below. PS2_ICON_GUARD=7 (a test): as in 1.0.7.
+    int iconFire = -1; // the kind cheatUpdate uses past the slots, while the game runs it
+    bool iconOld() { static const bool old = [] { const char *v = std::getenv("PS2_ICON_GUARD"); return v && (*v == '7' || *v == '0'); }(); return old; }
+    uint32_t iconHud(uint8_t *ram, R5900Context *ctx, uint32_t player) { return (word(ram, getRegU32(ctx, 28) - 0x2820) + player * 0xd20 + 0x640) & 0x1ffffff; }
+    void gameCall(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime, uint32_t at, uint32_t a0, uint32_t a1) // a function of the game's, between two of its own steps
+    {
+        const R5900Context own = *ctx; const EeScheduler::Whole whole(runtime->eeScheduler());
+        SET_GPR_U32(ctx, 4, a0); SET_GPR_U32(ctx, 5, a1); ctx->f[12] = 1.0f; ctx->pc = at;
+        runtime->lookupFunction(at)(ram, ctx, runtime); *ctx = own;
+    }
     void cheatUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const uint32_t forced = [] { const char *v = std::getenv("PS2_TEST_CHEAT"); return v ? uint32_t(std::strtoul(v, nullptr, 0)) : 0u; }();
@@ -877,16 +979,28 @@ namespace
         const uint32_t on = extra.on; const bool slot = extra.slot; // the Nitro slot of the touch controls
         if ((!on && !slot) || car < 0x100000 || car >= 0x2000000 - 0x180 || car != (word(ram, 0x1f22a0) & 0x1ffffff) || word(ram, car + 0x10c))
             { cheatNext(ram, ctx, runtime); return; }
-        if (word(ram, 0x1f22b8) < 3600) { cheatNext(ram, ctx, runtime); return; }
+        if (extra.time < 3600) { cheatNext(ram, ctx, runtime); return; }
         if (on) rr_touch::cheatUsed = true;
+        const uint32_t who = word(ram, car + 0x158) & 0x1ffffff, player = who >= 0x100000 ? ram[who] : 0, hud = iconHud(ram, ctx, player);
+        const bool icons = !iconOld() && ram[car + 0xc6] == 1 && player < 2 && hud >= 0x100000 && hud < 0x1fff000;
+        // PS2_TEST_PICK=n (a test): a power-up picked up every n updates, through the game's own 180A60 (a free slot, with its icon), every second one a Nitro.
+        static const int pick = [] { const char *v = std::getenv("PS2_TEST_PICK"); return v ? std::atoi(v) : 0; }();
+        if (int &tick = extra.pickTick; pick > 0 && ++tick % pick == 0)
+        {
+            gameCall(ram, ctx, runtime, 0x180a60, car, tick / pick % 2 ? 6 : 10);
+            std::fprintf(stderr, "[icon] test: pick %d, held %d in use %d in play %d free %d, slots %d %d, hud %x player %u, clock %u%c", tick / pick, int(word(ram, hud + 0xc3c)), int(word(ram, hud + 0xc40)), int(word(ram, hud + 0xc24)), int(word(ram, hud + 0xc28)), int8_t(ram[car + 0x134]), int8_t(ram[car + 0x135]), hud, player, word(ram, 0x1f22b8), 10);
+        }
         // A Nitro picked up goes to the Nitro slot (counted), leaving the two power-up slots to the rest; the game moves 2 up into 1.
         for (int k = 1; slot && k >= 0; --k)
             if (ram[car + 0x134 + k] == 6)
             {
                 rr_touch::nitros = std::min(rr_touch::nitros.load() + 1, 9);
+                if (icons && uint32_t(k) < std::min(word(ram, hud + 0xc3c), 2u)) gameCall(ram, ctx, runtime, 0x1d41f0, player, uint32_t(k)); // its icon goes with it
                 if (k == 0) { ram[car + 0x134] = ram[car + 0x135]; put(ram, car + 0x124, word(ram, car + 0x128)); put(ram, car + 0x12c, word(ram, car + 0x130)); }
                 ram[car + 0x135] = 0xff; put(ram, car + 0x128, 0); put(ram, car + 0x130, 0);
             }
+        // Icons without a power-up (one that went to the list, or whatever else) go too: each left one would stay for the whole race.
+        for (uint32_t n = word(ram, hud + 0xc3c), real = (ram[car + 0x134] != 0xff) + (ram[car + 0x135] != 0xff); icons && n > real && n <= 8; --n) gameCall(ram, ctx, runtime, 0x1d41f0, player, n - 1);
         // Unlimited Nitro on a gamepad (no Nitro button, the two slots as on the PS2): slot 1 is always a Nitro. Used, the game
         // moves slot 2 up into slot 1: that one goes back to slot 2 (if empty), and slot 1 gets a Nitro again. Without the cheat
         // nothing changes.
@@ -902,20 +1016,20 @@ namespace
                 if (const uint8_t next = takePowerUp(0); next != 0xff) { ram[car + 0x134 + k] = next; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0); continue; }
                 static constexpr uint8_t kinds[] = {0, 1, 2, 3, 5, 7, 8, 9, 10, 11}; // no Nitro: that has its own slot
                 static const int only = [] { const char *v = std::getenv("PS2_TEST_KIND"); return v ? std::atoi(v) : -1; }(); // test: always this kind
-                ram[car + 0x134 + k] = only >= 0 ? uint8_t(only) : kinds[(extra.turn++ * 7 + word(ram, 0x1f22b8)) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
+                ram[car + 0x134 + k] = only >= 0 ? uint8_t(only) : kinds[(extra.turn++ * 7 + extra.time) % std::size(kinds)]; put(ram, car + 0x124 + k * 4, 36000); put(ram, car + 0x12c + k * 4, 0);
             }
         int &refused = extra.refused, &listRefused = extra.listRefused; bool tapped = false; // a tap the game did not take (in the air?) is tried again for 3/4 s
         int fire = -1; bool kept = false; // one kept power-up a frame; kept: one of the Nitro slot's
         static const int every = [] { const char *v = std::getenv("PS2_TEST_NITRO_EVERY"); return v ? std::atoi(v) : 0; }();
-        if (every > 0 && ++extra.tick % every == 0) rr_touch::nitroTaps++;
-        if (rr_touch::nitroTaps.load() > 0) // the Nitro button: a kept Nitro, or endless with the cheat
+        if (every > 0 && ++extra.tick % every == 0) { rr_touch::nitroTaps++; extra.tap = true; }
+        if (extra.tap && rr_touch::nitroTaps.load() > 0) // the Nitro button: a kept Nitro, or endless with the cheat
         {
             rr_touch::nitroTaps--; tapped = true;
             if (on & rr_touch::cNitro) fire = 6;
             else if (rr_touch::nitros.load() > 0) { rr_touch::nitros--; fire = 6; kept = true; }
         }
         int fromList = -1; // a tap on the power-up list: that one, taken off the list once the game used it
-        if (fire < 0 && rr_touch::keptUse.load() > 0)
+        if (fire < 0 && extra.use && rr_touch::keptUse.load() > 0)
         {
             const int i = rr_touch::keptUse.load() - 1; const uint64_t v = rr_touch::kept.load();
             if (i < rr_touch::keptCount(v)) { fire = rr_touch::keptAt(v, i); fromList = i; } else rr_touch::keptUse = 0, listRefused = 0;
@@ -936,7 +1050,7 @@ namespace
         const uint8_t had = ram[car + 0x134]; const uint32_t hadTime = word(ram, car + 0x124), hadHold = word(ram, car + 0x12c);
         ram[car + 0x134] = uint8_t(fire); put(ram, car + 0x124, 36000); put(ram, car + 0x12c, 0);
         SET_GPR_U32(ctx, 6, getRegU32(ctx, 6) | 1u);
-        { const EeScheduler::Whole whole(runtime->eeScheduler()); cheatNext(ram, ctx, runtime); }
+        { const EeScheduler::Whole whole(runtime->eeScheduler()); iconFire = fire; cheatNext(ram, ctx, runtime); iconFire = -1; }
         if (fromList >= 0 && ram[car + 0x134] == uint8_t(fire) && ++listRefused >= 45) rr_touch::keptUse = 0, listRefused = 0; // not taken for 3/4 s: let go
         if (fromList >= 0 && ram[car + 0x134] != uint8_t(fire)) { takePowerUp(fromList); rr_touch::keptUse = 0; listRefused = 0; }
         if (ram[car + 0x134] == uint8_t(fire)) { if (tapped && ++refused < 45) { rr_touch::nitroTaps++; if (kept) rr_touch::nitros++; } else { refused = 0; if (kept) rr_touch::nitros++; } if (forced && refused == 1) std::fprintf(stderr, "[cheat] nitro refused, wheels %d\n", ram[(word(ram, car + 0xec) & 0x1ffffff) + 0x6b0]); ram[car + 0x134] = had; put(ram, car + 0x124, hadTime); put(ram, car + 0x12c, hadHold); return; } // not used this frame
@@ -952,13 +1066,11 @@ namespace
     PS2Runtime::RecompiledFunction scatterNext;
     void scatterUpdate(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        static std::array<uint32_t, 5> uses{}; static unsigned at = 0; static uint32_t last = 0;
+        auto &uses = extra.scatters; unsigned &at = extra.scatter;
         constexpr uint32_t kSeconds = 0x1ea780 + 11 * 72 + 0x14; constexpr float kStay = 120;
         if (getRegU32(ctx, 8) == 11)
         {
-            const uint32_t clock = word(ram, 0x1f22b8); float stay = kStay;
-            if (clock < last) uses.fill(0); // another race
-            last = clock;
+            const uint32_t clock = extra.time; float stay = kStay;
             if (extra.on & rr_touch::cPowerUps && uses[at]) stay = std::clamp((clock - uses[at]) / 1200.0f, 1.5f, kStay);
             uses[at] = clock; at = (at + 1) % uses.size();
             std::memcpy(ram + kSeconds, &stay, 4);
@@ -1008,7 +1120,7 @@ namespace
         const uint32_t on = extra.on & (rr_touch::cSpeed | rr_touch::cStunt | 128u); // 128: test only
         const uint32_t car = word(ram, 0x1f22a0) & 0x1ffffff, vehicle = on && car >= 0x100000 && car < 0x1fff000 ? word(ram, car + 0xec) & 0x1ffffff : 0;
         const uint32_t body = vehicle >= 0x100000 && vehicle < 0x1fff000 ? word(ram, vehicle + 0xc) & 0x1ffffff : 0;
-        if (body < 0x100000 || body >= 0x1fff000 || word(ram, 0x1f22b8) < 3600 || word(ram, car + 0x10c)) { moveNext(ram, ctx, runtime); return; }
+        if (body < 0x100000 || body >= 0x1fff000 || extra.time < 3600 || word(ram, car + 0x10c)) { moveNext(ram, ctx, runtime); return; }
         static const int roll = [] { const char *v = std::getenv("PS2_TEST_ROLL"); return v ? std::max(1, std::atoi(v)) : 0; }(); // test: roll in every jump (2: roll and flip, a slant)
         if ((roll == 1 || roll == 2) && !ram[vehicle + 0x6b0]) { ram[vehicle + 0xa14] = 1; if (roll == 2) ram[vehicle + 0xa15] = 1; }
         float was[3], turn[3][4]; std::memcpy(was, ram + body + 0xd0, 12); std::memcpy(turn, ram + body + 0xa0, 48);
@@ -1322,6 +1434,15 @@ namespace
         if (ctx->pc == 0x1d4270)
         {
             const uint32_t hud = (word(ram, getRegU32(ctx, 28) - 0x2820) + getRegU32(ctx, 4) * 0xd20 + 0x640) & 0x1ffffff, n = getRegU32(ctx, 5), held = word(ram, hud + 0xc3c), used = word(ram, hud + 0xc40), object = n < 2 ? word(ram, hud + 0xbb4 + n * 8) & 0x1ffffff : 0;
+            // One used past the slots (the Nitro button, the list, a cheat) has no icon there, and the first one is another power-up's: it
+            // gets its own, the slots' are put aside for that moment.
+            if (iconFire >= 0 && !iconOld() && n < 2 && held <= 2 && used < 7 && int(word(ram, hud + 0xc28)) > 4)
+            {
+                const EeScheduler::Whole whole(runtime->eeScheduler()); uint8_t own[16]; std::memcpy(own, ram + hud + 0xbb0, 16);
+                put(ram, hud + 0xc3c, 0); gameCall(ram, ctx, runtime, 0x1d38c0, hud, uint32_t(iconFire));
+                SET_GPR_U32(ctx, 5, 0); iconUse(ram, ctx, runtime);
+                std::memcpy(ram + hud + 0xbb0, own, 16); put(ram, hud + 0xc3c, held); return;
+            }
             const bool bad = n >= 2 || held > 2 || n >= held || used >= 7 || object < 0x100000;
             static uint32_t calls = 0, none = 0; ++calls; none += bad;
             if (heapTest()) std::fprintf(stderr, "[icon] hud %x uses %u: held %d in use %d object %x clock %u%c", hud, n, int(held), int(used), object, word(ram, 0x1f22b8), 10);
@@ -1330,6 +1451,27 @@ namespace
         }
         iconUse(ram, ctx, runtime);
     }
+    // 1D42A0 gives a power-up its icon (a0 the player, a1 the kind; 1E5068 + 80 x kind: 0 or 1 one held, 2 or 3 one at work), and counts up
+    // without a limit. In 1.0.6 and 1.0.7 the icons of Nitros moved to the Nitro button stayed, and with more than two the guard above
+    // let none go: the 15th icon's address became the number of icons in play (+C24), 20 million rounds for every picture (#937), and the
+    // 18th the number held, the next written anywhere (#931, the player's car). So never more than the game has room for; 1D40E0 (one at
+    // work runs out), 1D41F0 (a held one goes) and 1D4340 (the Joker turns into one) only what is there.
+    PS2Runtime::RecompiledFunction iconAdd, iconOver, iconDrop, iconTurn;
+    bool iconLeft(uint8_t *ram, R5900Context *ctx, bool left, const char *what)
+    {
+        if (!left || iconOld()) return false;
+        static int told = 0; const uint32_t hud = iconHud(ram, ctx, getRegU32(ctx, 4));
+        if (told++ < 8) std::fprintf(stderr, "[icon] %s %u left out (held %d, in use %d, free %d, from %x, clock %u)%c", what, getRegU32(ctx, 5), int(word(ram, hud + 0xc3c)), int(word(ram, hud + 0xc40)), int(word(ram, hud + 0xc28)), getRegU32(ctx, 31), word(ram, 0x1f22b8), 10);
+        ctx->pc = getRegU32(ctx, 31); return true;
+    }
+    void iconAddGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t hud = iconHud(ram, ctx, getRegU32(ctx, 4)); const bool atWork = ram[0x1e5068 + (getRegU32(ctx, 5) & 0xff) * 0x80] >= 2;
+        if (ctx->pc != 0x1d42a0 || !iconLeft(ram, ctx, word(ram, hud + (atWork ? 0xc40 : 0xc3c)) >= (atWork ? 7u : 2u) || int(word(ram, hud + 0xc28)) <= 0, "a new icon of kind")) iconAdd(ram, ctx, runtime);
+    }
+    void iconOverGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x1d40e0 || !iconLeft(ram, ctx, getRegU32(ctx, 5) >= word(ram, iconHud(ram, ctx, getRegU32(ctx, 4)) + 0xc40), "the end of icon")) iconOver(ram, ctx, runtime); }
+    void iconDropGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x1d41f0 || !iconLeft(ram, ctx, getRegU32(ctx, 5) >= word(ram, iconHud(ram, ctx, getRegU32(ctx, 4)) + 0xc3c), "dropping icon")) iconDrop(ram, ctx, runtime); }
+    void iconTurnGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x1d4340 || !iconLeft(ram, ctx, getRegU32(ctx, 5) >= word(ram, iconHud(ram, ctx, getRegU32(ctx, 4)) + 0xc3c), "the Joker's icon")) iconTurn(ram, ctx, runtime); }
     // 1D6600 adds a step (a1) to an object (a0), for all twelve of the icons' moves (some jump to 1D2910 above it, past a hook there): to none, none.
     PS2Runtime::RecompiledFunction iconMoves;
     void iconMovesGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1510,6 +1652,9 @@ namespace
         if (done == &runtime || !runtime.hasFunction(0x17f790)) return;
         done = &runtime; cheatNext = runtime.lookupFunction(0x17f790); runtime.replaceFunction(0x17f790, cheatUpdate);
         if (const char *spin = std::getenv("PS2_FILM_SPIN"); runtime.hasFunction(0x163e60) && !(spin && *spin == '1')) { clockNext = runtime.lookupFunction(0x163e60); runtime.replaceFunction(0x163e60, filmWait); }
+        if (runtime.hasFunction(0x1c8520)) { replayBegin = runtime.lookupFunction(0x1c8520); runtime.replaceFunction(0x1c8520, onReplayBegin); }
+        if (runtime.hasFunction(0x1c7c80)) { replayPlay = runtime.lookupFunction(0x1c7c80); runtime.replaceFunction(0x1c7c80, onReplayPlay); }
+        if (runtime.hasFunction(0x1c80a0)) { replayKeep = runtime.lookupFunction(0x1c80a0); runtime.replaceFunction(0x1c80a0, onReplayKeep); }
         if (runtime.hasFunction(0x14b4f0)) { scatterNext = runtime.lookupFunction(0x14b4f0); runtime.replaceFunction(0x14b4f0, scatterUpdate); }
         if (runtime.hasFunction(0x180c00)) { orbNext = runtime.lookupFunction(0x180c00); runtime.replaceFunction(0x180c00, orbUpdate); }
         if (runtime.hasFunction(0x16b160) && runtime.hasFunction(0x16b4c0) && runtime.hasFunction(0x16ba20)) // the object list guards, for everyone
@@ -1525,6 +1670,10 @@ namespace
         if (runtime.hasFunction(0x134a40)) { smokeNone = runtime.lookupFunction(0x134a40); runtime.replaceFunction(0x134a40, onSmokeNone); }
         if (runtime.hasFunction(0x134c40)) { smokeDraw = runtime.lookupFunction(0x134c40); runtime.replaceFunction(0x134c40, onSmokeDraw); }
         if (runtime.hasFunction(0x1d4270)) { iconUse = runtime.lookupFunction(0x1d4270); runtime.replaceFunction(0x1d4270, iconGuard); }
+        if (runtime.hasFunction(0x1d42a0)) { iconAdd = runtime.lookupFunction(0x1d42a0); runtime.replaceFunction(0x1d42a0, iconAddGuard); }
+        if (runtime.hasFunction(0x1d40e0)) { iconOver = runtime.lookupFunction(0x1d40e0); runtime.replaceFunction(0x1d40e0, iconOverGuard); }
+        if (runtime.hasFunction(0x1d41f0)) { iconDrop = runtime.lookupFunction(0x1d41f0); runtime.replaceFunction(0x1d41f0, iconDropGuard); }
+        if (runtime.hasFunction(0x1d4340)) { iconTurn = runtime.lookupFunction(0x1d4340); runtime.replaceFunction(0x1d4340, iconTurnGuard); }
         if (runtime.hasFunction(0x1d6600)) { iconMoves = runtime.lookupFunction(0x1d6600); runtime.replaceFunction(0x1d6600, iconMovesGuard); }
         if (runtime.hasFunction(0x131e30)) { smokeStep = runtime.lookupFunction(0x131e30); runtime.replaceFunction(0x131e30, smokeStepGuard); }
         if (runtime.hasFunction(0x1304b0)) { smokeDrop = runtime.lookupFunction(0x1304b0); runtime.replaceFunction(0x1304b0, onSmokeDrop); }

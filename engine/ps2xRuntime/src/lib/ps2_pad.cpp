@@ -220,6 +220,44 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
     {
         static double t = 0; t += 1.0 / 60;
         data[5] = 0; data[6] = uint8_t(128 + 70 * std::sin(t * 0.9) + 45 * std::sin(t * 2.3 + 1)); data[7] = uint8_t(128 + 30 * std::sin(t * 1.7));
+        // =2 and more (the seed): the buttons too, as a player has them, with swiped throws and the Nitro button.
+        static const uint32_t seed = [] { const char *v = std::getenv("PS2_TEST_WIGGLE"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+        if (seed >= 2)
+        {
+            static uint32_t r = seed * 2654435761u; static int left = 0; static uint8_t low = 0xff, high = 0xff; static bool neutral = false;
+            const auto roll = [](uint32_t n) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return (r >> 8) % n; };
+            rr_touch::nitroSlot = true;
+            if (--left <= 0)
+            {
+                low = high = 0xff; neutral = false; left = 6 + int(roll(50));
+                switch (roll(9))
+                {
+                case 0: low = uint8_t(~2u); high = uint8_t(~(0x10u << roll(4))); neutral = true; break; // R2 and a way: a stunt
+                case 1: low = uint8_t(~0x80u); break;                 // the brake
+                case 2: low = uint8_t(~8u); break;                    // look back
+                case 3: high = uint8_t(roll(2) ? ~0x80u : ~0x20u); neutral = true; break; // the arrows
+                case 4: case 5: low = uint8_t(~(roll(2) ? 4u : 1u)); left = 6; if (roll(3)) { const bool back = roll(2); rr_touch::throwBack = back ? rr_touch::now() + 400 : 0; rr_touch::throwFront = back ? 0 : rr_touch::now() + 400; } break;
+                case 6: rr_touch::nitroTaps++; break;
+                default: break;
+                }
+            }
+            data[2] &= high; data[3] &= low; if (neutral) data[6] = data[7] = 128;
+        }
+    }
+    // PS2_TEST_PAUSE=n: every n reads Start, two seconds later Cross on Continue. PS2_TEST_RESTART=n: n reads into the replay, the pause and Restart Replay, once.
+    static const auto number = [](const char *name) { const char *v = std::getenv(name); return v ? std::atoi(v) : 0; };
+    if (static const int pause = number("PS2_TEST_PAUSE"), again = number("PS2_TEST_RESTART"); (pause > 0 || again > 0) && port == 0)
+    {
+        static int n = 0, over = 0; static bool done = false; ++n; over = rr_touch::testRaceOver ? over + 1 : 0;
+        const bool restart = again > 0 && !done && over > again; const int at = restart ? over - again : pause > 0 && n > pause ? n % pause : -1;
+        if (at >= 0 && at < 140)
+        {
+            data[2] = data[3] = 0xff; data[4] = data[5] = data[6] = data[7] = 128;
+            if (at < 5) data[2] &= uint8_t(~8u); // Start
+            if (at == 120 && restart) rr_touch::menu.request = 3u << 24 | (4u | 2u << 4) << 16 | 0x40;
+            if (at >= 120 && at < 125 && !restart) data[3] &= uint8_t(~0x40u);
+            if (at == 139 && restart) done = true;
+        }
     }
     // PS2_TEST_REAR=n: look back (R1) held and let go at random, n reads at the most (#747, #748: no picture for 6 and 15 s after it).
     if (static const int rear = [] { const char *v = std::getenv("PS2_TEST_REAR"); return v ? std::atoi(v) : 0; }(); rear > 0 && port == 0)

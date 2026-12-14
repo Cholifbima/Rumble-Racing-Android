@@ -61,6 +61,7 @@ namespace rr_touch
     inline std::atomic<bool> menuFiles{false}; // the wide pictures come from files (their painted words taken out)
     inline std::atomic<uint32_t> introTime{0}; inline std::atomic<bool> introGo{false}; // the opening screen: on now; left by the player
     inline std::atomic<uint32_t> wideShown{0}; // when one was last drawn
+    inline std::atomic<bool> skipFilm{false}; // the film on screen stands still (gs_hw_backend.inl): pressed away by the touch controls
     inline std::atomic<uint32_t> filmTime{0}, filmOpened{0}; // when a film frame was last drawn; when the game last opened a .FLM file
     inline std::function<std::string()> eeState; // freeze reports: the game's threads (pc, what each waits for), set by PS2Runtime::run
     inline std::atomic<uint64_t> gpuFrames{0}, gpuWaits{0}; // frames paced, and those that had to wait for the GPU (auto resolution)

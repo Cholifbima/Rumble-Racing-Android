@@ -3,6 +3,10 @@
     {
         static std::atomic<bool> wanted{false}, works{false};
         static std::atomic<float> angle{0}; // degrees, clockwise above 0, for a phone whose top points left
+        struct Pull { float x = 0, y = 0, z = 0; };
+        static std::mutex pullLock; static Pull pullNow; // which way is down, in the phone's own axes (length 1)
+        static std::atomic<double> movedAt{0}; // when the phone was last seen moving (a hand never holds it still)
+        static Pull pull() { std::lock_guard g(pullLock); return pullNow; }
         static int turned = 1;              // 1 top to the left, 3 top to the right
         static void run()
         {
@@ -11,7 +15,7 @@
             const bool raw = !s; if (m && raw) s = ASensorManager_getDefaultSensor(m, ASENSOR_TYPE_ACCELEROMETER);
             ASensorEventQueue *q = s ? ASensorManager_createEventQueue(m, ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS), 1, nullptr, nullptr) : nullptr;
             if (!q) { RUNTIME_ERROR("[gyro] no sensor" << std::endl); return; }
-            works = true; bool on = false, first = true;
+            works = true; bool on = false, first = true; Pull rest;
             for (;;)
             {
                 if (const bool want = wanted && !rr_touch::away; want != on)
@@ -26,7 +30,15 @@
                     for (ssize_t i = 0; i < n; ++i)
                     {
                         const float a = std::atan2(e[i].data[1], std::hypot(e[i].data[0], e[i].data[2])) * RAD2DEG;
-                        angle = first ? a : angle + (a - angle) * (raw ? 0.15f : 0.6f); first = false;
+                        const float k = first ? 1.0f : raw ? 0.15f : 0.6f;
+                        angle = angle + (a - angle) * k;
+                        if (const float n = std::hypot(e[i].data[0], e[i].data[1], e[i].data[2]); n > 1)
+                        {
+                            std::lock_guard g(pullLock); Pull &p = pullNow;
+                            p.x += (e[i].data[0] / n - p.x) * k; p.y += (e[i].data[1] / n - p.y) * k; p.z += (e[i].data[2] / n - p.z) * k;
+                            if (first || std::hypot(p.x - rest.x, p.y - rest.y, p.z - rest.z) > 0.004f) { rest = p; movedAt = GetTime(); } // 0.23 degrees
+                        }
+                        first = false;
                     }
             }
         }
@@ -100,19 +112,41 @@
         }
         // Straight ahead is how the phone is held in the countdown, not level: lying down or with the phone leaning, the car always
         // pulled to one side whenever no thumb steered (#499). After a pause: how it is held then, if that is clearly another way.
-        static float middle = 0;
-        static float tilt(bool pad) { return pad ? float(padAngle) : turned == 3 ? -angle : float(angle); }
+        // Held far over, as when lying on one's side, the tilt left to right says nothing more (it is nearly 90 degrees and a turn either
+        // way makes it less), and the middle was kept within 45 degrees while the steering was not: the car pulled to one side all the
+        // time (a likely cause of #1108). There the turn is measured around the screen instead, from the way it was held (held0).
+        static float middle = 0; static Pull held0; static bool over = false;
+        static float tilt(bool pad)
+        {
+            if (pad) return std::clamp(float(padAngle), -45.0f, 45.0f);
+            if (!over) return turned == 3 ? -angle : float(angle);
+            const Pull g = pull(); const float n = std::max(std::hypot(held0.x, held0.y), 0.01f);
+            return std::asin(std::clamp((g.y * held0.x - g.x * held0.y) / n, -1.0f, 1.0f)) * RAD2DEG;
+        }
+        static void centre(bool pad) // straight ahead is how it is held now
+        {
+            held0 = pull(); over = !pad && std::abs(held0.y) > 0.64f; // beyond 40 degrees
+            middle = tilt(pad);
+        }
         static void settle(bool countdown, bool paused, bool gamepad)
         {
-            static bool was = false, held = false; static float seen = 0;
+            static bool was = false, held = false; static double since = 0; static Pull from; static int told = 0;
             const bool pad = gamepad && padWorks;
             if (!wanted || (!works && !pad)) { held = false; return; }
-            const float a = std::clamp(tilt(pad), -45.0f, 45.0f);
-            if (countdown) { middle = held ? middle + (a - middle) * 0.1f : a; held = true; }
-            else held = false;
-            if (paused) seen = was ? seen + (a - seen) * 0.1f : a;
-            else if (was && std::abs(seen - middle) > 10) middle = seen;
+            const auto tell = [&](const char *when) { const Pull g = pull(); if (told++ < 40) RUNTIME_LOG("[gyro] straight ahead " << when << ": " << int(middle) << " deg, down " << int(g.x * 100) << " " << int(g.y * 100) << " " << int(g.z * 100) << ", turned " << turned << (over ? ", far over" : "") << (pad ? ", gamepad" : "") << std::endl); };
+            if (countdown) { centre(pad); held = true; }
+            else if (held) { held = false; tell("after the countdown"); }
+            // After a pause: how it is held then. It was taken only when more than 10 degrees away, and 9 are a third of full steering.
+            // A short pause in a bend keeps the old middle unless the phone is clearly held another way.
+            if (paused && !was) since = GetTime();
+            if (!paused && was)
+            {
+                const float off = std::abs(tilt(pad) - middle);
+                if (off > 10 || (off > 2 && GetTime() - since > 1.5)) { centre(pad); tell("after a pause"); }
+            }
             was = paused;
+            // Not moving at all (on a table, in a stand, with a gamepad): nobody is steering with it, so it steers nowhere.
+            if (!pad && !paused && !countdown && GetTime() - movedAt > 2 && std::abs(tilt(pad) - middle) > 1.5f) { centre(pad); tell("lying still"); }
         }
         static float steer(bool gamepad = false) // -1 .. 1; with a gamepad in use its own sensor, when it has one
         {

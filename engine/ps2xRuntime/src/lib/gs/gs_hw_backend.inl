@@ -406,8 +406,16 @@ class GSHwBackend final : public GSRasterBackend
             std::fclose(f);
         }
     }
+    // A GPU that stood still for some 3 s and then went on (GE8320 on Android 11 at step 10, always at the end of the EA film: the
+    // driver threw the work away and started again) drew nothing into the old pictures any more: the whole opening film stayed black
+    // or stood still, until the menu's size made new ones (#727, #950, #981, #1131; #1139 came through). So all are made anew.
+    bool anew = false;
     void Pace()
     {
+        // PS2_TEST_ANEW=seconds (a test): as if that had just happened, once.
+        static const double anewAt = [] { const char *e = std::getenv("PS2_TEST_ANEW"); return e && *e ? std::atof(e) : 0.0; }(); static bool anewDone = false;
+        static const auto anewFrom = std::chrono::steady_clock::now();
+        if (anewAt > 0 && !anewDone && std::chrono::duration<double>(std::chrono::steady_clock::now() - anewFrom).count() > anewAt) { anewDone = anew = true; std::fputs("[mem] gpu goes on (test): its pictures made anew\n", stderr); }
         // Fences that never move also keep the upload memory from being freed (it waits on them): there the GPU is idled
         // every 30 frames (vkDeviceWaitIdle) and everything stale released, a little slower but no growth.
         // Never on a GPU that stopped for good (PowerVR GE8320, reports #56/#58): vkDeviceWaitIdle would wait forever and stop
@@ -449,7 +457,11 @@ class GSHwBackend final : public GSRasterBackend
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         while (paced->GetCompletedValue() < want && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(500));
         ++paceWaits; rr_touch::gpuWaits.fetch_add(1, std::memory_order_relaxed);
-        if (paced->GetCompletedValue() >= want || rr_touch::settling()) { misses = 0; return; }
+        if (paced->GetCompletedValue() >= want || rr_touch::settling())
+        {
+            if (misses >= 10) { anew = true; std::fprintf(stderr, "[mem] gpu goes on after %d ms (completed %llu of %llu): its pictures made anew%c", misses * 100, (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial, 10); }
+            misses = 0; return;
+        }
         if (++misses == 3) std::fprintf(stderr, "[mem] gpu late: completed %llu of %llu%c", (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial, 10);
         if (misses >= 3 && std::chrono::steady_clock::now() - doneAt > std::chrono::seconds(4))
         {
@@ -1424,6 +1436,7 @@ class GSHwBackend final : public GSRasterBackend
         return ram && ram < 3600 ? 64ull << 20 : ram && ram < 4600 ? 128ull << 20 : ram && ram < 6600 ? 256ull << 20 : 0;
     }
     const uint64_t budget = TextureBudget();
+    uint32_t filmLook = 0; // when a film's picture was last looked at (is it still moving?)
     std::vector<std::shared_ptr<Texture>> filmPool; // film way 1: textures to write again once no pending draw holds them
     void Recycle(const std::shared_ptr<Texture> &t)
     {
@@ -2296,20 +2309,26 @@ public:
     {
         const auto scale = rr_gfx::kScale[rr_gfx::get(rr_gfx::gRes)]; const int wantAniso = rr_gfx::get(rr_gfx::gAniso), wantHd = rr_gfx::get(rr_gfx::gHd);
         const bool size = scale.x != sx || scale.y != sy, look = wantAniso != aniso || wantHd != hd;
-        if (!size && !look) return;
+        if (!size && !look && !anew) return;
         Execute();
         ctx->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
         ctx->Flush();
         run = {}; lastValid = false;
-        if (size)
+        if (anew)
+        {
+            for (auto &s : shots) s = {};
+            for (auto &v : vbs) v = {};
+            filmPool.clear();
+        }
+        if (size || anew)
         {
             sx = scale.x; sy = scale.y;
             targets.clear(); depths.clear(); maskPool.clear(); maskBusy.clear(); lastMask.clear();
             lastDrawn = 0; lastFbp = ~0u;
         }
-        if (look)
+        if (look || anew)
         {
-            aniso = wantAniso; hd = wantHd;
+            anew = false; aniso = wantAniso; hd = wantHd;
             textures.clear(); images.clear(); MakeSamplers();
             for (auto &b : white.srb) b.Release();
         }
@@ -2406,6 +2425,20 @@ public:
                 for (size_t i = 0; i + 4 <= out.pixels.size(); i += 4 * 61) { const uint32_t v = std::max({out.pixels[i], out.pixels[i + 1], out.pixels[i + 2]}); ++all; lit += v > 16; top = std::max(top, v); }
                 std::fprintf(stderr, "[mem] picture %ux%u: %zu%% lit, lightest %u%c", best->w, best->h, all ? lit * 100 / all : 0, top, 10);
             }
+#if defined(__ANDROID__)
+            // Still standing after that? Films go by unseen then, so this one is skipped: the picture the same for 4 s while 60 new film
+            // frames came (steps 9-11 only). PS2_TEST_FILMSTUCK=1 (a test): any step, and every picture counts as the same.
+            static const bool stuckTest = std::getenv("PS2_TEST_FILMSTUCK") != nullptr;
+            if ((stage >= 9 || stuckTest) && Filming())
+            {
+                static uint64_t was = 0, from = 0; static uint32_t at = 0; uint64_t now = 14695981039346656037ull;
+                if (!stuckTest) for (size_t i = 0; i + 4 <= out.pixels.size(); i += 4 * 61) now = (now ^ out.pixels[i] ^ uint64_t(out.pixels[i + 1]) << 8 ^ uint64_t(out.pixels[i + 2]) << 16) * 1099511628211ull;
+                const uint32_t t = rr_touch::now();
+                if (now != was || t - filmLook > 1000) { was = now; from = filmDropped; at = t; }
+                else if (t - at > 4000 && filmDropped - from > 60) { std::fprintf(stderr, "[mem] film stands still for %u ms while %llu frames came: skipped%c", t - at, (unsigned long long)(filmDropped - from), 10); rr_touch::skipFilm = true; at = t; from = filmDropped; }
+                filmLook = t;
+            }
+#endif
             out.width = out.stride = best->w; out.height = best->h;
             out.displayFbp = out.sourceFbp = best->fbp;
             ++readbacks;
