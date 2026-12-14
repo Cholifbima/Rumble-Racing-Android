@@ -1,0 +1,18 @@
+part,group,weight,state,how
+R5900,EE,22,translated,The main CPU's program is translated to C++ ahead of time and compiled for ARM64
+FPU / MMI,EE,10,translated,Translated with the program; NEON for the wide instructions
+Kernel,EE,11,ours,"Threads, semaphores, interrupts and the other system calls are our own"
+VU0,EE,9,ours,Its microprograms are NEON code; an interpreter checks them on their first runs and takes over for unknown ones
+DMAC,EE,8,ours,Our own transfers between memory and the graphics path
+INTC,EE,4,ours,Our own interrupts
+Timers,EE,4,ours,Our own counters
+GS,GS / VU1,20,partial,"Drawn with Vulkan. Open: black or slow pictures on some PowerVR phones, much memory on some Mali phones, some effects"
+VU1,GS / VU1,14,ours,Its microprograms are NEON code; an interpreter checks them on their first runs and takes over for unknown ones
+VIF,GS / VU1,8,ours,Our own unpacking
+GIF,GS / VU1,6,ours,Our own packet reader
+IPU,GS / VU1,8,ours,Our own decoder for the films and loading pictures
+IOP,IOP,12,ours,The second CPU is not emulated: the six drivers the game loads on it are replaced
+SPU2,IOP,11,ours,"Our own mixer, with reverb; 64 voices instead of 48"
+CDVD,IOP,9,ours,Reads the files of your own disc image from storage
+Pads,IOP,8,ours,The SIO2 port: touch and Android gamepads
+Cards,IOP,8,ours,Memory cards: saves are files on the phone

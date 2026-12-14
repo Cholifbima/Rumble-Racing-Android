@@ -49,6 +49,17 @@
 
 <p align="center"><sub>Captured on a moto g57 power (Adreno 710): Ultra preset, 2048 x 1344, 60 fps.</sub></p>
 
+## Status
+
+<p align="center">
+  <a href="docs/STATUS.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/status/status-dark.svg">
+    <img src="docs/status/status-light.svg" width="100%" alt="Map of the PS2 libraries and hardware the game uses: 56% of the library functions in use are replaced by our own code, the rest is the original code compiled for the phone, none is emulated">
+  </picture></a>
+</p>
+
+Of the PS2 library functions the game uses, **56% (243 of 435) are replaced by our own code**. The other 44% is the original code, compiled for the phone like the game itself. None is emulated. Click the map for the details.
+
 ## Features
 
 **The game.** Every track and car of the PS2 game. About 60 fps on most tested phones, and 90 or 120 fps where the screen allows it. Widescreen races and menus, rendered at up to 2560 x 1792 (the PS2 draws 512 x 448). Autosave, save slots, and import of your PS2 saves.
@@ -97,17 +108,18 @@ From bug reports sent by testers (races only, frames per second; the target is 6
 
 ## By the numbers
 
-**All of the game's main program runs as native code.** None of the main CPU's code is emulated or interpreted; only some small vector unit programs still go through an interpreter. The same translated program is built for ARM64 (Android) and x86-64 (the PC build we test on).
+**All of the game's main program runs as native code.** None of the main CPU's code is emulated or interpreted. The vector units' small programs are native too; an interpreter checks them on their first runs and steps in for one it does not know. The same translated program is built for ARM64 (Android) and x86-64 (the PC build we test on).
 
 | The game's program | |
 |---|---|
 | Functions | 2,312 (852 KB of MIPS code) |
-| Translated to C++ and compiled native | 2,148 (93%) |
-| Replaced by native runtime code (PS2 libraries: kernel, video decoder, pad, disc, memory card) | 164 (7%) |
+| Translated to C++ and compiled native | 2,023 (88%) |
+| Replaced by our own runtime code (PS2 libraries: kernel, graphics, video, pad, disc, memory card) | 125 (5%) |
+| Left out: library functions nothing calls, or pieces compiled with the function before them | 164 (7%) |
 | Interpreted at run time | 0 |
 | Game functions patched or rewritten by hand | about 53 |
-| Vector unit programs rewritten as native code | 7 (the rest run in a VU interpreter) |
-| Functions understood and named so far | 140 |
+| Vector unit programs | native NEON code, by hand or by generators |
+| Functions understood and named so far | 146 |
 
 Where the code is, by part of the game (names are ours; the game ships without symbols):
 
@@ -157,6 +169,7 @@ The PS2's MIPS program is translated to C++ ahead of time and compiled for ARM64
 | [JOURNAL](docs/JOURNAL.md) | The road from a black window to 60 fps |
 | [REVERSE_ENGINEERING](docs/REVERSE_ENGINEERING.md) | Methods, and what we know of the game's code and memory |
 | [ASSET_FORMATS](docs/ASSET_FORMATS.md) | The disc's files |
+| [STATUS](docs/STATUS.md) | Which PS2 libraries and hardware are replaced, function by function |
 | [BUILDING](docs/BUILDING.md) | What is in this repository and how it is built |
 | [CONTRIBUTING](CONTRIBUTING.md) | How to help |
 
@@ -194,7 +207,7 @@ The code here is [GPL-3.0](LICENSE), like PS2Recomp. That covers our code only, 
 
 Port Android native **Rumble Racing** (PS2, versi USA) buatan penggemar. Bukan emulator dan bukan produk resmi EA. **Data game tidak disertakan:** pakai salinan game milikmu sendiri. Kami tidak mendukung pembajakan.
 
-Video, gambar dan angka lengkap ada di bagian atas (bahasa Inggris).
+Video, gambar dan angka lengkap ada di bagian atas (bahasa Inggris). Dari fungsi pustaka PS2 yang dipakai game, **56% sudah diganti kode kami sendiri**; sisanya kode asli yang dikompilasi untuk HP, tanpa emulasi ([rincian](docs/STATUS.md)).
 
 **Fitur utama:** semua trek dan mobil, 60 fps di kebanyakan HP (90/120 fps kalau layarnya mendukung), layar lebar, **kontrol layar sentuh penuh** dengan editor tata letak, setir gyro, gamepad, **Mabar** 2 pemain di satu HP, cheat, setelan grafis dari paling ringan sampai Ultra, resolusi otomatis, dan bahasa Indonesia.
 
