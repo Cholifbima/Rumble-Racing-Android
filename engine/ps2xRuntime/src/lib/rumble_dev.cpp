@@ -7,12 +7,15 @@
 #include "rr_lang.h"
 #include "rr_hud.h"
 #include "rr_lag.h"
+#include "rumble_net.h"
 #include "runtime/graphics_thread.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
 #include <cmath>
 #include <array>
+#include <deque>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -27,7 +30,9 @@
 #include <sstream>
 #include <locale>
 void rumbleWatch(uint8_t *ram, uint32_t at); // rumble_watch.inl (PC)
+void rumbleShot(const char *path); // ps2_runtime.cpp: a test, the next frame shown to a PNG
 
+void gsTexLog(uint32_t clock, uint32_t step); // gs_frontend.cpp, a test log
 namespace rumble_pickup_diagnostics
 {
     // Fixed history, no images/files or retained game records. External readers
@@ -526,6 +531,7 @@ namespace
         uint32_t car = 0, player = 0, ai = 0;
         bool initializingPlayer = false, initializingAi = false, originalInput = false, ready = false;
         bool extendedAllocation = false, reusedAiAllocation = false;
+        bool steerOnly = false; // auto steer: only the AI's steering, never its gas or power-ups; failures fall back, never throw
         uint64_t decisions = 0;
     };
     // The development runner owns one runtime per process. A new application
@@ -642,7 +648,7 @@ namespace
         PS2Runtime::RecompiledFunction cycle = nullptr;
         PS2Runtime::RecompiledFunction notice = nullptr;
         uint32_t driver = 0, track = 0, level = 0;
-        bool started = false;
+        bool started = false, fromMenu = false; // fromMenu: an online race asked for in the menus (not at a start)
     };
     std::shared_ptr<DirectRace> directRace;
     void directRaceNotice(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
@@ -686,7 +692,7 @@ namespace
         std::memcpy(&menu, ram + fe, 2); std::memcpy(&next, ram + fe + 4, 2);
         // FE_PrepData queues menu100; the first cycle has not applied that
         // transition yet. Its phase4 marker confirms all preparation finished.
-        if (!next_ && (word(ram, 0x1f21e4) != 4 || (menu != 100 && next != 100)))
+        if (!next_ && !s->fromMenu && (word(ram, 0x1f21e4) != 4 || (menu != 100 && next != 100)))
             throw std::runtime_error("Rumble direct race requires initialized frontend");
         // Verified single-player Single Race fields consumed by FE_PrepareRace.
         // No unlock records, file data or memory-card saves are changed.
@@ -695,6 +701,9 @@ namespace
         ram[0x228875] = 0; ram[0x228876] = 1; // Forgiving, power-ups active.
         if (const char *v = std::getenv("PS2_TEST_DIFFICULTY")) ram[0x228875] = uint8_t(std::clamp(std::atoi(v), 0, 2)); // tests: 0 Forgiving, 1 Intense, 2 No Mercy
         ram[0x228891] = 8; ram[0x228892] = 3; ram[0x228893] = 0;
+        // a grid given (online, PS2_TEST_GRID): its first byte says how many race (2 players + the room's computer cars)
+        if (const char *g = std::getenv("PS2_TEST_GRID"); g && std::strlen(g) == 128) { const char c[3] = {g[0], g[1], 0}; ram[0x228891] = uint8_t(std::clamp<unsigned long>(std::strtoul(c, nullptr, 16), 1, 8)); }
+        if (const char *v = std::getenv("PS2_NET_LAPS")) ram[0x228892] = uint8_t(std::clamp(std::atoi(v), 1, 9)); // online: the room's laps
         if (const char *v = std::getenv("PS2_TEST_LAPS")) ram[0x228892] = uint8_t(std::clamp(std::atoi(v), 1, 9)); // tests: laps
         ram[0x2288b0] = uint8_t(s->track / 2); ram[0x2288b1] = uint8_t(s->track % 2);
         ram[fe + 0xa1b] = ram[fe + 0xa1c] = 0; ram[fe + 0xa1d] = 7;
@@ -729,12 +738,18 @@ namespace
         };
         runtime->eeScheduler().invokeCurrent(std::move(call));
     }
-    void applyDirectRace(PS2Runtime &runtime)
+    void applyDirectRace(PS2Runtime &runtime, bool fromMenu = false)
     {
         const char *value = std::getenv("PS2_RUMBLE_DEV_RACE");
         if (!value || !*value) return;
-        if (directRace && directRace->runtime == &runtime) return;
-        auto s = std::make_shared<DirectRace>();
+        if (directRace && directRace->runtime == &runtime && !fromMenu) return;
+        if (directRace && directRace->runtime == &runtime) // again, from the menus: the same functions stay in place
+        {
+            std::istringstream input(value); input.imbue(std::locale::classic()); auto &s = *directRace;
+            if (!(input >> s.driver >> s.track >> s.level) || s.driver >= 36 || s.track >= 15 || s.level >= 3) return;
+            s.started = false; s.fromMenu = true; RUNTIME_LOG("[Rumble direct race] again from the menus: driver=" << s.driver << " track=" << s.track); return;
+        }
+        auto s = std::make_shared<DirectRace>(); s->fromMenu = fromMenu;
         std::istringstream input(value); input.imbue(std::locale::classic());
         if (!(input >> s->driver >> s->track >> s->level) || s->driver >= 36 || s->track >= 15 || s->level >= 3)
             throw std::runtime_error("Rumble direct race: invalid car/track/class");
@@ -816,6 +831,9 @@ namespace
         uint32_t on = 0; bool slot = false, shown = false;            // the cheats, the Nitro slot (or a test), the slot shown
         uint32_t turn = 0; int refused = 0, listRefused = 0, tick = 0, fireTick = 0, pickTick = 0; // cheatUpdate's own, from nothing in every race
     } extra;
+    // set at a start (PS2_FIXED_STEP=1), or by an online race from the menus (armOnline) and off again after it
+    std::atomic<int> fixedOn{-1};
+    bool fixedSteps() { int v = fixedOn.load(); if (v < 0) { const char *e = std::getenv("PS2_FIXED_STEP"); v = e && *e == '1'; fixedOn = v; } return v != 0; } // rumble_touch.inl
     bool replaying(uint8_t *ram)
     {
         const uint32_t config = word(ram, 0x1f21c0);
@@ -838,7 +856,7 @@ namespace
         if (static const uint32_t at = [] { const char *e = std::getenv("PS2_TEST_REPLAY_RAM"); return e ? uint32_t(std::atoi(e)) : 0u; }(); at && extra.time >= at)
             if (static bool done[2]{}; !done[replay])
                 if (done[replay] = true; std::FILE *f = std::fopen(replay ? "ram1.bin" : "ram0.bin", "wb")) { std::fwrite(ram, 1, 0x2000000, f); std::fclose(f); std::fprintf(stderr, "[rec] ram of the %s at %u, update %llu\n", replay ? "replay" : "race", extra.time, static_cast<unsigned long long>(extra.count)); }
-        uint64_t v = uint64_t(rr_touch::cheats.load() | forced) & 0xffff;
+        uint64_t v = rr_touch::online.load() ? 0 : uint64_t(rr_touch::cheats.load() | forced) & 0xffff; // online: no cheats at all
         if (rr_touch::nitroSlot.load()) v |= 1u << 16;
         v |= uint64_t(std::clamp(rr_touch::nitroTaps.load(), 0, 255)) << 24 | uint64_t(std::clamp(rr_touch::keptUse.load(), 0, 255)) << 32;
         if (!replay) { if ((extra.inputs.empty() || extra.inputs.back().v != v) && extra.inputs.size() < 200000) extra.inputs.push_back({extra.when, v}); }
@@ -919,6 +937,7 @@ namespace
     void onReplayKeep(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t r = word(ram, 0x1f4d30) & 0x1ffffff;
+        if (ctx->pc == 0x1c80a0 && fixedSteps() && !getRegU32(ctx, 4)) { ctx->pc = getRegU32(ctx, 31); return; } // a picture without a step
         if (ctx->pc == 0x1c80a0 && r >= 0x100000 && r < 0x1f00000 && ram[r] == 1)
             if (const uint32_t base = word(ram, r + 0x20), at = word(ram, r + 0x24); at > base + 30000 && (at & 0x1ffffff) < r + 0x7f828 - 16)
             {
@@ -1316,6 +1335,69 @@ namespace
     }
     void drawListGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { listCheck(ram, "draw"); drawListNext(ram, ctx, runtime); }
     void addListGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { listCheck(ram, "add"); addListNext(ram, ctx, runtime); }
+    // 16B3F0 (from 166480, each race picture) calls +AC of every object on list A of the current viewport (*(G+4)) with no check.
+    // Report #2288 (1.0.8, Mali-G52, 48 minutes of play, start of a race): object 96B8B0 held 0 there; the jump to 0 stopped the
+    // game for good ("can't move at all"). Who left it there is not known (a DMA chain of 65536 tags came just before). Objects
+    // that cannot be called are now taken off the list before 16B3F0 walks it, and logged. PS2_OBJ_GUARD=0 leaves it alone.
+    PS2Runtime::RecompiledFunction objCallNext; int objTold = 0;
+    void objCallGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t root = viewRoot(ram), view = root ? word(ram, root + 4) & 0x1ffffff : 0;
+        if (view >= 0x100000 && view < 0x1f00000)
+        {
+            const uint32_t count = std::min<uint32_t>(word(ram, view + 0x818), kListMax);
+            static const int spoilAt = [] { const char *t = std::getenv("PS2_TEST_OBJ0"); return t ? std::atoi(t) * 1200 : 0; }(); // a test: one object's +AC made 0
+            if (static bool spoiled = false; spoilAt && !spoiled && count && int(word(ram, 0x1f22b8)) >= spoilAt)
+            { spoiled = true; const uint32_t obj = word(ram, view + 0x81c) & 0x1ffffff; std::fprintf(stderr, "[drawlist] test: +AC of %x made 0\n", obj); put(ram, obj + 0xac, 0); }
+            if (std::getenv("PS2_OBJ_GUARD_TESTOFF")) { objCallNext(ram, ctx, runtime); return; }
+            uint32_t kept = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uint32_t obj = word(ram, view + 0x81c + 4 * i) & 0x1ffffff, fn = obj >= 0x100000 && obj < 0x1fffff0 ? word(ram, obj + 0xac) : 0;
+                if (fn >= 0x100000 && fn < 0x1ef000 && !(fn & 3)) { put(ram, view + 0x81c + 4 * kept++, word(ram, view + 0x81c + 4 * i)); continue; }
+                if (objTold++ < 8) std::fprintf(stderr, "[drawlist] object %u of %u (%x) cannot be called (+AC %x): taken off (clock %u)\n", i, count, obj, fn, word(ram, 0x1f22b8));
+            }
+            if (kept != word(ram, view + 0x818)) put(ram, view + 0x818, kept);
+        }
+        objCallNext(ram, ctx, runtime);
+    }
+    // 12C470 (through 12C3F0, each picture) empties a ring of DMA packets: from *(a0+2B13C) (-1: from 0) to *(a0+2B140) (0x3FE at most)
+    // it writes one tag each, `for (i = from; i <= to; ++i)`. Report #2288 stood still for good right there (EE pc 12C518, the loop),
+    // after "[dma] chain of 65536 tags": one of the two held rubbish, so the loop ran on for billions of turns over the RAM. Both are
+    // put back in -1..3FE first; logged. Who spoils them is not known. PS2_RING_GUARD=0 leaves it alone; PS2_TEST_RING=s spoils it at s.
+    PS2Runtime::RecompiledFunction ringNext; int ringTold = 0;
+    void ringGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t base = uint32_t(GPR_U64(ctx, 4)) & 0x1ffffff;
+        if (base >= 0x100000 && base + 0x2b144 < 0x2000000)
+        {
+            static const int spoilAt = [] { const char *t = std::getenv("PS2_TEST_RING"); return t ? std::atoi(t) * 1200 : 0; }();
+            if (static bool spoiled = false; spoilAt && !spoiled && int(word(ram, 0x1f22b8)) >= spoilAt) { spoiled = true; std::fprintf(stderr, "[ring] test: start of %x spoilt\n", base); put(ram, base + 0x2b13c, 0x80000000u); }
+            static const bool off = [] { const char *g = std::getenv("PS2_RING_GUARD"); return g && *g == '0'; }();
+            for (const uint32_t at : {base + 0x2b13cu, base + 0x2b140u})
+                if (const int32_t v = int32_t(word(ram, at)); !off && (v < -1 || v > 0x3fe))
+                {
+                    if (ringTold++ < 8) std::fprintf(stderr, "[ring] %x held %d (-1..1022): put back (clock %u)\n", at, v, word(ram, 0x1f22b8));
+                    put(ram, at, at == base + 0x2b13c ? 0xffffffffu : 0x3feu);
+                }
+        }
+        ringNext(ram, ctx, runtime);
+    }
+    // 16BD60 (from 166110) sends a message to every object on the list at *(gp+0xF08) (word 1F25F8, next at +A0), calling the same +AC
+    // of each one whose +B0 is above 0. An object that cannot be called gets +B0 = 0 there, so the game's own loop passes it by.
+    PS2Runtime::RecompiledFunction objSendNext;
+    void objSendGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        uint32_t obj = word(ram, 0x1f25f8) & 0x1ffffff;
+        for (int n = 0; obj >= 0x100000 && obj < 0x1fffff0 && n < 4096; ++n, obj = word(ram, obj + 0xa0) & 0x1ffffff)
+        {
+            const uint32_t fn = word(ram, obj + 0xac);
+            if (int32_t(word(ram, obj + 0xb0)) <= 0 || (fn >= 0x100000 && fn < 0x1ef000 && !(fn & 3))) continue;
+            if (objTold++ < 8) std::fprintf(stderr, "[drawlist] object %x on the message list cannot be called (+AC %x): passed by (clock %u)\n", obj, fn, word(ram, 0x1f22b8));
+            put(ram, obj + 0xb0, 0);
+        }
+        objSendNext(ram, ctx, runtime);
+    }
     // The other particles (smoke, dust, the power-ups' fire): emitters on the list at word 1F0F14 (next at +0), moved by 134830 once a step
     // through 131E30. An emitter holds +4 its kind (0 to 3), +170 the oldest particle, +174 room for how many, +178 how many are in play, +184
     // where they are (0x80 bytes each; kind 2 0x110, kind 3 0xC0). realme RMX2101, 1.0.5 (#718, #719, So Refined, endless power-ups): stopped
@@ -1357,11 +1439,13 @@ namespace
         for (uint32_t e = word(ram, from); e && smokeOn(); e = word(ram, from = e))
             if (++n > 4096 || !smokeGood(ram, e)) { smokeEmpty(ram, e, n > 4096 ? "endless list" : "list", from); smokeLive.erase(e & 0x1ffffff); smokeGone.insert(e & 0x1ffffff); const uint32_t next = n <= 4096 && !(e & 15) && e >= 0x100000 && e < 0x1fff000 ? word(ram, e) : 0; put(ram, from, next && smokeGood(ram, next) ? next : 0); break; } // the ones after it stay, when it still leads to them
     }
+    uint32_t smokePieces = 0; // steps of the emitters (134830) since they were last drawn, see smokeSeen
     void smokeGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const uint32_t test = [] { const char *v = std::getenv("PS2_TEST_SMOKE"); return v ? uint32_t(std::atoi(v)) : 0u; }();
         if (ctx->pc == 0x134830)
         {
+            ++smokePieces;
             if (static uint32_t last = 0; test && word(ram, 0x1f22b8) / (1200 * test) != last)
                 if (const uint32_t e = word(ram, 0x1f0f14); e && smokeGood(ram, e)) { last = word(ram, 0x1f22b8) / (1200 * test); put(ram, e + 0x178, 0x3c75c28f); put(ram, e + 0x184, 0xbc75c28f); std::fprintf(stderr, "[smoke] test: %x spoiled%c", e, 10); }
             if (heapTest()) heapCheck(ram);
@@ -1411,7 +1495,17 @@ namespace
     void onSmokeNone(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc == 0x134a40) { smokeLive.clear(); smokeGone.clear(); } smokeNone(ram, ctx, runtime); }
     // 134C40 draws what is on the list. One that went bad in the step just before was left out of that step but drawn all the same: the
     // picture's list of millions of particles ran over the RAM, with [vif] rubbish as in #754 (owner phone, PS2_TEST_SMOKE_STEP).
-    void onSmokeDraw(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc == 0x134c40) smokeSweep(ram); smokeDraw(ram, ctx, runtime); }
+    // PS2_TEST_SMOKELOG=file (tests): each picture its clock, step and every emitter drawn (address:kind:particles in play).
+    void smokeLog(uint8_t *ram)
+    {
+        static std::FILE *f = [] { const char *v = std::getenv("PS2_TEST_SMOKELOG"); return v ? std::fopen(v, "w") : nullptr; }();
+        if (!f || !word(ram, 0x1f22b8)) return;
+        std::fprintf(f, "%u %u", word(ram, 0x1f22b8), word(ram, 0x1f22b4)); int n = 0;
+        for (uint32_t e = word(ram, 0x1f0f14); e && smokeGood(ram, e) && ++n < 400; e = word(ram, e)) if (word(ram, e + 0x178)) std::fprintf(f, " %x:%u:%u", e, word(ram, e + 4), word(ram, e + 0x178));
+        std::fputc(10, f); static int lines = 0; if (++lines % 60 == 0) std::fflush(f);
+    }
+    void onSmokeDraw(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc == 0x134c40) { smokePieces = 0; smokeSweep(ram); smokeLog(ram);
+        if (static const bool tex = std::getenv("PS2_TEST_TEXLOG") != nullptr; tex && word(ram, 0x1f22b8)) graphics_thread::orderedGs([c = word(ram, 0x1f22b8), n = word(ram, 0x1f22b4)] { gsTexLog(c, n); }); } smokeDraw(ram, ctx, runtime); }
     void onSmokeDrop(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         // A spoiled one: 1304B0 frees the address at +184, rubbish by then, and the heap breaks (the owner's phone, test PS2_TEST_SMOKE_STEP:
@@ -1544,6 +1638,17 @@ namespace
     void puffGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x131150 || !smokeRefused(ram, ctx, "new particles")) puffNext(ram, ctx, runtime); }
     void onePuffGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime) { if (ctx->pc != 0x130510 || !smokeRefused(ram, ctx, "a particle")) onePuff(ram, ctx, runtime); }
     // PS2_TEST_SMOKE_STEP=n (a test): one emitter is spoiled every n seconds right at the step's door, behind the look at the list.
+    // An emitter knows whether it is on the screen by a mark (+C, 10000000) that 134110 sets when it is drawn. The step 131E30 takes the mark
+    // off again, and one that finds none calls the emitter out of sight (+C, 8000): it makes nothing and is not drawn. So the second step of a
+    // picture cut into pieces (onRaceUpdate, fixedUpdate) hid every emitter: exhaust flames, fire, smoke and glows were gone in every picture
+    // longer than 20/1200 s, a blink whenever one came late (#1326, Adreno 610) and all the time below 60 a second. Tested on the PC, textures
+    // drawn per picture: uncut steps of 24 99%, cut 0%. Now the later pieces go by what the first one found. PS2_SMOKE_SEEN=0: as before.
+    void smokeSeen(uint8_t *ram, uint32_t e)
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2_SMOKE_SEEN"); return !v || *v != '0'; }();
+        if (!on || smokePieces < 2 || !smokeGood(ram, e)) return;
+        if (const uint32_t flags = word(ram, e + 0xc); !(flags & 0x8000)) put(ram, e + 0xc, flags | 0x10000000);
+    }
     void smokeStepGuard(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static const uint32_t test = [] { const char *v = std::getenv("PS2_TEST_SMOKE_STEP"); return v ? uint32_t(std::atoi(v)) : 0u; }();
@@ -1557,6 +1662,7 @@ namespace
             if (static bool once = false; many && !once && word(ram, 0x1f22b8) > 18000 && word(ram, e + 0x178) && smokeGood(ram, e)) { once = true; put(ram, e + 0x178, many); std::fprintf(stderr, "[smoke] test: %x has %x particles%c", e, many, 10); }
             if (smokeRefused(ram, ctx, "a step")) return;
         }
+        if (ctx->pc == 0x131e30) smokeSeen(ram, getRegU32(ctx, 4) & 0x1ffffff);
         smokeStep(ram, ctx, runtime);
     }
     // The controllers (list at word 1F0F10, the emitter at +4): 1343D0 writes its speed and size into the emitter, then steps it.
@@ -1663,6 +1769,9 @@ namespace
             drawListNext = runtime.lookupFunction(0x16b4c0); runtime.replaceFunction(0x16b4c0, drawListGuard);
             addListNext = runtime.lookupFunction(0x16ba20); runtime.replaceFunction(0x16ba20, addListGuard);
         }
+        if (runtime.hasFunction(0x12c470)) { ringNext = runtime.lookupFunction(0x12c470); runtime.replaceFunction(0x12c470, ringGuard); }
+        if (const char *g = std::getenv("PS2_OBJ_GUARD"); runtime.hasFunction(0x16b3f0) && !(g && *g == '0')) { objCallNext = runtime.lookupFunction(0x16b3f0); runtime.replaceFunction(0x16b3f0, objCallGuard);
+            if (runtime.hasFunction(0x16bd60)) { objSendNext = runtime.lookupFunction(0x16bd60); runtime.replaceFunction(0x16bd60, objSendGuard); } }
         if (runtime.hasFunction(0x134830)) { smokeNext = runtime.lookupFunction(0x134830); runtime.replaceFunction(0x134830, smokeGuard); }
         if (runtime.hasFunction(0x131150)) { puffNext = runtime.lookupFunction(0x131150); runtime.replaceFunction(0x131150, puffGuard); }
         if (runtime.hasFunction(0x130510)) { onePuff = runtime.lookupFunction(0x130510); runtime.replaceFunction(0x130510, onePuffGuard); }
@@ -1699,6 +1808,7 @@ namespace
         RUNTIME_LOG("[Rumble skills] enabled: " << v);
     }
 
+    void applyUpgrades(PS2Runtime &runtime); // below
 #include "rumble_lang.inl"
 #include "rumble_touch.inl"
 
@@ -1865,12 +1975,20 @@ namespace
             { work->advance(next, resume); };
             state->runtime->eeScheduler().invokeCurrent(std::move(call));
         }
+        // Auto steer mode: anything unexpected ends it for the run, the player's own input already went in.
+        void giveUp(R5900Context &parent, const char *why)
+        {
+            restore(); state->initializingAi = false; rr_touch::aiSteerBroken = true; rr_touch::aiSteerLive = false;
+            RUNTIME_LOG("[auto steer] the game's AI is off: " << why << std::endl);
+            parent.pc = returnPc;
+        }
         void advance(unsigned step, R5900Context &parent)
         {
             switch (step)
             {
             case 1: // The original player initializer owns the enlarged control allocation.
                 state->initializingPlayer = false;
+                if (!state->extendedAllocation && state->steerOnly) { state->car = 0; parent.pc = returnPc; return; }
                 if (!state->extendedAllocation)
                     throw std::runtime_error("Rumble dev AI: player allocation interception was not observed");
                 state->car = car; state->player = word(ram, car + 0x158);
@@ -1895,6 +2013,8 @@ namespace
                 return;
             case 3:
                 state->initializingAi = false;
+                if (state->steerOnly && (!state->reusedAiAllocation || word(ram, car + 0x158) != state->ai || ram[state->ai + 0x3e] != 2))
+                    { giveUp(parent, "AI setup did not match"); return; }
                 if (!state->reusedAiAllocation || word(ram, car + 0x158) != state->ai || ram[state->ai + 0x3e] != 2)
                     throw std::runtime_error("Rumble dev AI: original AI initialization did not match No Mercy");
                 restore(); state->ready = true; swap(false);
@@ -1903,6 +2023,7 @@ namespace
                 return;
             case 4: // Original NPC weapon choice, nearby-object search, goal selection, steering.
             {
+                if (state->steerOnly) { advance(5, parent); return; } // the power-ups stay the player's
                 const uint32_t weapons = (static_cast<int8_t>(ram[car + 0x134]) >= 0 ? 1u : 0u) |
                                          (static_cast<int8_t>(ram[car + 0x135]) >= 0 ? 2u : 0u);
                 invoke(parent, 0x17f790, {car, ticks, weapons}, 5);
@@ -1920,6 +2041,17 @@ namespace
                 std::memcpy(&amount, ram + state->ai + 0x34, 4);
                 std::memcpy(&maximum, ram + physics + 0x4c, 4);
                 const uint8_t mode = ram[state->ai + 0x38];
+                if (state->steerOnly)
+                {
+                    if (!std::isfinite(steering) || !std::isfinite(maximum) || maximum <= 0) { giveUp(parent, "bad steering"); return; }
+                    steering = std::clamp(steering / maximum, -1.0f, 1.0f);
+                    std::memcpy(ram + physics + 0x38, &steering, 4); // only the wheel: the gas and brake from the player's pad stay
+                    rr_touch::aiSteer = steering; rr_touch::aiClock = word(ram, 0x1f22b8); rr_touch::aiSteerLive = true;
+                    restore(); ++state->decisions;
+                    if (state->decisions == 1) RUNTIME_LOG("[auto steer] the game's own AI steers" << std::endl);
+                    parent.pc = returnPc;
+                    return;
+                }
                 if (!std::isfinite(steering) || !std::isfinite(amount) || !std::isfinite(maximum) ||
                     maximum <= 0 || mode > 2)
                     throw std::runtime_error("Rumble dev AI: invalid original steering output");
@@ -1943,7 +2075,7 @@ namespace
     void initialize(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     {
         auto s = owner(runtime);
-        if (s->initializingPlayer) { s->init(ram, ctx, runtime); return; }
+        if (s->initializingPlayer || (s->steerOnly && s->work)) { s->init(ram, ctx, runtime); return; }
         auto work = std::make_shared<Work>(s, ram, getRegU32(ctx, 4), getRegU32(ctx, 31));
         s->initializingPlayer = true;
         s->extendedAllocation = false;
@@ -1984,6 +2116,10 @@ namespace
         if (s->originalInput || car != s->car || ram[0x1f21e4] != 4 || word(ram, car + 0x10c))
         { s->input(ram, ctx, runtime); return; }
         const auto config = word(ram, 0x1f21c0);
+        if (s->steerOnly && (!rr_touch::aiSteerWanted || rr_touch::aiSteerBroken || s->work || word(ram, 0x1f21d0) != 1 ||
+                             word(ram, config + 0x28) || word(ram, config + 0x2c) || car + 0x160 > PS2_RAM_SIZE ||
+                             word(ram, car + 0x158) != s->player || ram[car + 0xc6] != 1 || ram[car + 0x137] >= 8))
+        { rr_touch::aiSteerLive = false; s->input(ram, ctx, runtime); return; }
         if (word(ram, 0x1f21d0) != 1 || word(ram, config + 0x28) || word(ram, config + 0x2c))
             throw std::runtime_error("Rumble dev AI currently requires one player in a normal race");
         auto work = std::make_shared<Work>(s, ram, car, getRegU32(ctx, 31));
@@ -2004,20 +2140,24 @@ namespace
         applySkills(runtime);
         applyCheats(runtime); // after the skills test: it calls whatever 17F790 is by then
         applyTouch(runtime);
-        const char *enabled = std::getenv("PS2_RUMBLE_DEV_AI");
-        if (!enabled || std::strcmp(enabled, "no-mercy") != 0) return;
+        // PS2_RUMBLE_DEV_AI=no-mercy: the whole car driven by the AI (testing). Otherwise the same hooks serve auto steer (only the
+        // AI's steering, asked for by the touch layer); PS2_AUTO_STEER_AI=0 leaves them out.
+        const char *enabled = std::getenv("PS2_RUMBLE_DEV_AI"), *steer = std::getenv("PS2_AUTO_STEER_AI");
+        const bool full = enabled && std::strcmp(enabled, "no-mercy") == 0;
+        if (!full && steer && *steer == '0') return;
         if (active && active->runtime == &runtime && runtime.lookupFunction(kInput) == input) return;
         for (auto at : {kInitPlayer, kInput, kBasic, kAllocate, 0x179e50u, 0x17f790u,
                         0x178140u, 0x178c90u, 0x1760b0u})
-            if (!runtime.hasFunction(at)) throw std::runtime_error("Rumble dev AI: required guest function missing");
-        if (active && active->work) throw std::runtime_error("Rumble dev AI: another operation is active");
-        auto s = std::make_shared<State>(); s->runtime = &runtime;
+            if (!runtime.hasFunction(at)) { if (!full) return; throw std::runtime_error("Rumble dev AI: required guest function missing"); }
+        if (active && active->work) { if (!full) return; throw std::runtime_error("Rumble dev AI: another operation is active"); }
+        if (std::getenv("PS2_TEST_AISTEER")) rr_touch::aiSteerWanted = true; // PC test: auto steer on from the start
+        auto s = std::make_shared<State>(); s->runtime = &runtime; s->steerOnly = !full;
         s->init = runtime.lookupFunction(kInitPlayer); s->input = runtime.lookupFunction(kInput);
         s->basic = runtime.lookupFunction(kBasic); s->allocate = runtime.lookupFunction(kAllocate);
         active = std::move(s);
         runtime.replaceFunction(kInitPlayer, initialize); runtime.replaceFunction(kInput, input);
         runtime.replaceFunction(kBasic, basic); runtime.replaceFunction(kAllocate, allocate);
-        RUNTIME_LOG("[Rumble dev AI] opt-in No Mercy autopilot hooks installed");
+        RUNTIME_LOG((full ? "[Rumble dev AI] opt-in No Mercy autopilot hooks installed" : "[auto steer] AI steering hooks installed") << std::endl);
     }
 }
 namespace ps2_game_overrides

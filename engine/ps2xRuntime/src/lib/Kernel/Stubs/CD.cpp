@@ -232,6 +232,7 @@ namespace ps2_stubs
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
+        rr_touch::cdSectors.fetch_add(a1 < 100000 ? a1 : 0, std::memory_order_relaxed);
 
         struct CdReadArgs
         {

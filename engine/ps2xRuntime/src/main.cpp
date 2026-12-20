@@ -89,7 +89,7 @@ namespace
                                              rr_touch::keepGameLine(line);
                                              kept.emplace_back(line); keptBytes += kept.back().size() + 1;
                                              while (keptBytes > 48000) { keptBytes -= kept.front().size() + 1; kept.pop_front(); }
-                                             if (const auto now = std::chrono::steady_clock::now(); now - written > std::chrono::seconds(2) || std::strstr(line, "[mem]"))
+                                             if (const auto now = std::chrono::steady_clock::now(); now - written > std::chrono::seconds(2) || std::strstr(line, "[mem]") || std::strstr(line, "[main] "))
                                              {
                                                  written = now;
                                                  if (FILE *f = std::fopen((last + ".new").c_str(), "w"))
@@ -240,6 +240,17 @@ int main(int argc, char *argv[])
             }
             std::fclose(config);
         }
+        // online.cfg: one online race, written by the Online page (rr_net::onlineConfig); read once, then gone.
+        if (FILE *online = std::fopen(rr_path::file("online.cfg").c_str(), "r"))
+        {
+            char line[512];
+            while (std::fgets(line, sizeof(line), online))
+            {
+                for (char *c = line; *c; ++c) if (*c == 10 || *c == 13) { *c = 0; break; }
+                if (char *equals = std::strchr(line, '=')) { *equals = 0; setenv(line, equals + 1, 1); std::fprintf(stderr, "[online] %s=%s%c", line, equals + 1, 10); }
+            }
+            std::fclose(online); std::remove(rr_path::file("online.cfg").c_str());
+        }
         for (std::string rest = rr_test_env::kText; !rest.empty();) // a test APK's own settings (rr_test_env.h)
         {
             const size_t end = rest.find(';'); const std::string one = rest.substr(0, end); rest = end == std::string::npos ? "" : rest.substr(end + 1);
@@ -332,7 +343,12 @@ int main(int argc, char *argv[])
         ps2_log::print_saved_location();
 #endif
         std::cout.flush();
+        // local: why the game ended must reach lastlog.txt before the process is gone (2026-12-19: it closed itself in the menus, no trace).
+        std::cerr << "[main] the game ended by itself, guest pc 0x" << std::hex << runtime.cpu().pc << std::dec << std::endl;
         std::cerr.flush();
+#if defined(__ANDROID__)
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+#endif
         std::_Exit(0);
     }
     catch (const std::exception &e)

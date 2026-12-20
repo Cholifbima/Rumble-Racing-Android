@@ -35,7 +35,7 @@ namespace android_display
         if (AInputEvent_getType(e) == AINPUT_EVENT_TYPE_MOTION)
         {
             const int source = AInputEvent_getSource(e), what = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
-            const bool pad = (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK;
+            const bool pad = (source & AINPUT_SOURCE_CLASS_JOYSTICK) != 0;
             if (!pad && (what >= AMOTION_EVENT_ACTION_HOVER_MOVE || !(source & AINPUT_SOURCE_CLASS_POINTER))) return 0; // hover, wheel, button press/release, hover enter/exit
         }
         return mouseNext ? mouseNext(app, e) : 0;

@@ -675,6 +675,21 @@ GSPresentationRequest GS::captureDisplayRegisters() const
 }
 
 static uint32_t s_hostPresentationStride = 640; // local: guarded by m_presentationMutex
+// local test (PS2_TEST_TEXLOG=file): each picture its clock, step and how many vertices went out with each texture (address:blend:vertices).
+namespace { std::atomic<bool> s_texLog{false}; std::map<std::pair<uint32_t, uint32_t>, uint32_t> s_texSeen; }
+void gsTexCount(const GSPrimitiveBatch &b, uint32_t vertices) // every drawing the backend gets
+{
+    if (!s_texLog.load(std::memory_order_relaxed)) return;
+    s_texSeen[{b.state.prim.tme ? uint32_t(b.state.context.tex0.tbp0) : 0xffffu, b.state.prim.abe ? uint32_t(b.state.context.alpha) : 0xfffu}] += vertices;
+}
+void gsTexLog(uint32_t clock, uint32_t step) // on the thread that runs the GS, in order with its drawing
+{
+    static std::FILE *f = [] { const char *v = std::getenv("PS2_TEST_TEXLOG"); return v ? std::fopen(v, "w") : nullptr; }();
+    if (!f) return;
+    s_texLog = true; std::fprintf(f, "%u %u", clock, step);
+    for (const auto &[k, n] : s_texSeen) std::fprintf(f, " %x:%x:%u", k.first, k.second, n);
+    std::fputc(10, f); s_texSeen.clear(); static int lines = 0; if (++lines % 60 == 0) std::fflush(f);
+}
 void GS::latchHostPresentationFrame(const GSPresentationRequest *display)
 {
     GSPresentationRequest request{};

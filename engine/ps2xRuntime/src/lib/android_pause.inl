@@ -167,7 +167,7 @@
         items.push_back({"Settings", 4, 0});
         items.push_back({"Controls", 8, 0});
         items.push_back({"Gauges", 2, row++});
-        if (!replay && !front) items.push_back({"Cheats", 9, 0});
+        if (!replay && !front && !rr_touch::online.load()) items.push_back({"Cheats", 9, 0}); // online: none
         if (!series) items.push_back({"Restart Race", 5, row++});
         if (replay) items.push_back({"Restart Replay", 5, row++});
         items.push_back({replay ? "Quit Replay" : series ? "Quit Series" : "Quit Race", 5, row++});

@@ -421,6 +421,7 @@ add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
     src/lib/rumble_picture.cpp
     src/lib/rumble_dev.cpp
+    src/lib/rumble_net.cpp
     src/lib/rumble_video.cpp
     src/lib/rumble_vu_native.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
@@ -456,6 +457,14 @@ if(PS2X_IS_ANDROID)
     target_include_directories(rr_lzma_enc PUBLIC third_party/lzma)
     set_target_properties(rr_lzma_enc PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(ps2_runtime PUBLIC rr_lzma_enc)
+    # local: libchdr (BSD-3, third_party/libchdr/README.rr.txt), reads a .chd disc image when the phone installs the game.
+    add_library(rr_chdr STATIC third_party/libchdr/unity.c)
+    target_include_directories(rr_chdr PRIVATE third_party/libchdr third_party/libchdr/deps/lzma-26.02/include
+        third_party/libchdr/deps/zstd-1.6.0 third_party/libchdr/deps/miniz-3.1.2)
+    target_include_directories(rr_chdr PUBLIC third_party/libchdr/include)
+    target_compile_definitions(rr_chdr PRIVATE WANT_RAW_DATA_SECTOR=1 WANT_SUBCODE=1 VERIFY_BLOCK_CRC=1 LOWRAM_TARGET=0)
+    set_target_properties(rr_chdr PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+    target_link_libraries(ps2_runtime PUBLIC rr_chdr)
 endif()
 
 if(MSVC)

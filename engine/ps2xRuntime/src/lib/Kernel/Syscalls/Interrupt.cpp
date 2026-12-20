@@ -1,5 +1,6 @@
 #include "rr_gfx.h"
 #include "rr_hud.h"
+#include "rr_lag.h"
 #include "rr_touch.h"
 #include "Common.h"
 #include "Interrupt.h"
@@ -91,7 +92,13 @@ namespace ps2_syscalls
         if (rr_hud::racing && rr_gfx::get(rr_gfx::gFps) == 1) // local: 30 a second; the game measures its own time steps
         {
             static uint64_t next = 0;
-            if (next > after && next <= after + 2) after = next;
+            // A picture that took longer than two vsyncs goes on with the next one, which is due already. Waiting for two, the scheduler
+            // started its clock again at the first and the second came a whole vsync later: 36 ms of work were shown after 53 ms (Galaxy
+            // A04: 22 pictures a second with the game's thread 30% idle). The race gets the real time anyway (onStepStart). PS2_LATE_WAIT=1: as before.
+            static const bool old = [] { const char *v = std::getenv("PS2_LATE_WAIT"); return v && *v == '1'; }();
+            const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            const bool late = !old && now - rr_lag::vblankAt > 33000000;
+            if (!late && next > after && next <= after + 2) after = next;
             next = after + 2;
         }
         ee.waitVSync(after, fixedResult);

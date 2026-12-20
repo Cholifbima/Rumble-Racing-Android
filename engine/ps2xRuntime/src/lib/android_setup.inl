@@ -1,4 +1,4 @@
-// local: the first start. The game's data is not part of the app: the player puts an image of their own disc (.bin or .iso, USA SLUS-20174)
+// local: the first start. The game's data is not part of the app: the player puts an image of their own disc (.bin, .iso or .chd, USA SLUS-20174)
 // in the app's folder, and its files are unpacked to files/disc. Included by ps2_runtime.cpp after android_touch.inl; called by main().
 #if defined(__ANDROID__)
 #include <functional>
@@ -15,19 +15,44 @@ extern "C"
 #include <map>
 #include <thread>
 #include "rr_pack_make.h"
+#include "libchdr/chd.h"
 namespace android_setup
 {
+    // A .bin (2352-byte sectors), an .iso (2048) or a .chd (MAME's compressed image, chdman createcd or createdvd; read with
+    // libchdr): a CD frame holds 2448 bytes (2352 + subcode), raw with its sync and header or the 2048 data alone; a DVD unit 2048.
     struct Disc
     {
+        static constexpr uint8_t sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
         FILE *f = nullptr; int sector = 2048, skip = 0;
-        ~Disc() { if (f) std::fclose(f); }
-        bool read(uint32_t lba, uint8_t *to) { return !fseeko(f, off_t(lba) * sector + skip, SEEK_SET) && std::fread(to, 1, 2048, f) == 2048; }
+        chd_file *chd = nullptr; std::vector<uint8_t> hunk; uint32_t unit = 0, perHunk = 0, hunks = 0, held = UINT32_MAX;
+        ~Disc() { if (chd) chd_close(chd); if (f) std::fclose(f); }
+        bool read(uint32_t lba, uint8_t *to)
+        {
+            if (!chd) return !fseeko(f, off_t(lba) * sector + skip, SEEK_SET) && std::fread(to, 1, 2048, f) == 2048;
+            const uint32_t h = lba / perHunk;
+            if (h >= hunks) return false;
+            if (h != held) { held = UINT32_MAX; if (chd_read(chd, h, hunk.data()) != CHDERR_NONE) return false; held = h; }
+            const uint8_t *frame = hunk.data() + size_t(lba % perHunk) * unit;
+            std::memcpy(to, frame + (unit >= 2352 && !std::memcmp(frame, sync, 12) ? (frame[15] == 2 ? 24 : 16) : 0), 2048);
+            return true;
+        }
+        bool openChd()
+        {
+            if (chd_open_file(f, CHD_OPEN_READ, nullptr, &chd) != CHDERR_NONE) { chd = nullptr; return false; }
+            const chd_header *h = chd_get_header(chd);
+            unit = h->unitbytes ? h->unitbytes : 2448; perHunk = h->hunkbytes / std::max<uint32_t>(unit, 1); hunks = h->totalhunks;
+            if (unit < 2048 || !perHunk) return false;
+            hunk.resize(h->hunkbytes);
+            RUNTIME_LOG("[setup] CHD version " << h->version << ", " << hunks << " hunks of " << h->hunkbytes << " bytes, " << unit << " a sector" << std::endl);
+            return true;
+        }
         bool open(const std::string &path)
         {
             f = android_pick::openFile(path); if (!f) return false;
-            static constexpr uint8_t sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0}; uint8_t h[16]{}, d[2048];
+            uint8_t h[16]{}, d[2048];
             if (std::fread(h, 1, 16, f) != 16) return false;
-            if (!std::memcmp(h, sync, 12)) { sector = 2352; skip = h[15] == 2 ? 24 : 16; }
+            if (!std::memcmp(h, "MComprHD", 8)) { std::rewind(f); if (!openChd()) return false; }
+            else if (!std::memcmp(h, sync, 12)) { sector = 2352; skip = h[15] == 2 ? 24 : 16; }
             return read(16, d) && !std::memcmp(d + 1, "CD001", 5);
         }
     };
@@ -75,8 +100,8 @@ namespace android_setup
             {"The game keeps its files in the folder RumbleRacing on this phone, so you can see them.", "Game menyimpan filenya di folder RumbleRacing di penyimpanan HP, supaya bisa kamu lihat."},
             {"Android asks you to allow \"All files access\" for that.", "Untuk itu Android meminta izin \"Akses semua file\"."},
             {"Choose your disc", "Pilih file disk"}, {"Choose from a folder", "Pilih dari Folder"}, {"This file cannot be read. Copy it to the phone's storage first.", "File ini tidak bisa dibaca. Salin dulu ke penyimpanan HP."}, {"Looking for disc images", "Mencari file disk"}, {"still being copied", "masih disalin"}, {"not Rumble Racing USA", "bukan Rumble Racing USA"},
-            {"Put the .bin or .iso of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here.", "Taruh file .bin atau .iso dari disk milikmu (USA, SLUS-20174) di folder RumbleRacing atau Download di HP ini, lalu pilih di sini."},
-            {"Copy the .bin or .iso of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.", "Salin file .bin atau .iso dari disk milikmu (USA, SLUS-20174) lewat kabel USB ke Android / data / com.rumble.port / files, lalu pilih di sini."},
+            {"Put the .bin, .iso or .chd of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here.", "Taruh file .bin, .iso atau .chd dari disk milikmu (USA, SLUS-20174) di folder RumbleRacing atau Download di HP ini, lalu pilih di sini."},
+            {"Copy the .bin, .iso or .chd of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.", "Salin file .bin, .iso atau .chd dari disk milikmu (USA, SLUS-20174) lewat kabel USB ke Android / data / com.rumble.port / files, lalu pilih di sini."},
             {"How to install", "Cara memasang"}, {"Compressed: about 310 MB on the phone, takes a few minutes.", "Dikompres: sekitar 310 MB di HP, butuh beberapa menit."},
             {"Plain: about 520 MB, faster.", "Biasa: sekitar 520 MB, lebih cepat."}, {"Compressed", "Kompres"}, {"Plain", "Biasa"}, {"Back", "Kembali"},
             {"Compressing the game", "Mengompres game"}, {"The game is installed", "Game sudah terpasang"},
@@ -84,8 +109,8 @@ namespace android_setup
             {"Android asks you to allow access to the storage for that.", "Untuk itu Android meminta izin penyimpanan. Pilih \"Izinkan\"."},
             {"Allow", "Izinkan"}, {"Open settings again", "Buka pengaturan lagi"}, {"Keep it hidden", "Biarkan tersembunyi"},
             {"The game's data is not included. Use your own disc (USA, SLUS-20174).", "Data game tidak disertakan. Pakai disk milikmu sendiri (USA, SLUS-20174)."},
-            {"Put its .bin or .iso in the folder RumbleRacing or Download on this phone.", "Taruh file .bin atau .iso-nya di folder RumbleRacing atau Download di HP ini."},
-            {"Copy its .bin or .iso with a USB cable from a computer to this folder:", "Salin file .bin atau .iso lewat kabel USB dari komputer ke folder ini:"},
+            {"Put its .bin, .iso or .chd in the folder RumbleRacing or Download on this phone.", "Taruh file .bin, .iso atau .chd-nya di folder RumbleRacing atau Download di HP ini."},
+            {"Copy its .bin, .iso or .chd with a USB cable from a computer to this folder:", "Salin file .bin, .iso atau .chd lewat kabel USB dari komputer ke folder ini:"},
             {"Internal storage / RumbleRacing", "Penyimpanan internal / RumbleRacing"},
             {"The game starts by itself when the copy is complete.", "Game mulai sendiri setelah file selesai disalin."},
             {"Waiting for the file", "Menunggu file"}, {"This file is not a disc image.", "File ini bukan image disk."},
@@ -402,11 +427,16 @@ namespace android_setup
         }
         env->PopLocalFrame(nullptr); if (!attached) vm->DetachCurrentThread();
     }
+    static const char *movingTo = "To the folder RumbleRacing. This happens only once."; static bool replacing = false;
     // Everything in the app's own folder goes to the visible one: renamed where the phone allows it, copied where it does not.
     static bool move(const std::filesystem::path &from, const std::filesystem::path &to, uint64_t &done, uint64_t total)
     {
         namespace fs = std::filesystem; std::error_code ec;
-        if (fs::exists(to, ec)) return true; // already there: keep the newer one
+        if (fs::exists(to, ec)) // already there: keep the newer one (a storage move: the one moved is the newer)
+        {
+            if (!replacing) return true;
+            if (!fs::is_directory(from, ec)) fs::remove(to, ec);
+        }
         fs::rename(from, to, ec); if (!ec) return true;
         if (fs::is_directory(from, ec))
         {
@@ -417,7 +447,7 @@ namespace android_setup
         FILE *in = std::fopen(from.c_str(), "rb"), *out = in ? std::fopen((to.string() + ".part").c_str(), "wb") : nullptr; bool ok = in && out;
         static std::vector<char> buffer(1 << 20);
         while (ok) { const size_t n = std::fread(buffer.data(), 1, buffer.size(), in); if (!n) break; ok = std::fwrite(buffer.data(), 1, n, out) == n; done += n;
-            if (static double next = 0; GetTime() > next) { next = GetTime() + 0.1; show({"Moving the game's files", "To the folder RumbleRacing. This happens only once."}, float(done) / float(std::max<uint64_t>(total, 1))); } }
+            if (static double next = 0; GetTime() > next) { next = GetTime() + 0.1; show({"Moving the game's files", movingTo}, float(done) / float(std::max<uint64_t>(total, 1))); } }
         if (in) std::fclose(in);
         if (out) ok = std::fclose(out) == 0 && ok;
         if (ok) fs::rename(to.string() + ".part", to, ec);
@@ -432,6 +462,54 @@ namespace android_setup
         for (fs::directory_iterator i(rr_path::kOld, ec), end; !ec && i != end; i.increment(ec))
             if (const auto name = i->path().filename(); name != "stay-here" && !move(i->path(), fs::path(rr_path::kNew) / name, done, total))
                 RUNTIME_ERROR("[setup] could not move " << i->path() << std::endl);
+    }
+    // The SD card (#1242): Android makes the app's folder on every card when asked for it (getExternalFilesDirs); with "all files
+    // access" a folder RumbleRacing at the card's top is used instead, which stays when the game is uninstalled.
+    static std::string cardFolder()
+    {
+        if (JNIEnv *env = nullptr; true)
+        {
+            JavaVM *vm = GetAndroidApp()->activity->vm; const bool had = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK;
+            if (had || vm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+            {
+                env->PushLocalFrame(8); jobject a = GetAndroidApp()->activity->clazz;
+                env->CallObjectMethod(a, env->GetMethodID(env->GetObjectClass(a), "getExternalFilesDirs", "(Ljava/lang/String;)[Ljava/io/File;"), nullptr);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                env->PopLocalFrame(nullptr); if (!had) vm->DetachCurrentThread();
+            }
+        }
+        namespace fs = std::filesystem; std::error_code ec;
+        for (fs::directory_iterator i("/storage", ec), end; !ec && i != end; i.increment(ec))
+        {
+            const std::string name = i->path().filename().string();
+            if (name == "emulated" || name == "self" || name.empty() || name[0] == '.') continue;
+            for (const std::string d : {"/storage/" + name + "/RumbleRacing/", "/storage/" + name + "/Android/data/com.rumble.port/files/"})
+                if (rr_path::writable(d)) return d;
+        }
+        return {};
+    }
+    // Settings > Data storage asks for a move (.move-to: "sd" or "phone"); it happens here at the next start, before any file is open.
+    static void moveStorage()
+    {
+        namespace fs = std::filesystem; std::error_code ec;
+        const std::string want = rr_path::noted(".move-to"); if (want.empty()) return;
+        rr_path::note(".move-to", "");
+        const std::string from = rr_path::dir(), to = want == "sd" ? cardFolder() : rr_path::base();
+        RUNTIME_LOG("[setup] data storage: " << from << " -> " << (to.empty() ? "no SD card" : to) << std::endl);
+        if (to.empty() || to == from) { if (to.empty()) { show({"No SD card", "No card that takes files was found. The files stay on the phone."}); WaitTime(3); } return; }
+        uint64_t total = 0, done = 0;
+        for (fs::recursive_directory_iterator i(from, ec), end; !ec && i != end; i.increment(ec)) if (i->is_regular_file(ec)) total += i->file_size(ec);
+        const auto room = fs::space(to, ec);
+        if (!ec && room.available < total + (64u << 20)) { show({"Not enough room", want == "sd" ? "The SD card has too little free space. The files stay on the phone." : "The phone has too little free space. The files stay on the SD card."}); WaitTime(4); return; }
+        movingTo = want == "sd" ? "To the SD card. Keep the game open." : "Back to the phone. Keep the game open.";
+        bool ok = true; replacing = true;
+        for (fs::directory_iterator i(from, ec), end; !ec && i != end; i.increment(ec))
+            if (const auto name = i->path().filename().string(); name != "stay-here" && name != ".sdcard" && name != ".move-to" && name != ".nomedia")
+                if (!move(i->path(), fs::path(to) / name, done, total)) { ok = false; RUNTIME_ERROR("[setup] could not move " << i->path() << std::endl); }
+        replacing = false;
+        if (!ok) { show({"The move stopped", "Some files could not be moved. The game uses the place it moved to; try again in Settings."}); WaitTime(4); }
+        rr_path::note(".sdcard", want == "sd" ? to : ""); rr_path::sd = want == "sd" ? to : "";
+        RUNTIME_LOG("[setup] data storage now " << rr_path::dir() << (ok ? "" : " (some files failed)") << std::endl);
     }
     // A newer version, told before anything of the game runs: a version that crashes or stays black before its main menu could
     // not be replaced from inside the app. A normal start does not wait: a release found last time is offered at once, a new
@@ -500,6 +578,7 @@ bool RumbleSetup() // false: the window was closed
         }
     }
     if (rr_path::visible) moveAll();
+    moveStorage();
     if (!updateGate()) return false;
     const std::string files = rr_path::dir().substr(0, rr_path::dir().size() - 1);
     // Disc images anywhere the player is likely to put them; each one checked once.
@@ -513,7 +592,7 @@ bool RumbleSetup() // false: the window was closed
             for (fs::directory_iterator i(w, ec), end; !ec && i != end; i.increment(ec))
             {
                 std::string x = i->path().extension().string(); for (char &c : x) c = char(std::tolower(uint8_t(c)));
-                if ((x != ".bin" && x != ".iso" && x != ".rrpk") || !i->is_regular_file(ec)) continue;
+                if ((x != ".bin" && x != ".iso" && x != ".chd" && x != ".rrpk") || !i->is_regular_file(ec)) continue;
                 Found f{i->path().string(), i->file_size(ec)}; if (f.size < 50u << 20) continue;
                 auto &c = checked[f.path];
                 f.growing = c.first != f.size; // still being copied: wait until the size stops changing
@@ -530,8 +609,8 @@ bool RumbleSetup() // false: the window was closed
         if (GetTime() > next) { next = GetTime() + 2; scan(); }
         // 1. which image
         static const char *dots[] = {"", ".", "..", "..."}; std::string chosen; bool browse = false;
-        show({"Choose your disc", rr_path::visible ? "Put the .bin or .iso of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here."
-                                                  : "Copy the .bin or .iso of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.",
+        show({"Choose your disc", rr_path::visible ? "Put the .bin, .iso or .chd of your own disc (USA, SLUS-20174) in the folder RumbleRacing or Download on this phone, then choose it here."
+                                                  : "Copy the .bin, .iso or .chd of your own disc (USA, SLUS-20174) with a USB cable to Android / data / com.rumble.port / files, then choose it here.",
               wrong.empty() ? "" : "!" + std::string(T(wrong.c_str()))}, -1, [&] {
             const float w = float(GetScreenWidth()), h = float(GetScreenHeight()), wide = std::min(w * 0.86f, h * 1.55f), rh = h * 0.105f; float y = panelBottom + h * 0.04f;
             const float pw = h * 0.62f, py = h * 0.885f; browse = button({(w - pw) / 2, py, pw, h * 0.09f}, "Choose from a folder", found.empty()); // the phone's own file picker

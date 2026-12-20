@@ -31,6 +31,8 @@ extern ALooper *gRumbleUiLooper; // main.cpp
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <condition_variable>
+#include <optional>
 #include <set>
 #include <thread>
 #include <atomic>
@@ -335,7 +337,7 @@ namespace android_touch
         g.clock = peek<uint32_t>(0x1f22b8);
         const uint32_t car = peek<uint32_t>(0x1f22a0), players = peek<uint32_t>(0x1f21d0);
         g.racing = peek<uint8_t>(0x1f21e4) == 4 && car >= 0x200000 && car < 0x2000000 && !(car & 3) && players >= 1;
-        g.paused = g.racing && peek<int8_t>(0x1f2145) >= 0;
+        g.paused = g.racing && (rr_touch::pausedOnline || peek<int8_t>(0x1f2145) >= 0);
         if (g.racing) { g.held[0] = peek<uint8_t>(car + 0x134); g.held[1] = peek<uint8_t>(car + 0x135); g.speed = peek<float>(car + 0xd8); }
         if (const uint32_t body = g.racing ? peek<uint32_t>(car + 0xec) : 0; body >= 0x100000 && body < 0x1fff000) // wheels touching, seconds without any, height
             { g.wheels = peek<uint8_t>(body + 0x6b0) != 0; g.airTime = peek<float>(body + 0x8ec); g.height = peek<float>(body + 0xa0c);
@@ -553,8 +555,8 @@ namespace android_touch
         if (std::max(x, std::abs(y)) < 0.07f * H) return aFront;
         return x > std::abs(y) ? aCancel : y > 0 && aimed(f.kind) ? aBack : aFront;
     }
-#include "android_pad.inl"
 #include "android_ime.inl"
+#include "android_pad.inl"
     // The race's replay (its config +2C, as in rumble_dev.cpp): only the game's own HUD stays, to watch it (#675). A touch brings
     // pause and camera out for 3 seconds; a drag turns the camera as in the race; the back gesture pauses.
     static double replayShown = 0;
@@ -615,7 +617,7 @@ namespace android_touch
             // Looking back stays on until the mirror is tapped again. A player took it for a broken camera that the camera button
             // could not put right (#634): that button leaves it too, and a line says how.
             if (role == kCamera && lookingBack()) race.rear = false;
-            if (role == kRear && (race.rear = !race.rear)) { race.rearAt = t; }
+            if (role == kRear && !rr_gfx::get(rr_gfx::gRearHold) && (race.rear = !race.rear)) { race.rearAt = t; } // Hold: down[kRear] below
             if (role == kNitro) rr_touch::nitroTaps = std::min(rr_touch::nitroTaps.load() + 1, 2); // used in rumble_dev.cpp cheatUpdate
             if (role == kAuto) { autoSteer.engaged = !autoSteer.engaged; autoSteer.handsOn = -10; }
             if (role == kGas) race.gasLock = false; // any touch unlocks; the finger itself still gives gas
@@ -745,13 +747,15 @@ namespace android_touch
             if (std::abs(lx) > 0.12f || stunt || padStunt) autoSteer.handsOn = t; // the player steers: hands off for now
             if (float a; !race.air && t - autoSteer.handsOn > 1.5 && autoSteerAim(a, t)) lx = a;
         }
+        // The game's own driver steers instead (rumble_dev.cpp, steering only; #1235): the racing line above stays as the fallback.
+        rr_touch::aiSteerWanted = autoOn && !race.air && t - autoSteer.handsOn > 1.5;
         if (down[kBrake]) press(5);
         else if (autoOn && g.clock >= 3600) press(3); // after the countdown
         else if (!autoGas || race.parked ? down[kGas] || (race.gasLock && !down[kDrift]) : g.clock >= 3600) press(3);
         if (down[kDrift]) press(4);
         bool aiming = false, backward = false;
         for (const auto &f : fingers) if (f.role == kSkill1 || f.role == kSkill2) { aiming = true; backward = backward || aim(f) == aBack; }
-        if (race.rear || padDoes(padNow, aRear) || backward || (!aiming && t < race.rearUntil)) press(9); // look back
+        if (race.rear || (down[kRear] && rr_gfx::get(rr_gfx::gRearHold)) || padDoes(padNow, aRear) || backward || (!aiming && t < race.rearUntil)) press(9); // look back
         for (Role r : {kSkill1, kSkill2})
             if (t < race.pulse[r]) press(r == kSkill1 ? 7 : 8);
         if ((replay || rr_hud::place[rr_hud::ePause].off) && backKey()) race.pulse[kPause] = t + 0.12; // pause hidden: the back gesture pauses
@@ -988,7 +992,7 @@ namespace android_touch
                 if (aimed(g.held[slot]) && !padMode) DrawTriangle(Vector2{x - w, below}, Vector2{x, below + w}, Vector2{x + w, below}, dim(Color{255, 255, 255, 210}));
                 break;
             }
-            case kRear: button(iRear, x, y, b.size, race.rear, 0.74f); break;
+            case kRear: button(iRear, x, y, b.size, race.rear || (rr_gfx::get(rr_gfx::gRearHold) && std::any_of(fingers.begin(), fingers.end(), [](const Finger &f) { return f.seen && f.role == kRear; })), 0.74f); break;
             case kReset: button(iReset, x, y, b.size, lit, 0.72f); break;
             case kCamera: button(iCamera, x, y, b.size, lit, 0.60f); break;
             case kHorn: button(iHorn, x, y, b.size, lit, 0.62f); break;
@@ -1044,9 +1048,33 @@ namespace android_touch
     }
     static bool frontSettings = false;
     // The settings' pages over the front menus (settingsList in android_front.inl); setTop: the page it was opened at, where Back closes it.
-    enum SetPage { spRoot, spDisplay, spQuality, spEffects, spControls, spGameplay, spMabar, spOnline, spMods };
+    enum SetPage { spRoot, spDisplay, spQuality, spEffects, spControls, spGameplay, spMabar, spOnline, spMods, spRoom, spAccount, spJoin, spBoard, spMe, spLan, spLanFind };
     static SetPage setPage = spRoot, setTop = spRoot;
     static void openSettings(SetPage at) { frontSettings = true; setPage = setTop = at; }
+    // Our own pages change as the game's screens do: dark, the change, light again. The game's fade (183C10) took 14 of its 60 a
+    // second each way on the PC (2026-12-19: 233 ms). way: -1 going dark (taps do not count), -2 dark until `until` says so (4 s at most), 1 light again.
+    static constexpr double kFade = 0.233;
+    static struct PageFade { int way = 0; double at = 0; bool in = true; std::function<void()> then; std::function<bool()> until; } pageFade;
+    static bool fadeMenus = false; // at the front menus; the pause menu's pages change at once, as the game's own there
+    static float fadeDark() { const float t = std::clamp(float((GetTime() - pageFade.at) / kFade), 0.0f, 1.0f); return pageFade.way == -1 ? t : pageFade.way == -2 ? 1.0f : pageFade.way == 1 ? 1 - t : 0.0f; }
+    static void fadeIn() { pageFade = {}; pageFade.way = 1; pageFade.at = GetTime(); } // the page is changed already
+    static bool fadeTo(std::function<void()> then, std::function<bool()> until = {}, bool in = true) // in false: the game lights its own screen again
+    {
+        if (!fadeMenus) { then(); return true; }
+        if (pageFade.way < 0) return false; // one at a time
+        const double dark = fadeDark(); pageFade = {-1, GetTime() - dark * kFade, in, std::move(then), std::move(until)}; return true;
+    }
+    static void fadeTick(bool menus)
+    {
+        fadeMenus = menus; if (!menus) { pageFade = {}; return; }
+        auto &f = pageFade; if (!f.way) return;
+        const double now = GetTime(); rr_touch::busy = rr_touch::now();
+        if (f.way == -1 && now - f.at >= kFade) { const auto then = std::move(f.then); f.then = {}; f.way = -2; f.at = now; if (then) then(); }
+        else if (f.way == -2 && (!f.until || f.until() || now - f.at > 4)) { if (f.in || frontSettings) fadeIn(); else pageFade = {}; }
+        else if (f.way == 1 && now - f.at >= kFade) f.way = 0;
+        if (f.way < 0) { backNow = false; std::fill(std::begin(padHit), std::end(padHit), false); std::fill(std::begin(padStep), std::end(padStep), false); }
+    }
+    static void fadeDraw() { if (const float d = fadeDark(); d > 0) DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, uint8_t(255 * d)}); }
     static void gear(float x, float y, float size)
     {
         icon(iDisc, x, y, size, Color{12, 14, 20, 120}); icon(iRing, x, y, size, Color{255, 255, 255, 190});
@@ -1306,8 +1334,8 @@ namespace android_touch
                 place[chosen].off = !place[chosen].off;
             if (chosen == ePause && place[ePause].off)
                 { const char *t = rr_lang::tr("Back pauses the race"); float size = 0.030f * H; if (const float w = wordWidth(t, size), room = hideX - 0.03f * H - named; w > room && room > 0) size *= room / w; word(t, named, 0.057f * H, size, Color{200, 200, 200, 255}, false); }
-            if (key("Gamepad", right - inner - 0.15f * H - gap - 0.24f * H, 0.051f * H, 0.24f * H, false)) { saveLayout(); editing = false; padPage = true; chosen = -1; down = true; return; }
-            if (padBack() || key("Done", right - inner - 0.24f * H, y, 0.24f * H, true)) { saveLayout(); editing = false; chosen = -1; down = true; return; }
+            if (key("Gamepad", right - inner - 0.15f * H - gap - 0.24f * H, 0.051f * H, 0.24f * H, false)) { saveLayout(); chosen = -1; down = true; fadeTo([] { editing = false; padPage = true; }); return; }
+            if (padBack() || key("Done", right - inner - 0.24f * H, y, 0.24f * H, true)) { saveLayout(); chosen = -1; down = true; fadeTo([] { editing = false; }); return; }
             const Rectangle fold{right - inner - 0.15f * H, 0.015f * H, 0.15f * H, 0.072f * H};
             DrawRectangleRounded(fold, 0.4f, 6, Color{52, 56, 66, 255}); arrow(fold.x + fold.width / 2, fold.y + fold.height / 2, true);
             if (editPress(fold, pressed, p)) open = false;
@@ -1321,6 +1349,7 @@ namespace android_touch
 #include "android_padpage.inl"
 #include "android_report.inl"
 #include "android_update.inl"
+#include "android_account.inl"
     // A touch or a gamepad event reaches the game at once, not with the next picture.
     static bool racingNow = false; static uint32_t inputsSeen = 0;
     static void refresh()
@@ -1340,18 +1369,19 @@ namespace android_touch
         ram = memory; screen = whole = picture;
         if (const float w = picture.height * 4 / 3; w < picture.width - 1 && rr_gfx::get(rr_gfx::gScreen) != 4) { screen.x += (picture.width - w) / 2; screen.width = w; } // the flat menus sit in the middle
         W = float(GetScreenWidth()); H = float(GetScreenHeight());
-        prepare();
+        double subAt = GetTime(); const auto sub = [&](int i) { const double n = GetTime(); rr_touch::slowSub[i] = (n - subAt) * 1000; subAt = n; };
+        prepare(); sub(0);
         if (static bool once = false; !once) { once = true; loadLayout(); findMenuPictures(); startSaves(); }
         static int lastMode = -1;
-        const Game g = look();
-        saveTick(g); markTick();
+        const Game g = look(); sub(1);
+        saveTick(g); sub(2); markTick(); sub(3);
         {
             const auto &s = rr_hud::place[rr_hud::eSteer]; const float x = s.x * W, half = 0.27f * s.s * H, tall = 0.20f * s.s * H;
             const bool l = x - half < 0.10f * W, r = x + half > 0.90f * W;
             if (g.racing && !g.paused && !padMode && !s.off && !replaying() && (l || r)) android_display::edge::keep(l ? 0 : int(x), std::max(0, int(s.y * H - tall)), l ? int(x) : int(W), std::min(int(H), int(s.y * H + tall)));
             else android_display::edge::keep(0, 0, 0, 0);
         }
-        padTick(g); focusMove(); reportTick(g);
+        padTick(g); fadeTick(!g.racing); focusMove(); sub(4); reportTick(g); sub(5);
         if (frontPage != fpNone || reportPage || padPage || frontSettings || GetTouchPointCount() > 0 || padUsed) rr_touch::busy = rr_touch::now();
         const int mode = g.racing ? g.paused ? 2 : 1 : 0;
         if (mode != lastMode)
@@ -1371,18 +1401,29 @@ namespace android_touch
         if (static int shown = -1; shown != rr_gfx::get(rr_gfx::gCounter)) android_overlay::mode = shown = rr_gfx::get(rr_gfx::gCounter);
         if (mode != 1) rr_touch::stunt = 0;
         if (panelMoved && std::none_of(fingers.begin(), fingers.end(), [](const Finger &f) { return f.role == kPanel; })) { panelMoved = false; saveLayout(); }
-        autoGraphics(); autoResolution(mode);
+        autoGraphics(); autoResolution(mode); sub(6);
         gyro::tick((mode == 1 || mode == 2) && rr_gfx::get(rr_gfx::gGyro));
         gyro::settle(mode == 1 && g.clock < 3600, mode == 2, padMode);
         racingNow = false; inputsSeen = rr_lag::inputs;
+        if (mode == 0) roomTick();
+        sub(7);
+        // this phone lost the internet in an online race (rumble_net.inl): pause, then the pause list's Quit Race (row 4) with its yes
+        if (const int q = rr_net::autoQuit.load(); q == 1 && mode == 1) { race.pulse[kPause] = GetTime() + 0.12; rr_net::autoQuit = 2; }
+        else if (q == 2 && mode == 2) { ask(3, 4u | 2u << 4, 0x40); rr_net::autoQuit = 0; }
+        else if (q && mode == 0) rr_net::autoQuit = 0;
         if (reportPage && (mode != 1 || GetTime() - reportSince > 1.5)) reportScreen();
         else if (gpuNote()) {}
         else if (mode == 1) { raceControls(g); racingNow = true; }
         else if (editing) editor();
         else if (padPage) padScreen();
         else if (mode == 2) { broad = 1.16f; pauseMenu(); broad = 1; } // the game's pixels are wider than high
-        else if (frontSettings) { broad = 1.10f; italic = true; settingsList(); broad = 1; italic = false; }
-        else if (reportQuestion() || updateQuestion() || introMenu() || frontMenu() || resultMenu()) {} // the question first: a game stuck at the opening can still send its freeze
+        else if (frontSettings)
+        {
+            // over the main menu the game's own words stay hidden (as when opened from there), also when the page came back by itself (left a room, a race over)
+            if (const uint32_t fe = peek<uint32_t>(0x1f28fc) & 0x1ffffff; fe >= 0x100000 && fe < 0x1fff000 && peek<uint16_t>(fe) == 100) rr_touch::front = 2;
+            broad = 1.10f; italic = true; settingsList(); broad = 1; italic = false;
+        }
+        else if (sub(8), reportQuestion() || updateQuestion() || introMenu() || (sub(8), frontMenu()) || resultMenu()) { sub(9); } // the question first: a game stuck at the opening can still send its freeze
         else
         {
             broad = 1.10f; loadingWords(); broad = 1;

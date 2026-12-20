@@ -1,4 +1,8 @@
 #include "rr_hud.h"
+#include <mutex>
+#include <string>
+#include "rumble_net.h"
+#include "rr_touch.h"
 #include "runtime/graphics_thread.h"
 #include "ps2_runtime.h"
 #include "ps2_log.h"
@@ -16,6 +20,7 @@
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
+#include "rlgl.h"
 
 #include <map>
 #include <cstdio>
@@ -559,9 +564,27 @@ namespace
 
 void ps2WriteInspectorFramePng(const void *data, size_t size, bool history);
 
+// A test (C3 audit, rumble_puppet.inl): the next frame shown is written to this PNG.
+static std::mutex g_shotLock; static std::string g_shotName;
+void rumbleShot(const char *path) { const std::lock_guard<std::mutex> g(g_shotLock); g_shotName = path; }
 static void CaptureInspectorFrame(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height,
                                   uint64_t tick, uint32_t displayFbp, uint32_t sourceFbp)
 {
+    if (std::string name; [&] { const std::lock_guard<std::mutex> g(g_shotLock); name.swap(g_shotName); return !name.empty(); }() && width && height && pixels.size() == size_t(width) * height * 4u)
+    {
+        std::vector<uint8_t> opaque(pixels); for (size_t i = 3; i < opaque.size(); i += 4) opaque[i] = 255;
+        Image f{opaque.data(), int(width), int(height), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8}; ExportImage(f, name.c_str());
+    }
+    // PS2_TEST_GRID=file (a test): time and the mean brightness of 4x4 fields of every new picture, to compare runs and to find black ones.
+    if (static FILE *grid = [] { const char *v = std::getenv("PS2_TEST_GRID"); return v && *v ? std::fopen(v, "w") : nullptr; }(); grid && width >= 64 && height >= 64 && pixels.size() == size_t(width) * height * 4u)
+    {
+        uint64_t sum[16]{}, n[16]{};
+        for (uint32_t y = 0; y < height; y += 3) for (uint32_t x = 0; x < width; x += 3) { const uint8_t *q = &pixels[(size_t(y) * width + x) * 4]; const int k = int(y * 4 / height * 4 + x * 4 / width); sum[k] += q[0] + q[1] + q[2]; ++n[k]; }
+        static const auto from = std::chrono::steady_clock::now();
+        std::fprintf(grid, "%.3f %ux%u", std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(), width, height);
+        for (int k = 0; k < 16; ++k) std::fprintf(grid, " %.1f", double(sum[k]) / double(n[k] * 3));
+        std::fputc(10, grid); std::fflush(grid);
+    }
     const char *enabled = std::getenv("PS2_INSPECTOR_FRAME");
     if (!enabled || std::strcmp(enabled, "1") != 0 || !width || !height ||
         pixels.size() != size_t(width) * height * 4u) return;
@@ -1757,6 +1780,17 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
         const MissingFunctionPolicy policy = missingFunctionPolicy();
 
+        // local: a call through a null pointer (an object whose +AC was 0: report #2288, the game stood still for good at the
+        // start of a race) is passed over as if the function gave 0; the PS2 itself could not have gone on from there either.
+        // PS2_NULL_CALL=1: as before.
+        static const bool nullCallAsBefore = [] { const char *e = std::getenv("PS2_NULL_CALL"); return e && *e == '1'; }();
+        if (kind == GuestBranchKind::IndirectCall && targetPc == 0u && !nullCallAsBefore)
+        {
+            SET_GPR_U32(ctx, 2, 0);
+            ctx->pc = fallthroughPc;
+            return true;
+        }
+
         if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
         {
             ctx->pc = fallthroughPc;
@@ -2887,7 +2921,13 @@ void PS2Runtime::run()
         });
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+#if defined(__ANDROID__)
+        const double slowT1 = GetTime();
+#endif
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+#if defined(__ANDROID__)
+        const double slowT2 = GetTime();
+#endif
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -2918,7 +2958,31 @@ void PS2Runtime::run()
             else if (frames > 3) aspect = view;
             else if (const uint32_t film = rr_touch::filmTime.load(); film && rr_touch::now() - film < 1500 /* 400: a slow phone went back to 4:3 whenever one frame took longer (#729, a guess); a still picture ends it at once (rumble_picture.cpp) */ && rr_gfx::get(rr_gfx::gFilms) && wide && shape < 3) aspect = view;
             rr_hud::racing = phase == 4 && !menu && m_memory.getRDRAM()[0x1f21d0] == 1;
+            // Slow frames in the menus (the car and track pages lag while leafing, the owner 18 Dec): the gap, the game's own pictures in
+            // it, the disc sectors read and the textures made.
+            {
+                static double before = 0; static uint32_t cd = 0, tex = 0, gs = 0; static int told = 0;
+                const double now = GetTime(); const uint32_t c = rr_touch::cdSectors, x = rr_touch::texMade, g = rr_touch::gsPresents;
+                if (menu && before && now - before > 0.05 && told < 400)
+                {
+                    ++told;
+                    RUNTIME_LOG("[slow] menu " << std::hex << menu << std::dec << " frame " << int((now - before) * 1000) << " ms, game pictures " << (g - gs) << ", disc sectors " << (c - cd) << ", textures " << (x - tex) << "; last frame ms: rest " << int(rr_touch::slowPart[0]) << " upload " << int(rr_touch::slowPart[1]) << " game " << int(rr_touch::slowPart[2]) << " ours " << int(rr_touch::slowPart[3]) << " end " << int(rr_touch::slowPart[4]) << " wait " << int(rr_touch::slowPart[5]) << "; inside ours");
+                    for (double v : rr_touch::slowSub) RUNTIME_LOG(" " << int(v));
+                    RUNTIME_LOG(std::endl);
+                }
+                before = now; cd = c; tex = x; gs = g;
+            }
             rr_touch::hud = frames > 3 ? view / (4.0f / 3) : 1.0f;
+        }
+#else
+        // PS2_TEST_WIDE=1 (a test on the PC, nametags 2026-12-20): a race fills the window with the wider view as on a phone
+        if (static const bool testWide = std::getenv("PS2_TEST_WIDE") != nullptr; testWide)
+        {
+            static int frames = 0; uint32_t menu = 0; std::memcpy(&menu, m_memory.getRDRAM() + 0x1f28fc, 4); const uint8_t phase = m_memory.getRDRAM()[0x1f21e4];
+            frames = !menu && (phase == 4 || phase == 13) && m_memory.getRDRAM()[0x1f21d0] <= 2 ? frames + 1 : 0;
+            const float full = screenWidth / screenHeight; rr_touch::wide = full / (4.0f / 3);
+            if (frames > 3) aspect = full;
+            rr_touch::hud = frames > 3 ? full / (4.0f / 3) : 1.0f;
         }
 #endif
         const float dstHeight = std::min(screenHeight, screenWidth / aspect);
@@ -2942,20 +3006,55 @@ void PS2Runtime::run()
         else
 #endif
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        { // online nametags (rumble_touch.inl puts them): GS coordinates, 2048 the middle of the picture, to the window
+            rr_net::Tag tags[8]; const int n = rr_net::takeTags(tags, 8);
+            static int framesSeen = 0, framesEmpty = 0, framesShown = 0, shownNow = 0; ++framesSeen; if (!n) ++framesEmpty; if (shownNow) ++framesShown; shownNow = 0;
+            if (static const bool log = std::getenv("PS2_TEST_TAGLOG") != nullptr; log || rr_touch::online.load()) // what the tags are: every 2 s in a test, 5 s online
+                if (static double next = 0; GetTime() > next) { next = GetTime() + (log ? 2 : 5); std::string t = "[tags] " + std::to_string(n) + " in " + std::to_string(int(dstRect.width)) + "x" + std::to_string(int(dstRect.height)) + ", frames " + std::to_string(framesSeen) + " empty " + std::to_string(framesEmpty) + " with one drawn " + std::to_string(framesShown) + ":"; framesSeen = framesEmpty = framesShown = 0; char b[64]; for (int i = 0; i < n; ++i) { std::snprintf(b, sizeof b, " %s(%d) %.0f,%.0f d%.1f", tags[i].name, tags[i].kind, tags[i].x, tags[i].y, tags[i].depth); t += b; } RUNTIME_LOG(t << std::endl); std::fprintf(stderr, "%s%c", t.c_str(), 10); }
+            // only a name, small and light, no box (the owner: a box hides the cars); only near: players within 30, computer cars 12
+            const float base = std::max(12.0f, dstRect.height / 34);
+            for (int i = 0; i < n; ++i)
+            {
+                const rr_net::Tag &t = tags[i]; const float near = t.kind == 1 ? 30.0f : 12.0f; if (t.depth > near) continue;
+                // the game's own picture is 512 x 448 (GS units, whatever size it is drawn at here)
+                const float x = dstRect.x + (t.x - 2048 + 256) * dstRect.width / 512, y = dstRect.y + (t.y - 2048 + 224) * dstRect.height / 448;
+                if (x < dstRect.x || x > dstRect.x + dstRect.width || y < dstRect.y || y > dstRect.y + dstRect.height) continue;
+                const float fade = std::clamp((near - t.depth) / (near * 0.3f), 0.0f, 1.0f); // fades out over the last third
+                const int size = int(std::clamp(base * 10 / std::max(t.depth, 1.0f), base * 0.75f, base * 1.1f) * (t.kind == 2 ? 0.8f : 1.0f)), w = MeasureText(t.name, size);
+                const uint8_t a = uint8_t((t.kind == 1 ? 200 : 120) * fade);
+                const Color ink = t.kind == 1 ? Color{170, 230, 255, a} : Color{210, 210, 210, a};
+                DrawText(t.name, int(x - w / 2.0f) + 1, int(y - size) + 1, size, Color{0, 0, 0, uint8_t(a / 2)});
+                DrawText(t.name, int(x - w / 2.0f), int(y - size), size, ink); ++shownNow;
+            }
+            // PS2_TEST_TAGSHOT=dir (a test): the whole window with its tags, every 3 s, while there are some (PS2_TEST_TAGSHOT_ALL=1: always)
+            if (static const char *dir = std::getenv("PS2_TEST_TAGSHOT"); dir && (n || std::getenv("PS2_TEST_TAGSHOT_ALL")))
+                if (static double next = std::getenv("PS2_TEST_TAGSHOT_FROM") ? std::atof(std::getenv("PS2_TEST_TAGSHOT_FROM")) : 0; GetTime() > next)
+                {
+                    next = GetTime() + (std::getenv("PS2_TEST_TAGSHOT_EVERY") ? std::atof(std::getenv("PS2_TEST_TAGSHOT_EVERY")) : 3.0); static int k = 0; rlDrawRenderBatchActive();
+                    const int w = GetRenderWidth(), h = GetRenderHeight(); unsigned char *px = rlReadScreenPixels(w, h);
+                    Image im{px, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8}; ExportImage(im, (std::string(dir) + "/" + (std::getenv("PS2_TEST_ROOM") ? std::string(1, std::getenv("PS2_TEST_ROOM")[0]) : std::string("t")) + std::to_string(k++) + ".png").c_str()); RL_FREE(px);
+                }
+        }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
 #if defined(__ANDROID__)
+        const double slowT3 = GetTime();
         android_touch::draw(m_memory.getRDRAM(), dstRect);
+        android_touch::onlineWaitDraw();
         if (rr_hud::racing && !rr_touch::front) android_overlay::draw();
         pace::note('s', android_display::shownSlot);
         android_display::lag::before(); android_display::late::before();
+        const double slowT4 = GetTime();
 #endif
         EndDrawing();
 #if defined(__ANDROID__)
+        const double slowT5 = GetTime();
         android_display::lag::after();
         android_display::waitRefresh(android_touch::refresh);
+        { static double slowT0 = 0; const double t6 = GetTime(); const double at[7] = {slowT0, slowT1, slowT2, slowT3, slowT4, slowT5, t6};
+          for (int i = 0; i < 6; ++i) rr_touch::slowPart[i] = slowT0 ? (at[i + 1] - at[i]) * 1000 : 0; slowT0 = t6; }
         if (GetAndroidApp()->destroyRequested) { requestStop(); break; } // seen here, raylib would not notice
 #endif
 

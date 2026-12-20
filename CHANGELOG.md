@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.1.1
+
+### Online (new, still a test)
+
+- **Race other players over the internet**: Multiplayer > Online. Up to 8 players in one race; empty seats are computer cars, and every game sees the same computer cars
+- **Accounts and trophies**: pick a name and a password. The password goes over HTTPS and the server keeps only a hash. Your name is shown over your car, and a board lists the players with the most trophies
+- **Competitive**: the server finds the other players and picks the track. First place wins a trophy
+- **Rooms with a code** for friends: the host sets computer cars (0-6) and laps (1-9). Everyone picks a car on the game's own car screen. No trophies in rooms
+- **LAN**: up to 8 phones on one Wi-Fi or hotspot, without the internet and without an account (experimental)
+- **Losing the connection**: a bot drives your car while you are gone. If you are back within 60 seconds you continue from where the bot got to. After 60 seconds you leave the race and go back to the menu; the others race on
+- The pause menu does not stop an online race; your car rolls on without gas while it is open
+- Ping beside the FPS, online names on the results screen, and back to the room after the race
+
+Everyone in a race needs version 1.1.1 and the same disc (USA, SLUS-20174). Tested with PC against the development phone, over the same Wi-Fi and through the server, with the connection cut and restored. Not tested yet: many players at once, and many phone models and networks.
+
+### Fixes and other changes
+
+- **The car could not move at all after a long session** (#2288): a broken counter in the game's graphics queue made it loop for ever. The game now keeps that counter in range
+- **Blinking exhaust flames, dust, smoke and fire wheels** (#1326, #2240): when a frame came late, these effects were hidden for that frame. Fixed
+- **Gamepads that send keyboard keys** (#2248): pads in keyboard or iOS mode, and Bluetooth keyboards, now work. Space or Z is gas
+- **Disc images in .chd** can be installed, besides .iso and .bin
+- **PowerVR phones** (GE8320 and others): the opening films no longer depend on the graphics chip, and short graphics stalls are waited out instead of failing. Races on slow phones draw about 22% more frames (measured on a Galaxy A04)
+- **Auto steer** uses the game's own AI for steering only; gas, brake and power-ups stay yours (#1235)
+- The rear view button can work as hold or as tap on, tap off (Settings > Controls)
+- Game data can live on the SD card
+
 ## 1.0.8
 
 - **The freeze after picking up many power-ups in one race** (#937, #931). Our mistake since 1.0.6: the icons of picked up power-ups were not cleared any more, and the 15th one wrote over the game's own numbers. Reproduced on PC at the same point; afterwards hundreds of pickups in a row without it

@@ -16,7 +16,7 @@
 #include <cstdint>
 namespace rr_gfx
 {
-    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gStuntAssist, gStick, gAutoSteer, gFixedStick, gPedalSlide, gAutoRes, gVersion, gUpdate, gLoud, gFilms, gCount };
+    enum Id { gRes, gScreen, gFps, gCounter, gDetail, gHd, gFilter, gAniso, gFog, gShadow, gSkid, gDust, gGlow, gSun, gBlur, gLang, gGyro, gTilt, gReport, gReportAsked, gStuntAssist, gStick, gAutoSteer, gFixedStick, gPedalSlide, gAutoRes, gVersion, gUpdate, gLoud, gFilms, gRearHold, gCount };
     struct Option { const char *key, *label; int count, first; const char *names[6]; };
     // Defaults: the owner's own settings for the open test (gyro and bug reports stay off until the player turns them on).
     inline constexpr Option kOption[gCount] = {
@@ -49,7 +49,8 @@ namespace rr_gfx
         {"build_version", "Build version", 2, 0, {"Off", "On"}}, // the version and build in the top left corner
         {"update_check", "Check for updates", 2, 1, {"Off", "On"}}, // a newer release on GitHub, told when the app opens (android_update.inl)
         {"loudness", "Loudness", 3, 1, {"PS2", "Loud", "Extra loud"}}, // the game's own sound is about 4 dB under other phone games (ps2_audio.cpp)
-        {"films", "Films", 2, 1, {"4:3 original", "Full screen"}}}; // the EA logo and the intro, stretched to the screen's shape (#386)
+        {"films", "Films", 2, 1, {"4:3 original", "Full screen"}}, // the EA logo and the intro, stretched to the screen's shape (#386)
+        {"rear_hold", "Look back button", 2, 0, {"Tap on, tap off", "Hold"}}}; // the mirror button: a switch, or only while held
     inline constexpr int kFpsOrder[5] = {1, 4, 0, 2, 3}; // 30, 45, 60, 90, 120 (45 came later: the numbers in graphics.cfg stay)
     inline int turned(Id id, int v, int d) // the value after a step of d
     {

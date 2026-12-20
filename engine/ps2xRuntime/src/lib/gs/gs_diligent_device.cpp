@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <thread>
 
+void gsTexCount(const GSPrimitiveBatch &, uint32_t); // gs_frontend.cpp, a test log
 namespace gs_prefetch_diagnostics
 {
 std::atomic<uint64_t> earlyFenceWaitReturns{0};

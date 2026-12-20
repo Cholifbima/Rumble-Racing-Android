@@ -11,6 +11,8 @@ Rumble Racing is a game by Electronic Arts (2001). This project is not affiliate
 | [raylib](https://github.com/raysan5/raylib) | Window, input, sound output | zlib |
 | [Diligent Core](https://github.com/DiligentGraphics/DiligentCore) | Vulkan | Apache-2.0 |
 | [Abseil](https://github.com/abseil/abseil-cpp) | Library | Apache-2.0 |
+| [libchdr](https://github.com/rtissera/libchdr), Romain Tisserand and contributors | Reading .chd disc images; `engine/ps2xRuntime/third_party/libchdr` (license text there) | BSD-3-Clause |
+| [miniz](https://github.com/richgel999/miniz), [zstd](https://github.com/facebook/zstd), [dr_flac](https://github.com/mackron/dr_libs), LZMA decoder | Decoders used by libchdr, in its `deps/` | MIT, BSD-3-Clause, Public domain / MIT-0, Public domain |
 | [LZMA SDK](https://www.7-zip.org/sdk.html) 26.06, Igor Pavlov | LZMA encoder for packing a disc image on the phone; `engine/ps2xRuntime/third_party/lzma` | Public domain |
 
 ## Research we learned from

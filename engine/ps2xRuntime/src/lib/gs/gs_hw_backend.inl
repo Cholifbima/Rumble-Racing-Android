@@ -401,6 +401,7 @@ class GSHwBackend final : public GSRasterBackend
             if (stage) std::fprintf(f, "depth=%d\n", stage);
             if (safeUv) std::fputs("uv=1\n", f);
             if (!runs) std::fputs("runs=0\n", f);
+            std::fputs("film=1\n", f);
             std::fputs("real=1\n", f); // written after a stop of seconds, not of 0.3 s (Pace)
             if (stage >= 4) std::fputs("drops=1\n", f);
             std::fclose(f);
@@ -447,7 +448,7 @@ class GSHwBackend final : public GSRasterBackend
             return;
         }
         static uint64_t doneSeen = 0; static auto doneAt = std::chrono::steady_clock::now();
-        if (const uint64_t done = paced->GetCompletedValue(); done != doneSeen || behind <= ahead || rr_touch::settling()) { doneSeen = done; doneAt = std::chrono::steady_clock::now(); }
+        if (const uint64_t done = paced->GetCompletedValue(); done != doneSeen || behind <= ahead || std::exchange(paceRest, false) || rr_touch::settling()) { doneSeen = done; doneAt = std::chrono::steady_clock::now(); }
         if (behind <= ahead) return;
         // Waited for by polling, at most 100 ms: a driver whose fence never moves (0.4 on PowerVR GE8320: stuck at the first
         // screen) must not hang the game. A fence that has stood still for 4 s turns the pacing off for the run. Until 1.0.4 three
@@ -463,7 +464,9 @@ class GSHwBackend final : public GSRasterBackend
             misses = 0; return;
         }
         if (++misses == 3) std::fprintf(stderr, "[mem] gpu late: completed %llu of %llu%c", (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial, 10);
-        if (misses >= 3 && std::chrono::steady_clock::now() - doneAt > std::chrono::seconds(4))
+        // PowerVR: 12 s. In 1.0.8 reports the GE8320's fence went on again soon after the 4 s ("gpu fence moves again: completed 466 of
+        // 507"), but the app had opened itself again and stayed at step 10 for good.
+        if (misses >= 3 && std::chrono::steady_clock::now() - doneAt > std::chrono::seconds(ladder ? 12 : 4))
         {
             std::fprintf(stderr, "[mem] gpu fence does not move (completed %llu of %llu): pacing off, GPU idled every 30 frames%c", (unsigned long long)paced->GetCompletedValue(), (unsigned long long)paceSerial, 10);
             StuckNotes(paced->GetCompletedValue()); fenceStuck = true; // kept: releasing it waits for the GPU
@@ -654,6 +657,16 @@ class GSHwBackend final : public GSRasterBackend
                     WriteGpuFile(!sharing);
                 }
             }
+            // 1.1: films no longer go through the GPU here, and a stop that passes is waited out: a phone at step 9 to 11 tries once again
+            // from the start (gpu.cfg film=1 marks it done).
+            if (const char *v = std::getenv("PS2_HW_FILMCPU"); v && *v) filmCpu = *v != '0'; else filmCpu = std::strstr(name, "PowerVR") != nullptr;
+            if (stage >= 9 && filmCpu && ladder)
+                if (FILE *f = std::fopen(rr_path::file(rr_touch::kGpuFile).c_str(), "r"); f && [&] { char t[512] = {}; t[std::fread(t, 1, sizeof t - 1, f)] = 0; std::fclose(f); return !std::strstr(t, "film=1"); }())
+                {
+                    stage = std::strstr(name, "GE8320") ? 1 : 0; std::fprintf(stderr, "[gs] PowerVR: steps again from step %d, films without the GPU%c", stage, 10);
+                    if (FILE *g = std::fopen(rr_path::file("gpu_steps.log").c_str(), "a")) { std::fprintf(g, "== films without the GPU (film=1): steps again from step %d ==\n", stage); std::fclose(g); }
+                    WriteGpuFile(!sharing);
+                }
             std::fprintf(stderr, "[gs] safe texture coordinates %d, vertex runs %d%c", int(safeUv), int(runs), 10);
             if (const char *v = std::getenv("PS2_HW_STAGE"); v && *v) stage = std::clamp(std::atoi(v), 0, kLastStep); // a test
             if (stage >= 4 && stage <= 7) for (uint32_t k : stage == 4 ? std::initializer_list<uint32_t>{0x1a0, 0x1c0, 0x1ac} : stage == 5 ? std::initializer_list<uint32_t>{0x1a0} : stage == 6 ? std::initializer_list<uint32_t>{0x1c0} : std::initializer_list<uint32_t>{0x1ac}) dropped.insert(k);
@@ -1365,7 +1378,7 @@ class GSHwBackend final : public GSRasterBackend
                 else if (hd && w * h <= 65536 && w >= 8 && h >= 8) MakeTexture(*made, w * 2, h * 2, Upscale(decoded, w, h), mip);
                 else MakeTexture(*made, w, h, decoded, mip);
                 image = std::move(made);
-                ++uploads;
+                ++uploads; rr_touch::texMade.fetch_add(1, std::memory_order_relaxed);
             }
             // A film is a new 512x448 picture (0.9 MB) in the same place for every frame it shows. The cache kept each one until the
             // next clean-up (every 300 presents): some 270 MB of GPU memory, with Android closing the game on phones with 3 GB
@@ -1976,8 +1989,69 @@ class GSHwBackend final : public GSRasterBackend
         if (indices.size() == begin) verts.resize(base);
         return true;
     }
+    // A film straight to the display, without the GPU (PowerVR). The game shows each frame as one whole-screen sprite of a new 512x512
+    // texture and fades out with black sheets over it, nothing else (PC, PS2_TEST_FILMLOG). On the GE8320 with Android 10 and 11 the GPU
+    // stood still around the opening films in 1.0.8 reports, and at steps 9-11 the films were black or stood still (24 of 24 phones at
+    // step 10). So nothing of a film goes to the GPU there. PS2_HW_FILMCPU=0/1 forces it. Returns true when the draw is dealt with.
+    bool filmCpu = false, filmOn = false, filmLeaving = false, paceRest = false;
+    std::vector<uint32_t> filmPic; uint32_t filmFbp = 0, filmSeen = 0; uint64_t filmSerial = 0, filmSent = 0, filmGate = 0, filmHash = 0, filmFrames = 0;
+    static constexpr uint32_t FilmW = 512, FilmH = 448;
+    bool FilmDirect(const GSPrimitiveBatch &b)
+    {
+        if (!filmCpu || sharing || filmLeaving) return false;
+        // Every triangle of a race comes by here: the clock is only asked for a whole-screen sprite (it took 12% of this thread on the A04).
+        if (!filmOn && (b.state.prim.type != GS_PRIM_SPRITE || !b.state.prim.tme || b.state.textureWidth != FilmW || b.state.textureHeight != 512)) return false;
+        const auto &s = b.state; const auto &c = s.context; const uint32_t now = rr_touch::now();
+        const bool film = Filming() || (filmOn && now - filmSeen < 1500);
+        if (!filmOn && !film) return false;
+        const auto &v0 = b.vertices[0], &v1 = b.vertices[1];
+        const float ox = float(c.xyoffset.ofx >> 4), oy = float(c.xyoffset.ofy >> 4);
+        const bool whole = s.prim.type == GS_PRIM_SPRITE && b.vertexCount == 2 && c.frame.fbw == FilmW / 64 && (c.frame.psm == GS_PSM_CT32 || c.frame.psm == GS_PSM_CT24)
+            && v0.x == ox && v0.y == oy && v1.x == ox + FilmW && v1.y == oy + FilmH && c.scissor.x0 == 0 && c.scissor.y0 == 0 && c.scissor.x1 >= FilmW - 1 && c.scissor.y1 >= FilmH - 1;
+        if (whole && film && s.prim.tme && !s.prim.abe && !s.prim.fst && !s.prim.fge && (c.tex0.psm == GS_PSM_CT32 || c.tex0.psm == GS_PSM_CT24)
+            && s.textureWidth == FilmW && s.textureHeight == 512 && v0.s == 0.f && v0.t == 0.f && v1.s == 1.f && v1.t == 0.875f && v1.r >= 127 && v1.r <= 128 && v1.g == v1.r && v1.b == v1.r)
+        {
+            uint8_t lo, hi; Decode(s, FilmW, FilmH, lo, hi);
+            uint64_t h = 14695981039346656037ull; for (size_t i = 0; i < decoded.size(); i += 31) h = (h ^ decoded[i]) * 1099511628211ull;
+            if (!filmOn) { std::fprintf(stderr, "[mem] film: shown without the GPU%c", 10); CloseRun(); lastValid = false; filmOn = true; filmHash = h; }
+            else if (h != filmHash) { filmHash = h; filmSeen = now; rr_touch::filmTime = now; ++filmFrames; }
+            if (!filmSeen) filmSeen = now;
+            filmPic.swap(decoded); filmFbp = c.frame.fbp; ++filmSerial;
+            return true;
+        }
+        if (!filmOn) return false;
+        // The black sheet of the fade: (black - picture) * alpha + picture, as the GPU blends it.
+        if (whole && !s.prim.tme && s.prim.abe && !v1.r && !v1.g && !v1.b && (c.alpha & 0xff) == 0x44 && c.frame.fbp == filmFbp)
+        {
+            rr_touch::coverAlpha = v1.a; rr_touch::coverShown = now; filmSeen = now;
+            if (const uint32_t keep = 128 - std::min<uint32_t>(v1.a, 128); keep < 128)
+            {
+                for (auto &q : filmPic) q = ((q & 0xff00ff) * keep >> 7 & 0xff00ff) | ((q >> 8 & 0xff) * keep >> 7) << 8 | 0xff000000u;
+                ++filmSerial;
+            }
+            return true;
+        }
+        // Anything else: the film is over. Its place in the GPU's picture is black, whatever the last picture there was.
+        filmOn = false; filmSeen = 0; filmLeaving = true; filmGate = serial; lastDrawn = 0; lastFbp = ~0u;
+        std::fprintf(stderr, "[mem] film: over after %llu pictures%c", (unsigned long long)filmFrames, 10); filmFrames = 0;
+        GSContext under = c; under.frame.fbp = filmFbp; under.frame.fbw = FilmW / 64; under.frame.psm = GS_PSM_CT32; under.frame.fbmsk = 0;
+        under.scissor.x0 = 0; under.scissor.y0 = 0; under.scissor.x1 = FilmW - 1; under.scissor.y1 = FilmH - 1;
+        Clear(under, 0x80000000u);
+        filmLeaving = false;
+        return false;
+    }
     void Draw(const GSPrimitiveBatch &b)
     {
+        if (static std::FILE *fl = [] { const char *v = std::getenv("PS2_TEST_FILMLOG"); return v ? std::fopen(v, "w") : nullptr; }(); fl) // what the game draws while a film is on
+        {
+            const auto &c = b.state.context; const auto &k = b.vertices[b.vertexCount - 1]; static uint64_t last = ~0ull; static int told = 0;
+            if (last != presents) { last = presents; told = 0; }
+            if (told++ < 12) std::fprintf(fl, "%llu film%d type%d v%u tme%d abe%d fst%d fbp%x fbw%u xy %.1f,%.1f %.1f,%.1f uv %u,%u %u,%u st %.3f,%.3f %.3f,%.3f rgba %u,%u,%u,%u tex %x psm%x %ux%u test%x off %u,%u sc %d,%d,%d,%d%c", (unsigned long long)presents, int(Filming()), int(b.state.prim.type), unsigned(b.vertexCount), int(b.state.prim.tme), int(b.state.prim.abe), int(b.state.prim.fst),
+                unsigned(c.frame.fbp), unsigned(c.frame.fbw), b.vertices[0].x, b.vertices[0].y, k.x, k.y, unsigned(b.vertices[0].u), unsigned(b.vertices[0].v), unsigned(k.u), unsigned(k.v), b.vertices[0].s, b.vertices[0].t, k.s, k.t, k.r, k.g, k.b, k.a,
+                unsigned(c.tex0.tbp0), unsigned(c.tex0.psm), unsigned(b.state.textureWidth), unsigned(b.state.textureHeight), unsigned(c.test), unsigned(c.xyoffset.ofx >> 4), unsigned(c.xyoffset.ofy >> 4), int(c.scissor.x0), int(c.scissor.y0), int(c.scissor.x1), int(c.scissor.y1), 10);
+            std::fflush(fl);
+        }
+        if (FilmDirect(b)) return;
         BeginState(b);
         if (run.skip) { ++skipped; return; }
         const auto &s = b.state; const auto &c = s.context;
@@ -2182,12 +2256,14 @@ public:
     {
         std::lock_guard lock(mutex);
         if (!vram) return;
-        for (const auto &b : list) Draw(b);
+        for (const auto &b : list) { gsTexCount(b, b.vertexCount); Draw(b); }
     }
     bool SubmitVertexRun(const GSPrimitiveBatch &first, const VertexRun &r) override
     {
         std::lock_guard lock(mutex);
-        return !vram || (runs && !rr_touch::hwNoRuns.load(std::memory_order_relaxed) && DrawRun(first, r));
+        if (!vram) return true;
+        if (!runs || rr_touch::hwNoRuns.load(std::memory_order_relaxed) || !DrawRun(first, r)) return false;
+        gsTexCount(first, r.count); return true;
     }
     void BeginTransfer(const GSTransferCommand &c) override
     {
@@ -2297,6 +2373,7 @@ public:
 #endif
     PresentationFrame Present(const GSPresentationRequest &r) override
     {
+        rr_touch::gsPresents.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(mutex);
         auto out = PresentFrame(r);
 #if defined(__ANDROID__)
@@ -2334,6 +2411,29 @@ public:
         }
         ctx->FinishFrame(); device->ReleaseStaleResources();
     }
+    PresentationFrame PresentFilm(uint32_t w, uint32_t h)
+    {
+        PresentationFrame out;
+        Execute();
+        hw_share_withdraw();
+        ctx->Flush(); ctx->FinishFrame(); device->ReleaseStaleResources();
+        paceRest = true; filmGate = serial; rr_touch::gameShown = rr_touch::now(); // the film's clock, not the GPU's
+        if (filmSent == filmSerial) { out.pending = true; return out; }
+        filmSent = filmSerial;
+        w = std::min(w, FilmW); h = std::min(h, FilmH);
+        out.pixels.swap(spare); out.pixels.resize(size_t(w) * h * 4);
+        auto *dst = reinterpret_cast<uint32_t *>(out.pixels.data());
+        for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w; ++x) dst[size_t(y) * w + x] = filmPic[size_t(y) * FilmW + x] | 0xff000000u;
+        out.width = out.stride = w; out.height = h; out.displayFbp = out.sourceFbp = filmFbp;
+        ++readbacks;
+        return out;
+    }
+    static void hw_share_withdraw()
+    {
+#if defined(__ANDROID__)
+        hw_share::withdraw();
+#endif
+    }
     PresentationFrame PresentFrame(const GSPresentationRequest &r)
     {
         PresentationFrame out;
@@ -2348,6 +2448,7 @@ public:
         if (w < 64 || h < 64) { w = 640; h = 448; }
         w = std::min({w, f.fbw * 64, 640u}); h = std::min(h, 512u);
         if (f.psm != GS_PSM_CT32 && f.psm != GS_PSM_CT24) { Warn("display psm", f.psm); Execute(); return cpu.Present(r); }
+        if (filmOn && f.fbp == filmFbp) return PresentFilm(w, h);
         Target *t = GetTarget(f, h - 1);
         CloseRun();
         SyncTarget(t);
@@ -2403,6 +2504,7 @@ public:
                 if (best && best->serial < s.serial) best->pending = false;
                 if (!best || best->serial < s.serial) best = &s; else s.pending = false;
             }
+        if (best && best->serial <= filmGate) { best->pending = false; best = nullptr; } // from before the film
         rr_touch::gpuDone = done; rr_touch::gpuSent = serial;
         if (!best) { out.pending = true; return out; }
         rr_touch::gameShown = rr_touch::now();
@@ -2452,6 +2554,12 @@ public:
 
     bool ClearFramebuffer(const GSContext &c, uint32_t rgba) override
     {
+        std::lock_guard lock(mutex);
+        if (vram) Clear(c, rgba);
+        return true;
+    }
+    void Clear(const GSContext &c, uint32_t rgba)
+    {
         GSPrimitiveBatch b{};
         b.state.context = c;
         b.state.context.test = 1u << 17; b.state.context.zbuf.zmask = true; b.state.context.fba = 0;
@@ -2461,8 +2569,7 @@ public:
         b.vertices[1].x = float(c.xyoffset.ofx >> 4) + c.scissor.x1 + 1; b.vertices[1].y = float(c.xyoffset.ofy >> 4) + c.scissor.y1 + 1;
         for (int i = 0; i < 2; ++i)
         { b.vertices[i].r = uint8_t(rgba); b.vertices[i].g = uint8_t(rgba >> 8); b.vertices[i].b = uint8_t(rgba >> 16); b.vertices[i].a = uint8_t(rgba >> 24); }
-        Submit(b);
-        return true;
+        gsTexCount(b, b.vertexCount); Draw(b);
     }
     uint32_t ConsumeLocalToHostBytes(uint8_t *d, uint32_t n) override { std::lock_guard lock(mutex); return cpu.ConsumeLocalToHostBytes(d, n); }
     uint32_t ReadVram(uint32_t p, uint32_t b, uint32_t w, uint32_t x, uint32_t y) const override { std::lock_guard lock(mutex); return cpu.ReadVram(p, b, w, x, y); }

@@ -52,18 +52,45 @@
         if (unsigned char *png = ExportImageToMemory(lastShot, ".png", &size)) { writeFile(savePath(id, ".png"), png, size_t(size)); RL_FREE(png); }
     }
     static bool shotNew = false;
-    static bool keepState(const std::vector<uint8_t> &d) // the game in play, into the autosave and its slot
+    static bool keepState(const std::vector<uint8_t> &d, const std::string &slot, Mark mark) // the game in play, into the autosave and its slot
     {
         const auto put = [&](const std::string &id) {
             if (const auto old = readFile(savePath(id, ".sav").c_str(), 1u << 16); old == d) return true;
             if (!writeFile(savePath(id, ".sav"), d.data(), d.size())) { RUNTIME_ERROR("[save] cannot write " << id << ".sav" << std::endl); return false; }
-            writeMark(id, playing); return true;
+            writeMark(id, mark); return true;
         };
         const bool ok = put("auto");
-        return (currentId.empty() || put(currentId)) && ok;
+        return (slot.empty() || put(slot)) && ok;
+    }
+    static bool keepState(const std::vector<uint8_t> &d) { return keepState(d, currentId, playing); }
+    // The game writes its state when a car or a track is chosen in the menus: two files with fsync took 60-190 ms of the drawing
+    // thread each time, the lag while leafing through the cars (the owner, 18 Dec, slow frame log). Written by a thread of its own.
+    namespace keeper
+    {
+        struct Job { std::vector<uint8_t> d; std::string slot; Mark mark; };
+        static std::mutex lock; static std::condition_variable wake; static std::optional<Job> next; static bool busy = false;
+        static void later(std::vector<uint8_t> d)
+        {
+            static std::once_flag started;
+            std::call_once(started, [] { std::thread([] {
+                for (;;)
+                {
+                    std::unique_lock l(lock); wake.wait(l, [] { return next.has_value(); });
+                    Job j = std::move(*next); next.reset(); busy = true; l.unlock();
+                    keepState(j.d, j.slot, j.mark);
+                    l.lock(); busy = false; wake.notify_all();
+                }
+            }).detach(); });
+            std::lock_guard l(lock); next = Job{std::move(d), currentId, playing}; wake.notify_all();
+        }
+        static void settle() // what is on its way written before the files are read or the game closes
+        {
+            std::unique_lock l(lock); wake.wait_for(l, std::chrono::seconds(3), [] { return !next && !busy; });
+        }
     }
     static void saveNow() // the game closes: what saveTick has not written yet
     {
+        keeper::settle();
         std::vector<uint8_t> d; { std::lock_guard lock(rr_save::mutex); d = rr_save::state; }
         if (rr_save::good(d)) keepState(d);
     }
@@ -79,7 +106,7 @@
             std::vector<uint8_t> d; { std::lock_guard lock(rr_save::mutex); d = rr_save::state; }
             if (rr_save::good(d))
             {
-                keepState(d);
+                keeper::later(d);
                 if (shotNew) { writeShot("auto"); if (!currentId.empty()) writeShot(currentId); shotNew = false; }
             }
         }
@@ -501,7 +528,7 @@
         {
             say(saveOnly ? (indo() ? "Pilih slot baru, atau slot lama untuk ditimpa." : "Choose a new slot, or an old one to overwrite.") : indo() ? "Progres tersimpan otomatis ke slot yang dipakai." : "Your progress is saved by itself into the slot in use.", W / 2, H - 0.095f * H, 0.040f * H, Color{200, 200, 220, 255}, true);
             if (!saveOnly && pill({W - 0.07f * H - 0.42f * H, H - 0.135f * H, 0.42f * H, 0.080f * H}, indo() ? "Impor Save" : "Import Save", false)) { openImport(); return; }
-            if (backKnob()) { frontPage = fpNone; press.armed = false; }
+            if (backKnob()) fadeTo([] { frontPage = fpNone; press.armed = false; });
             return;
         }
         const Slot s = slots[size_t(slotOpen)];
@@ -694,5 +721,5 @@
         if (key({W / 2 + k * 3.5f, 0.365f * H + h * 3, k * 1.6f, h}, "Erase") && !codeText.empty()) codeText.pop_back();
         const bool full = codeText.size() == 9;
         if (pill({0.885f * W - 0.34f * H, H - 0.135f * H, 0.34f * H, 0.080f * H}, "Ok", full) && full) { std::lock_guard lock(rr_save::mutex); rr_save::cheat = codeText; }
-        if (backKnob()) { frontPage = fpNone; press.armed = false; }
+        if (backKnob()) fadeTo([] { frontPage = fpNone; press.armed = false; });
     }

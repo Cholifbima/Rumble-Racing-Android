@@ -136,6 +136,18 @@ namespace android_overlay
                 }
             }).detach();
         }
+        // online: the ping (there and back to the other), always, right of the FPS (alone in its place when the FPS is off)
+        const int ping = rr_net::pingMs.load();
+        if (ping >= 0 || ping < -1)
+        {
+            char t[48]; if (ping < 0) std::snprintf(t, sizeof t, "PING %s", ping == -3 ? "-" : rr_lang::indonesian() ? "PUTUS" : "LOST"); else std::snprintf(t, sizeof t, "PING %d ms%s", ping, rr_net::relayed && !rr_net::lanRoom ? " (VPS)" : "");
+            static std::string fpsNow; { std::lock_guard lock(linesMutex); fpsNow = shownFps; }
+            const int small = std::max(16, GetScreenHeight() / 40), x0 = GetScreenHeight() / 11, y = GetScreenHeight() / 60;
+            const int x = mode == 1 ? x0 + MeasureText(fpsNow.c_str(), small) + small * 2 : mode == 2 ? x0 + 400 : x0, w = MeasureText(t, small);
+            const Color c = ping == -2 ? Color{255, 110, 100, 235} : ping < 80 ? Color{120, 255, 140, 220} : ping < 160 ? Color{255, 220, 90, 230} : Color{255, 110, 100, 235};
+            DrawRectangleRounded({float(x - small / 2), float(y), float(w + small), float(small + small / 2)}, 0.4f, 6, Color{0, 0, 0, 90});
+            DrawText(t, x, y + small / 4, small, c);
+        }
         if (!mode) return;
         static std::string fps; static std::vector<std::string> lines;
         { std::lock_guard lock(linesMutex); fps = shownFps; lines = shownLines; }

@@ -40,8 +40,10 @@
         if (press.pressed) press.start = p;
         press.down = count > 0; press.now = p;
         if (!count && !press.released) press.armed = true;
+        if (pageFade.way < 0) press.armed = press.pressed = press.released = false; // the page is on its way out
         fade = 1;
     }
+    static void uiSound(int id) { rr_touch::menu.sound = id; } // rumble_touch.inl onFrontCycle plays it
     static bool pill(Rectangle r, const char *label, bool bright) // the game's silver frame, small
     {
         const bool on = held(r); if (bright) focusFirst(r);
@@ -50,7 +52,8 @@
         float size = 0.050f * H;
         if (const float w = wordWidth(rr_lang::tr(label), size); w > r.width * 0.88f) size *= r.width * 0.88f / w;
         say(label, r.x + r.width / 2, r.y + r.height / 2, size, on || bright ? kYellow : kText, true);
-        return clicked(r);
+        const bool hit = clicked(r); if (hit && frontSettings) uiSound(0x48);
+        return hit;
     }
     static double tapUntil = 0; static uint32_t tapMask = 0;
     static int tapMore = 0;
@@ -80,7 +83,8 @@
     {
         const size_t n = focusList.size(); const bool hit = pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false);
         focusList.resize(n); // a gamepad has a button for it
-        return hit || padBack() || backKey();
+        const bool back = hit || padBack() || backKey(); if (back && frontSettings) uiSound(0x5c);
+        return back;
     }
     static void silverArrow(float x, float y, float size, bool right, bool on)
     {
@@ -170,6 +174,20 @@
         const float pw = std::min(0.345f * PW, right - px);
         static int lastPick = -1; static double pickedAt = 0;
         focusPage(10000 + id);
+        // A row that opens one of our own pages: it sounds and stays yellow while the picture goes dark, as the game's rows do.
+        const auto open = [id](int i)
+        {
+            press.armed = false;
+            if (id == 800) openSaves(i == 1);
+            else if (i == 1) openSettings(spMabar); // Multiplayer: Online, LAN or 2 Players
+            else if (i == -8) quitAsked = true;
+            else if (i == -1) openSettings(spRoot);
+            else if (i == -7) openSettings(spControls);
+            else if (i == -5) padPage = true;
+            else if (i == -6) { editing = true; editorSample = true; fingers.clear(); }
+            else if (i == -2) openSaves();
+            else if (i == -3) openCodes();
+        };
         int want = -1;
         for (int line = 0; line < n; ++line)
         {
@@ -204,22 +222,14 @@
                 const std::string t = i == -4 ? std::string(rr_gfx::kOption[rr_gfx::gLang].names[rr_gfx::get(rr_gfx::gLang)]) : spoken(std::string(m.valueText[i])); float s = size * 0.88f;
                 if (const float w = wordWidth(t.c_str(), s), room = pw - 0.22f * H; w > room) s *= room / w;
                 say(t.c_str(), px + pw / 2, y, s, on ? kYellow : WHITE, true);
-                if (i == -4 && (down || up)) { rr_gfx::value[rr_gfx::gLang] = !rr_gfx::get(rr_gfx::gLang); rr_gfx::save(); }
+                if (i == -4 && (down || up)) { uiSound(0x47); rr_gfx::value[rr_gfx::gLang] = !rr_gfx::get(rr_gfx::gLang); rr_gfx::save(); }
                 else if (down || up) { ask(1, uint32_t(i), down ? 0x8000 : 0x2000); lastPick = i; pickedAt = GetTime(); }
             }
             if (clicked(name))
             {
                 lastPick = i; pickedAt = GetTime();
-                if (id == 800 && i < 2) { openSaves(i == 1); return; } // the memory card's Load and Save
-                if (id == 100 && i == 1) { openSettings(spMabar); press.armed = false; return; } // Multiplayer: 2 Players or Online
-                if (i == -8) { quitAsked = true; press.armed = false; return; }
-                if (i == -1) { openSettings(spRoot); return; }
-                else if (i == -7) { openSettings(spControls); return; }
-                else if (i == -5) { padPage = true; press.armed = false; return; }
-                else if (i == -6) { editing = true; editorSample = true; fingers.clear(); press.armed = false; return; }
-                else if (i == -2) { openSaves(); return; }
-                else if (i == -3) { openCodes(); return; }
-                else if (i == -4) { rr_gfx::value[rr_gfx::gLang] = !rr_gfx::get(rr_gfx::gLang); rr_gfx::save(); }
+                if ((id == 800 && i < 2) || (id == 100 && i == 1) || (i < 0 && i != -4)) { uiSound(0x48); if (i == -8) open(i); else fadeTo([open, i] { open(i); }); } // the memory card's Load and Save, Multiplayer, ours
+                else if (i == -4) { uiSound(0x47); rr_gfx::value[rr_gfx::gLang] = !rr_gfx::get(rr_gfx::gLang); rr_gfx::save(); }
                 // A row with a value (number of cars, laps...): a tap on its name only chooses it; the arrows change the value. It used
                 // to press right as well, so a tap meant to move to the next row changed a number (the owner, 2026-12-10).
                 else if (!sound) ask(1, uint32_t(i), value && !(id == 400 && i < 4) && peek<int16_t>(list + i * 0x20 + 0x14) < 0 ? 0 : 0x40);
@@ -269,7 +279,7 @@
         if (key({x0 + cell * 6, y, cell * 3, cell}, "Done", true)) hit(6, 4);
         if (backKnob()) tap(0x10);
     }
-    // Cars, tracks, cups, records: the game's own picture, touched directly. Swipe to leaf through, tap a neighbour, a class or the thing itself.
+    // Cars, tracks, cups, records: the game's own picture, touched directly. Swipe to leaf through, tap a neighbour or a class; the Choose button goes on.
     static void pictureMenu(uint32_t fe, int id)
     {
         uint32_t mask = 0; int times = 1;
@@ -279,7 +289,8 @@
         const bool backOnly = id == 1400 && peek<int16_t>(fe + 2) == 1300;
         if (!backOnly && pill({right - w, y, w, h}, pick ? "Choose" : "Continue", true)) mask = 0x40;
         focusList.clear(); // a gamepad goes to the game itself
-        if (id == 1300 && pill({right - w * 2 - 0.06f * H, y, w, h}, "Records", false)) mask = 0x80;
+        const bool online = rr_net::pick.want.load() != 0; // picks for an online room: only the Choose button chooses (the owner, 17 Dec)
+        if (id == 1300 && !online && pill({right - w * 2 - 0.06f * H, y, w, h}, "Records", false)) mask = 0x80;
         focusList.clear(); focusSet = false;
         const bool onOnly = id == 1900 || id == 1800 || id == 1700 || (id == 1400 && !backOnly); // no way back from there (#735; 197E60, 19A3A0, 1971E0; 1800, 19AE10: a Back that did nothing, #1138)
         if ((!onOnly && pill({0.07f * H, H - 0.135f * H, 0.30f * H, 0.080f * H}, "Back", false)) || backKey()) mask = onOnly ? 0x40 : 0x10;
@@ -297,7 +308,8 @@
             else if (pick && sy < 0.30f) mask = sx < 0.43f ? 0x8000 : sx > 0.70f ? 0x2000 : 0;
             else if (press.now.x < 0.13f * W) mask = 0x8000;
             else if (press.now.x > 0.87f * W) mask = 0x2000;
-            else if (sy > 0.30f && sy < 0.84f && pick) mask = 0x40;
+            // A tap on the car or track itself no longer chooses it: players went on by mistake while leafing (the owner, 18 Dec);
+            // only the Choose button goes on.
         }
         if (mask) tap(mask, times);
     }
@@ -490,7 +502,7 @@
     }
     // What is new: after the opening screen, once for each version (the version last shown is kept in notes_seen.txt).
     // Keep kNotesVersion in step with kVersion (android_report.inl).
-    static constexpr const char *kNotesVersion = "1.0.8";
+    static constexpr const char *kNotesVersion = "1.1.1";
     static bool notesDue()
     {
         static int due = -1;
@@ -504,14 +516,14 @@
     static void notesPage()
     {
         static const char *const notes[2][8] = {
-            {"The freeze after picking up many power-ups in one race: fixed.", "The track records after a race can be left again.", "Cars no longer turn black in the middle of a race.",
-             "Replays match your race below 60 FPS and in long races too.", "The picture no longer turns into coloured noise.",
-             "Nitro flames on Low graphics when dust or glow is on.", "Gyro steering no longer pulls to one side, lying down too.",
-             "A black opening film on some PowerVR phones: a fix to try."},
-            {"Macet sesudah mengambil banyak skill dalam satu balapan: diperbaiki.", "Layar rekor sesudah balapan bisa ditutup lagi.", "Mobil tidak lagi jadi hitam di tengah balapan.",
-             "Replay cocok dengan balapanmu, juga di bawah 60 FPS dan balapan panjang.", "Gambar tidak lagi berubah jadi noise warna.",
-             "Api Nitro muncul di grafis Low bila debu atau cahaya nyala.", "Setir gyro tidak lagi menarik ke satu sisi, juga sambil tiduran.",
-             "Film pembuka hitam di sebagian HP PowerVR: perbaikan, mohon dicoba."}};
+            {"Online (test): up to 8 players over the internet: Multiplayer > Online.", "An online account with trophies, and a board of the best players.",
+             "Competitive: players are found for you; first place = one more trophy.", "Rooms with a code for friends: computer cars 0-6 and laps 1-9.",
+             "Disc images in .chd work too; more gamepads are found.", "LAN: up to 8 on one Wi-Fi without the internet (experimental).",
+             "Lost the line? A bot drives your car; come back within 60 s.", "Everyone in a room needs this same version. Tell us how it goes!"},
+            {"Online (tes): sampai 8 pemain lewat internet: menu Mabar > Online.", "Akun online: kumpulkan piala, lihat papan pemain terbaik.",
+             "Kompetitif: lawan dicarikan otomatis; juara 1 = +1 piala.", "Kamar berkode untuk teman: bot 0-6 dan lap 1-9.",
+             "File disk .chd kini bisa; lebih banyak gamepad terbaca.", "LAN: sampai 8 orang satu Wi-Fi tanpa internet (percobaan).",
+             "Koneksi putus? Bot menyetir dulu; sambung lagi dalam 60 detik.", "Satu kamar harus pakai versi yang sama. Kabari kami hasilnya!"}};
         const float wide = std::min(1.62f * H, 0.92f * W), rowH = 0.062f * H, head = 0.15f * H, high = head + rowH * 8 + 0.17f * H;
         const Rectangle box{(W - wide) / 2, std::max(0.03f * H, (H - high) / 2), wide, high};
         DrawRectangle(0, 0, int(W), int(H), Color{0, 0, 0, 120});
@@ -584,7 +596,8 @@
             if (mine) DrawRectangleRec({box.x + 0.012f * H, y - rowH / 2, wide - 0.024f * H, rowH}, Color{16, 16, 84, 235});
             const Color c = mine ? Color{60, 255, 90, 255} : kText; char t[64];
             std::snprintf(t, sizeof t, "%u.", i + 1); say(t, box.x + 0.06f * H, y, size, c);
-            const std::string name = mine ? guestText(0x228704 + peek<int8_t>(0x1f2171 + slot * 8) * 11) : guestText(peek<uint32_t>(0x1eac80 + peek<uint8_t>(0x1f2172 + slot * 8) * 28));
+            std::string online; if (rr_net::afterOnline.load()) { const std::lock_guard<std::mutex> g(rr_net::raceNamesMutex); online = rr_net::raceNames[slot]; if (!online.empty() && rr_net::raceAway >> slot & 1) online += indo() ? " (putus)" : " (lost)"; }
+            const std::string name = !online.empty() ? online : rr_net::afterOnline.load() && !mine ? std::string(guestText(peek<uint32_t>(0x1eac80 + peek<uint8_t>(0x1f2172 + slot * 8) * 28))) + " (BOT)" : mine ? guestText(0x228704 + peek<int8_t>(0x1f2171 + slot * 8) * 11) : guestText(peek<uint32_t>(0x1eac80 + peek<uint8_t>(0x1f2172 + slot * 8) * 28));
             say(name.c_str(), box.x + 0.14f * H, y, size, c);
             const uint32_t done = peek<uint32_t>(car + 0x10c), time = peek<uint32_t>(0x228648 + slot * 24); const int lap = peek<int32_t>(car + 0x110);
             if (stunts) std::snprintf(t, sizeof t, "%d", peek<int32_t>(0x1f231c + (peek<uint8_t>(peek<uint32_t>(car + 0x158)) & 1) * 0x5c));
@@ -596,6 +609,11 @@
             else std::snprintf(t, sizeof t, "-");
             say(t, best, y, size, c, true);
         }
+        if (rr_net::afterOnline.load()) // online: no restart, no replay, no saving afterwards: on to the room
+        {
+            const float w = 0.60f * H; if (pill({W / 2 - w / 2, H - 0.165f * H, w, 0.12f * H}, indo() ? "Lanjut" : "Continue", true)) ask(5, 2, 0x40);
+            broad = 1; italic = false; return true;
+        }
         const int n = series ? 2 : 3; const float w = 0.50f * H, gap = 0.03f * H, y = H - 0.165f * H; float left = W / 2 - (w * n + gap * (n - 1)) / 2;
         for (int row = series ? 1 : 0; row < 3; ++row, left += w + gap)
             if (pill({left, y, w, 0.12f * H}, row == 0 ? "Restart Race" : row == 1 ? "Show Replay" : series ? "Continue" : "Exit Race", row == 2)) ask(5, uint32_t(row), 0x40);
@@ -606,19 +624,21 @@
     // grooves with silver arrows. Pages: the settings (graphics) and the controls, each opening smaller ones; Back goes up.
     // Steering in three ways: the arrows, the PS2's way (the stunt button held and the stick leant, a tester's wish), or a tilt.
     static double mabarLeave = 0; // 2 Players chosen: the Multiplayer page stays up until the game has left the main menu
+#include "android_online.inl"
     static void settingsList()
     {
         using namespace rr_gfx;
         feel(); publish(0);
         if (mabarLeave > 0)
             if (const uint32_t fe = peek<uint32_t>(0x1f28fc); (fe && peek<int16_t>(fe) != 100) || GetTime() - mabarLeave > 3) { frontSettings = false; mabarLeave = 0; return; }
+        if (onlinePages()) return;
         struct Row { std::string label, value; const char *help; int kind; std::function<void(int)> act; }; // kind 0 a page or a screen, 1 a value
         std::vector<Row> rows;
         const auto pick = [&](Id id, const char *help) {
             const auto &o = kOption[id];
             rows.push_back({spoken(o.label), spoken(o.names[get(id)]), help, 1, [id](int d) { value[id] = turned(id, get(id), d); save(); }});
         };
-        const auto page = [&](const char *label, const char *help, SetPage to) { rows.push_back({spoken(label), "", help, 0, [to](int) { setPage = to; press.armed = false; }}); };
+        const auto page = [&](const char *label, const char *help, SetPage to) { rows.push_back({spoken(label), "", help, 0, [to](int) { fadeTo([to] { setPage = to; press.armed = false; }); }}); };
         const char *title = "Game Settings";
         switch (setPage)
         {
@@ -656,9 +676,9 @@
             const int now = controlPreset();
             rows.push_back({spoken("Control preset"), spoken(now < 0 ? "Custom" : kControlName[now]), now == 2 ? "Arrows steer. In the air they become a stick: hold stunt and lean it." : "Buttons: arrows. PS2 style: hold stunt and lean the stick. Gyro: tilt the phone.", 1,
                             [now](int d) { useControlPreset(now < 0 ? 0 : (now + d + kControlPresets) % kControlPresets); }});
-            rows.push_back({spoken("Layout"), "", "Move and size the buttons and the race screen.", 0, [](int) { editing = true; editorSample = true; fingers.clear(); press.armed = false; }});
+            rows.push_back({spoken("Layout"), "", "Move and size the buttons and the race screen.", 0, [](int) { fadeTo([] { editing = true; editorSample = true; fingers.clear(); press.armed = false; }); }});
             page("Gameplay", "Steering, gyro and stunt help.", spGameplay);
-            rows.push_back({spoken("Gamepad"), "", "The buttons of a connected gamepad.", 0, [](int) { padPage = true; press.armed = false; }});
+            rows.push_back({spoken("Gamepad"), "", "The buttons of a connected gamepad.", 0, [](int) { fadeTo([] { padPage = true; press.armed = false; }); }});
             break;
         }
         case spGameplay: title = "Gameplay";
@@ -667,12 +687,15 @@
             pick(gStuntAssist, "Stunts done for you in the air.");
             pick(gAutoSteer, "The car drives and steers itself; stunts and power-ups stay yours.");
             pick(gPedalSlide, "A thumb slides between gas, brake and drift without lifting.");
+            {
+                // #1242: the game's files on the SD card instead of the phone; moved at the next start (android_setup.inl moveStorage).
+                const std::string asked = rr_path::noted(".move-to"); const bool onCard = asked.empty() ? !rr_path::sd.empty() : asked == "sd";
+                rows.push_back({spoken("Data storage"), spoken(onCard ? "SD card" : "Phone") + (asked.empty() ? "" : indo() ? " (saat game dibuka lagi)" : " (when the game opens again)"),
+                    "Where the game keeps its files. They move when the game opens again; the SD card folder goes with the game when it is uninstalled unless All files access is on.", 1,
+                    [onCard](int) { const bool card = !onCard; rr_path::note(".move-to", card == !rr_path::sd.empty() ? "" : card ? "sd" : "phone"); }});
+            }
+            pick(gRearHold, "The look back button: tap once to look back and again to return, or look back only while it is held.");
             break;
-        case spMabar: title = indo() ? "Mabar" : "Multiplayer"; // the main menu's 2 Players row opens it
-            rows.push_back({indo() ? "2 Pemain" : "2 Players", "", "One phone, split screen: the touch screen and a gamepad.", 0, [](int) { if (mabarLeave == 0) { mabarLeave = GetTime(); rr_touch::twoChosen = true; ask(1, 1, 0x40); } press.armed = false; }});
-            page("Online", "Race other players over the internet. Coming soon.", spOnline);
-            break;
-        case spOnline: title = "Online"; break;  // not made yet: the page says so
         case spMods: title = "Mod Loader"; break;
         }
         // Laid out as listMenu does on the picture: the whole width for a wide one, else the 4:3 middle.
@@ -687,10 +710,10 @@
         focusPage(12000 + setPage);
         static int shown = 0; static SetPage shownOn = spRoot; if (shownOn != setPage) { shownOn = setPage; shown = 0; }
         say(spoken(title).c_str(), x - 0.02f * H, top - rowH * 0.75f, size * 0.9f, kYellow);
-        if (setPage == spOnline || setPage == spMods)
+        if (setPage == spMods)
         {
             say(indo() ? "Segera hadir" : "Coming soon", x, top + rowH * 0.5f, size, WHITE);
-            say(spoken(setPage == spOnline ? "Race other players over the internet." : "Cars, tracks and looks from mods.").c_str(), x, top + rowH * 1.5f, size * 0.62f, Color{200, 204, 220, 255});
+            say(spoken("Cars, tracks and looks from mods.").c_str(), x, top + rowH * 1.5f, size * 0.62f, Color{200, 204, 220, 255});
         }
         for (int line = 0; line < n; ++line)
         {
@@ -698,7 +721,7 @@
             const bool value = r.kind == 1;
             const Rectangle name{x - 0.12f * H, y - rowH / 2, (value ? px - 0.02f * H : L + 0.60f * PW) - x + 0.12f * H, rowH}, box{px, y - rowH * 0.40f, pw, rowH * 0.80f}, area{px - 0.02f * H, y - rowH / 2, pw + 0.04f * H, rowH};
             if (line == 0) focusFirst(name);
-            const bool on = held(name) || (value && fingerOn(area)) || focused(name);
+            const bool on = held(name) || (value && fingerOn(area)) || focused(name) || (pageFade.way < 0 && shown == line);
             if (on) { spark(x - 0.045f * H, y, 0.045f * H); shown = line; }
             say(r.label.c_str(), x, y, value ? nameSize : size, on ? kYellow : WHITE);
             if (value)
@@ -710,12 +733,12 @@
                 silverArrow(px + 0.06f * H, y, 0.062f * H, false, fingerOn(less)); silverArrow(px + pw - 0.06f * H, y, 0.062f * H, true, fingerOn(more));
                 float s = size * 0.88f; if (const float w = wordWidth(r.value.c_str(), s), room = pw - 0.22f * H; w > room) s *= room / w;
                 say(r.value.c_str(), px + pw / 2, y, s, on ? kYellow : WHITE, true);
-                if (tapped(less) || turn < 0) { shown = line; r.act(-1); return; }
-                if (tapped(more) || turn > 0 || clicked(name)) { shown = line; r.act(1); return; }
+                if (tapped(less) || turn < 0) { shown = line; uiSound(0x47); r.act(-1); return; }
+                if (tapped(more) || turn > 0 || clicked(name)) { shown = line; uiSound(0x47); r.act(1); return; }
             }
             else
             {
-                if (clicked(name)) { shown = line; r.act(0); return; }
+                if (clicked(name)) { shown = line; uiSound(0x48); r.act(0); return; }
             }
         }
         if (shown >= 0 && shown < n && *rows[shown].help)
@@ -726,8 +749,6 @@
         }
         if (backKnob())
         {
-            if (setPage == setTop) frontSettings = false;
-            else setPage = setPage == spGameplay ? spControls : setPage == spOnline ? spMabar : spRoot;
-            press.armed = false;
+            fadeTo([] { if (setPage == setTop) frontSettings = false; else setPage = setPage == spGameplay ? spControls : spRoot; press.armed = false; });
         }
     }

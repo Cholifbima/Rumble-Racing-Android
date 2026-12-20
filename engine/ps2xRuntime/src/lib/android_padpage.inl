@@ -184,7 +184,7 @@
                 if (!pads.empty()) { padCalibration.erase(pads.back().name); pads.clear(); } // found again, as new, at the next press
                 padSave();
             }
-            if (leave) { padPage = false; press.armed = false; }
+            if (leave) fadeTo([] { padPage = false; press.armed = false; });
         }
         else if (padWizard) padWizardRun(look);
         else if (edit == 99) // the four ways of the right stick, each with a job (none: the stick turns the camera)

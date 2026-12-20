@@ -4,6 +4,8 @@
 #include "rr_touch.h"
 #include "rr_lag.h"
 #include <cstring>
+#include <chrono>
+#include <string>
 #include <charconv>
 #include <cstdlib>
 #include <stdexcept>
@@ -212,6 +214,22 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
                 if (const uint8_t v = uint8_t(touch >> (16 + i * 8)); v != 0x80) data[slots[i]] = v;
         }
     }
+    // PS2_TEST_KEYS="SEC=NAME,SEC=NAME..." (a test): at each time (seconds from the first read) press one button for 0.15 s.
+    // Names: X O T(riangle) S(quare) U D L R ST(art) L1 R1.
+    if (static const char *keys = std::getenv("PS2_TEST_KEYS"); keys && port == 0)
+    {
+        static const auto t0 = std::chrono::steady_clock::now(); const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        for (const char *c = keys; *c;)
+        {
+            char *e; const double at = std::strtod(c, &e); if (*e != '=') break; const char *n = e + 1; size_t len = std::strcspn(n, ",");
+            const std::string name(n, len); c = n + len + (n[len] ? 1 : 0);
+            if (t < at || t > at + 0.15) continue;
+            static const struct { const char *n; int byte; uint8_t bit; } map[] = {{"X", 3, 0x40}, {"O", 3, 0x20}, {"T", 3, 0x10}, {"S", 3, 0x80}, {"U", 2, 0x10},
+                {"D", 2, 0x40}, {"L", 2, 0x80}, {"R", 2, 0x20}, {"ST", 2, 0x08}, {"L1", 3, 0x04}, {"R1", 3, 0x08}};
+            for (const auto &m : map) if (name == m.n) data[m.byte] &= uint8_t(~m.bit);
+        }
+    }
+    if (const uint16_t b = rr_touch::testButtons.load(); b && port == 0) { data[2] &= uint8_t(~(b >> 8)); data[3] &= uint8_t(~b); }
     // PS2_TEST_PAD=index=hex[,index=hex]: hold pad bytes (port 0), to see what the game does with them (5=00: right stick up).
     if (static const char *test = std::getenv("PS2_TEST_PAD"); test && port == 0)
         for (const char *c = test; *c;) { char *e; const long at = std::strtol(c, &e, 10); if (*e != '=') break; const long v = std::strtol(e + 1, &e, 16); if (at >= 2 && at < 8) data[at] = uint8_t(v); c = *e == ',' ? e + 1 : e; if (e == c && !*c) break; }
@@ -244,19 +262,27 @@ bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
             data[2] &= high; data[3] &= low; if (neutral) data[6] = data[7] = 128;
         }
     }
-    // PS2_TEST_PAUSE=n: every n reads Start, two seconds later Cross on Continue. PS2_TEST_RESTART=n: n reads into the replay, the pause and Restart Replay, once.
+    if (port == 0)
+        if (const uint16_t block = rr_touch::padBlock.load(), inject = rr_touch::padInject.load(); block || inject)
+        {
+            const uint16_t down = uint16_t(~(data[2] << 8 | data[3])) & block;
+            if (down) rr_touch::padBlocked.fetch_or(down);
+            data[2] |= uint8_t(block >> 8); data[3] |= uint8_t(block); data[2] &= uint8_t(~(inject >> 8)); data[3] &= uint8_t(~inject);
+        }
+    // PS2_TEST_PAUSE=n: every n reads Start, two seconds (PS2_TEST_PAUSEFOR=120 reads) later Cross on Continue. PS2_TEST_RESTART=n: n reads into the replay, the pause and Restart Replay, once.
     static const auto number = [](const char *name) { const char *v = std::getenv(name); return v ? std::atoi(v) : 0; };
     if (static const int pause = number("PS2_TEST_PAUSE"), again = number("PS2_TEST_RESTART"); (pause > 0 || again > 0) && port == 0)
     {
         static int n = 0, over = 0; static bool done = false; ++n; over = rr_touch::testRaceOver ? over + 1 : 0;
+        static const int hold = number("PS2_TEST_PAUSEFOR") > 0 ? number("PS2_TEST_PAUSEFOR") : 120;
         const bool restart = again > 0 && !done && over > again; const int at = restart ? over - again : pause > 0 && n > pause ? n % pause : -1;
-        if (at >= 0 && at < 140)
+        if (at >= 0 && at < hold + 20)
         {
             data[2] = data[3] = 0xff; data[4] = data[5] = data[6] = data[7] = 128;
             if (at < 5) data[2] &= uint8_t(~8u); // Start
-            if (at == 120 && restart) rr_touch::menu.request = 3u << 24 | (4u | 2u << 4) << 16 | 0x40;
-            if (at >= 120 && at < 125 && !restart) data[3] &= uint8_t(~0x40u);
-            if (at == 139 && restart) done = true;
+            if (at == hold && restart) rr_touch::menu.request = 3u << 24 | (4u | 2u << 4) << 16 | 0x40;
+            if (at >= hold && at < hold + 5 && !restart) data[3] &= uint8_t(~0x40u);
+            if (at == hold + 19 && restart) done = true;
         }
     }
     // PS2_TEST_REAR=n: look back (R1) held and let go at random, n reads at the most (#747, #748: no picture for 6 and 15 s after it).

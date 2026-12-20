@@ -70,8 +70,9 @@
     }
     static void padInputs(Pad &p, const bool *has, const float *low)
     {
-        static const std::vector<int> first[bButtons] = {{96, 23, 190}, {97, 189}, {99, 191}, {100, 188}, {102, 192}, {103, 193}, {104, 194, 1000 + 23 * 2, 1000 + 17 * 2}, {105, 195, 1000 + 22 * 2, 1000 + 18 * 2},
-            {106, 198}, {107, 199}, {109, 196, 4}, {108, 197, 66, 82}, {19, 1001 + 16 * 2}, {20, 1000 + 16 * 2}, {21, 1001 + 15 * 2}, {22, 1000 + 15 * 2}};
+        // After the gamepad names: a pad in keyboard mode, or a keyboard (Space/Z gas, X, C, V, Q/E, 1/3, Tab, Enter, arrows or WASD).
+        static const std::vector<int> first[bButtons] = {{96, 23, 190, 62, 54}, {97, 189, 52}, {99, 191, 31}, {100, 188, 50}, {102, 192, 45}, {103, 193, 33}, {104, 194, 1000 + 23 * 2, 1000 + 17 * 2, 8}, {105, 195, 1000 + 22 * 2, 1000 + 18 * 2, 10},
+            {106, 198}, {107, 199}, {109, 196, 4, 61}, {108, 197, 66, 82, 160}, {19, 1001 + 16 * 2, 51}, {20, 1000 + 16 * 2, 47}, {21, 1001 + 15 * 2, 29}, {22, 1000 + 15 * 2, 32}};
         for (int b = 0; b < bButtons; ++b) p.raw[b] = first[b];
         const bool z = has[11] && has[14], r = has[12] && has[13];
         // A stick goes from -1 to 1; an axis that starts at 0 is a trigger (report #77, OPPO CPH1823: "pressing gas spins",
@@ -164,13 +165,47 @@
         pads.push_back(std::move(p));
         return pads.back();
     }
+    // A keyboard device that came from outside the phone (Bluetooth, USB, a pad in keyboard mode); the phone's own buttons,
+    // fingerprint gestures and the on-screen keyboard are not. Asked once per device (InputDevice.isExternal, Android 10).
+    static bool padExternal(android_app *app, int id)
+    {
+        static std::map<int, bool> known;
+        if (const auto k = known.find(id); k != known.end()) return k->second;
+        bool outside = false;
+        JNIEnv *env = nullptr; JavaVM *vm = app->activity->vm; const bool attached = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK;
+        if (attached || vm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+        {
+            env->PushLocalFrame(16);
+            jclass type = env->FindClass("android/view/InputDevice");
+            jmethodID get = type ? env->GetStaticMethodID(type, "getDevice", "(I)Landroid/view/InputDevice;") : nullptr;
+            jobject device = get ? env->CallStaticObjectMethod(type, get, id) : nullptr;
+            if (env->ExceptionCheck()) { env->ExceptionClear(); device = nullptr; }
+            if (device)
+            {
+                if (jmethodID m = env->GetMethodID(type, "isExternal", "()Z")) outside = env->CallBooleanMethod(device, m);
+                if (env->ExceptionCheck()) // before Android 10: a full keyboard that is not a virtual one
+                {
+                    env->ExceptionClear();
+                    jmethodID kind = env->GetMethodID(type, "getKeyboardType", "()I"), virt = env->GetMethodID(type, "isVirtual", "()Z");
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    else outside = env->CallIntMethod(device, kind) == 2 && !env->CallBooleanMethod(device, virt);
+                    if (env->ExceptionCheck()) { env->ExceptionClear(); outside = false; }
+                }
+            }
+            env->PopLocalFrame(nullptr);
+            if (!attached) vm->DetachCurrentThread();
+        }
+        known[id] = outside;
+        RUNTIME_LOG("[pad] keyboard device " << id << (outside ? ": from outside, used as a pad" : ": the phone's own, left alone") << std::endl);
+        return outside;
+    }
     static int32_t padEvent(android_app *app, AInputEvent *e)
     {
         ++rr_lag::inputs;
         if (rr_lag::on()) rr_lag::event = AInputEvent_getType(e) == AINPUT_EVENT_TYPE_MOTION ? AMotionEvent_getEventTime(e) : AKeyEvent_getEventTime(e);
         const int type = AInputEvent_getType(e), source = AInputEvent_getSource(e), id = AInputEvent_getDeviceId(e);
         const auto from = [&](int s) { return (source & s) == s; };
-        if (type == AINPUT_EVENT_TYPE_MOTION && from(AINPUT_SOURCE_JOYSTICK))
+        if (type == AINPUT_EVENT_TYPE_MOTION && (source & AINPUT_SOURCE_CLASS_JOYSTICK))
         {
             Pad &p = padFind(app, id);
             for (int a = 0; a < 48; ++a)
@@ -192,7 +227,13 @@
             if (AKeyEvent_getKeyCode(e) == AKEYCODE_BACK && AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(e) == 0) ++backDowns;
             const int code = AKeyEvent_getKeyCode(e); const bool named = (code >= 96 && code <= 110) || (code >= 188 && code <= 203);
             const bool system = code == AKEYCODE_HOME || code == AKEYCODE_POWER || code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE || code <= 0 || code >= 400;
-            if (!system && (named || from(AINPUT_SOURCE_GAMEPAD) || from(AINPUT_SOURCE_JOYSTICK) || (from(AINPUT_SOURCE_DPAD) && code >= 19 && code <= 23)))
+            const bool phoneKey = code == AKEYCODE_BACK || code == AKEYCODE_APP_SWITCH || code == AKEYCODE_MENU || code == AKEYCODE_CAMERA || code == AKEYCODE_FOCUS || code == AKEYCODE_SEARCH
+                || code == AKEYCODE_HEADSETHOOK || (code >= 85 && code <= 91) || code == 126 || code == 127 || code == 164 || (code >= 219 && code <= 231) || code >= 260; // media, assistant, sleep, gestures
+            // Report #2248 (itel S665L, 1.0.8: "why can't I use my gamepad"): not one pad event in the log. Many cheap pads have a
+            // keyboard mode (iOS/PC switch) that sends arrows and letters as a keyboard; those were left to raylib. Keys of a real
+            // device (id > 0) from a keyboard are a pad too now, except while the phone's own keyboard is up for typing.
+            const bool keyboard = (source & AINPUT_SOURCE_KEYBOARD) == AINPUT_SOURCE_KEYBOARD && id > 0 && !phoneKey && !ime::open && padExternal(app, id);
+            if (!system && (named || keyboard || from(AINPUT_SOURCE_GAMEPAD) || from(AINPUT_SOURCE_JOYSTICK) || (from(AINPUT_SOURCE_DPAD) && code >= 19 && code <= 23)))
             {
                 Pad &p = padFind(app, id); p.key[code] = AKeyEvent_getAction(e) != AKEY_EVENT_ACTION_UP; if (p.key[code]) p.brief[code] = true;
                 if (p.key[code] && !p.told[code]) { p.told[code] = true; RUNTIME_LOG("[pad] " << p.name << ": key " << code << std::endl); } // for reports (L3/R3 that do nothing)

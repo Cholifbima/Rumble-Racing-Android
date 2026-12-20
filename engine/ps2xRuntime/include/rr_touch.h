@@ -40,10 +40,17 @@ namespace rr_touch
         std::atomic<uint32_t> request{0};
         std::atomic<int> volume[4]{-1, -1, -1, -1};                 // wanted loudness 0..127
         std::atomic<int32_t> slider{-1};                            // row << 8 | wanted value
+        std::atomic<int> sound{0};                                  // one of the menus' own sounds for our pages: 48 chosen, 5C back (no), 46 moved, 47 a value changed (the ids the game gives 1AB7D0)
     };
     inline Menu menu;
     // Fun cheats (pause menu, Cheat tab; PS2_TEST_CHEAT=bits on the PC): see rumble_dev.cpp cheatUpdate. used: one was on in a race.
     enum Cheat : uint32_t { cNitro = 1, cPowerUps = 2, cSpeed = 4, cStunt = 8, cInvincible = 16, cGrip = 32 };
+    inline std::atomic<bool> pausedOnline{false}; // the pause menu is open over a race that goes on (1F2145 reads -1 for part of each frame)
+    inline std::atomic<uint16_t> testButtons{0}; // a test (PS2_TEST_FEKEYS): pad buttons held now, bits as pad bytes 2 (high) and 3 (low)
+    inline std::atomic<bool> online{false};
+    // Online picks (rumble_touch.inl nativePick): buttons kept from the game (port 0, bits as testButtons) and which of them were
+    // pressed (the picker reads and clears it); then buttons the picker itself presses, which nothing keeps back.
+    inline std::atomic<uint16_t> padBlock{0}, padBlocked{0}, padInject{0}; // an online race is set up (rumble_net.inl): no cheats then
     inline std::atomic<uint32_t> cheats{0}; inline std::atomic<bool> cheatUsed{false}; inline std::atomic<int> nitroTaps{0}; // taps of the Nitro button
     // Endless Power-Ups cheat: power-ups picked up are kept past the game's two slots, in pick-up order (the first is the next used).
     // Count in bits 0-3, then 4 bits a kind (0-11); at most 15. kept: written by the game thread; keptUse: 1 + the place to use (touch).
@@ -52,6 +59,13 @@ namespace rr_touch
     inline uint8_t keptAt(uint64_t v, int i) { return uint8_t(v >> (4 + 4 * i) & 15); }
     // PS2_SHOW_AI_INPUT=1 with PS2_RUMBLE_DEV_AI (filming only): what the game's own AI drives, so the buttons light up with it.
     inline std::atomic<float> aiSteer{0}, aiAmount{0}; inline std::atomic<int> aiMode{-1}; inline std::atomic<uint32_t> aiClock{0};
+    // Auto steer by the game's own driver (No Mercy AI): the touch layer asks for it while the hands are off; the hook in
+    // rumble_dev.cpp then takes only the AI's steering, the player's gas, brake and power-ups stay. broken: it gave up.
+    inline std::atomic<bool> aiSteerWanted{false}, aiSteerBroken{false}, aiSteerLive{false};
+    // The slow frame log in the menus (ps2_runtime.cpp): disc sectors read, textures made, GS presents, so far.
+    inline std::atomic<uint32_t> cdSectors{0}, texMade{0}, gsPresents{0};
+    inline double slowSub[10]{}; // inside android_touch::draw, ms (the slow frame log)
+    inline double slowPart[6]{}; // the drawing thread's last frame, ms: rest, the upload, the game's picture, our drawing, EndDrawing, the wait
     inline std::atomic<bool> twoChosen{false}; // 2 Players picked in the Multiplayer page: the gamepad is player 2 from the car screen on
     inline std::atomic<int> nitros{0}; inline std::atomic<bool> nitroSlot{false}; // Nitros kept in the Nitro slot (picked up); the slot shown (touch controls)
     inline std::atomic<int> front{0}; // the menus: 0 none, 1 shown over the whole screen, 2 and drawn by us

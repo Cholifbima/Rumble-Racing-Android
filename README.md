@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><b>Download 1.0.8</b></a> ·
+  <a href="../../releases/latest"><b>Download 1.1.1</b></a> ·
   <a href="docs/PLAYING.md"><b>How to play</b></a> ·
   <a href="#tested-phones"><b>Tested phones</b></a> ·
   <a href="#bahasa-indonesia"><b>Bahasa Indonesia</b></a>
@@ -66,11 +66,13 @@ Of the PS2 library functions the game uses, **56% (243 of 435) are replaced by o
 
 **Touch controls.** The whole game plays on the touchscreen, no gamepad needed. Every button can be moved and resized. You can slide between gas, brake and drift, use a PS2 style stick, or turn on auto gas and auto steer. Gyro steering has five sensitivities.
 
+**Online (test).** Race up to 8 players over the internet with an account and trophies, or with friends in a room with a code. Up to 8 phones on one Wi-Fi also work without the internet. If your connection drops, a bot drives your car until you are back.
+
 **Gamepads.** Any button can be remapped, with a picture of the pad and a calibration screen. Two players can race on one phone: touch for player 1, a gamepad for player 2.
 
 **Settings.** Presets from Very low to Ultra, and each effect can be turned on or off on its own. Auto resolution lowers the resolution after a race that ran slow. There are cheats (endless power-ups, super speed, fast stunts), and the menus are in English or Indonesian.
 
-**Setup.** Choose your own `.bin` or `.iso` on screen, then compress it to about 310 MB or keep it plain for a faster setup. The APK is about 13 MB.
+**Setup.** Choose your own `.bin`, `.iso` or `.chd` on screen, then compress it to about 310 MB or keep it plain for a faster setup. The APK is about 13 MB.
 
 **Bug reports.** Optional and off by default. A report sends a picture and a log ([what they contain](PRIVACY.md)). Most fixes in this project came from them.
 
@@ -213,7 +215,7 @@ Video, gambar dan angka lengkap ada di bagian atas (bahasa Inggris). Dari fungsi
 
 1. Pasang APK dari halaman [Releases](../../releases/latest), lalu buka sekali.
 2. Izinkan "Akses semua file" saat diminta. Game menyimpan filenya di folder `RumbleRacing` di penyimpanan internal.
-3. Taruh file `.bin` atau `.iso` game milikmu di folder `RumbleRacing` atau `Download`, lalu pilih di layar game.
+3. Taruh file `.bin`, `.iso` atau `.chd` game milikmu di folder `RumbleRacing` atau `Download`, lalu pilih di layar game.
 4. Pilih **Kompres** (sekitar 310 MB, beberapa menit) atau **Biasa** (sekitar 520 MB, lebih cepat). Setelah selesai, file disk boleh dihapus.
 
 Menemukan bug? Nyalakan **Laporan bug** di Pengaturan, lalu tekan ikon kecil di atas layar. Selama menyala, crash dan force close juga dilaporkan otomatis.
